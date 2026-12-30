@@ -7,8 +7,11 @@ while SoundQ is running. No phone download or extra search service is needed.
 
 This is separate from [publishing a SoundQ catalog](catalog.md). Publication
 makes supported clients use the local catalog first. Attaching this file does
-not publish a catalog, change those clients' routing, or create any audio or
-Library entries.
+not publish a catalog, replace ordinary provider search, or create any audio
+or Library entries. Before publication, [Find recordings](recording-sources.md)
+and local [personal picks](../backend/docs/taste-api.md) can use the snapshot
+directly, even while online search works. These are separate local reads,
+not continuations of a MusicBrainz page. Both use the same mounted file.
 
 ## What answers a request
 

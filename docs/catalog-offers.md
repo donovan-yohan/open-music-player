@@ -11,7 +11,8 @@ Leave this integration off unless you trust your Prowlarr instance and have perm
    | --- | --- |
    | `PROWLARR_ENABLED` | `true` to opt in. Unset, `false`, or `0` disables the integration. |
    | `PROWLARR_URL` | The direct HTTPS base URL, including any reverse-proxy prefix, without `/api/v1/search`. For a service on the backend's own loopback interface, `http://127.0.0.1:9696` also works. |
-   | `PROWLARR_API_KEY` | The Prowlarr API key. The backend sends it only in `X-Api-Key`. |
+   | `PROWLARR_API_KEY_FILE` | Preferred. Absolute path to a read-only key file under the [source service rules](recording-sources.md#private-services). |
+   | `PROWLARR_API_KEY` | Alternative to the file. Use exactly one. Sent only in `X-Api-Key`. |
    | `PROWLARR_INDEXER_IDS` | A comma-separated list of 1 to 16 distinct positive integer IDs, for example `7,21`. Empty lists, wildcards, and zero are invalid. |
 
 3. Point the base URL at the final service. The client does not use an environment proxy or follow redirects. Use a certificate the backend trusts. Disable request-header and query logging on any reverse proxy.
@@ -45,7 +46,7 @@ whole overlay. No replica credentials or publication DSN belong in the server.
 
 ## Check the result
 
-Use **Find release** only on a selected album. The authenticated backend must resolve the release-group MBID against the catalog and supply the stored artist and album, never arbitrary search text. Construct one `prowlarr.Client` per server and expose `offersEnabled` only when configuration succeeds.
+Use **Find release** only on a selected album. Before publication, use **Find recordings → Albums**. The authenticated backend checks the release-group MBID against the active publication or the selected snapshot row before and after the search. It supplies the stored artist and album, never arbitrary search text. The server shares one `prowlarr.Client` and exposes `offersEnabled` only when configuration succeeds. This option is server-wide for signed-in listeners, independent of the Soulseek account list.
 
 The adapter sends one [Prowlarr API v1 search](https://prowlarr.com/docs/api/#/Search) with `type=search`, `categories=3000`, and a repeated `indexerIds` parameter. This works with keyword-only indexers. Each term must fit in 256 UTF-8 bytes. The client reads at most 50 rows and 1 MiB in six seconds, or less if the caller cancels. It admits one request at a time and waits at least one second after response headers before another dispatch. A 429 or 503 pauses new requests according to `Retry-After`, up to 24 hours. Without a usable value the pause is one minute. There is no automatic retry.
 

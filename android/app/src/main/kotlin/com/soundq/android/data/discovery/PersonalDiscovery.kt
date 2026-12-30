@@ -145,10 +145,12 @@ internal class PersonalDiscovery(private val api: SoundQApi) {
                 PicksStatus.Ready -> require(online || source == "catalog" || indexAsOf != null)
             }
             val seen = mutableSetOf<String>()
+            val refs = response["indexRefs"]?.jsonObject?.also { require(indexAsOf != null) }
             fun shelf(key: String) = response.getValue(key).jsonArray.also { require(it.size <= 20) }.map {
                 val row = it.jsonObject
+                require("indexRef" !in row)
                 if (indexAsOf != null) require(row.keys.all { field -> field in indexEntryFields })
-                val entry = MusicCatalogJson.entry(row)
+                val entry = MusicCatalogJson.entry(row, refs?.let { IndexRef(it.text(row.text("mbid"), 81)) })
                 require(entry.kind == DiscoveryResultType.Song && entry.trackId == null && seen.add(entry.mbid))
                 if (source != "catalog") require(entry.sourceId == null && !entry.canSave)
                 if (key == "releases") LocalDate.parse(entry.releaseDate)
@@ -156,6 +158,7 @@ internal class PersonalDiscovery(private val api: SoundQApi) {
             }
             val songs = shelf("songs")
             val releases = shelf("releases")
+            if (refs != null) require(refs.keys == seen)
             require((status == PicksStatus.Ready) == seen.isNotEmpty())
             PersonalPicks(status, online, songs, releases, indexAsOf)
         }

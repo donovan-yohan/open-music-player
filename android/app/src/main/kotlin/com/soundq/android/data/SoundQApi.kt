@@ -89,11 +89,13 @@ class SoundQApi internal constructor(
     private val tasteReads = setOf("/me/discovery/taste/imports", "/me/discovery/picks", "/me/discovery/starters")
     private val tasteWrites = setOf("/me/discovery/taste/imports", "/me/discovery/taste/imports/match")
     private val tastePaths = tasteReads + tasteWrites
+    private val recordings = MutableStateFlow<AccountScope?>(null)
+    internal val recordingsAvailable = recordings.asStateFlow()
     private val rss = MutableStateFlow(false)
     internal val podcastsConfigured = rss.asStateFlow()
     private val devicePath = Regex("/me/devices/[0-9a-f-]{36}")
-    private val indexRead = Regex("/catalog/(search|releases|recordings/[0-9a-f-]{36}/sources|release-groups/[0-9a-f-]{36}/offers)")
-    private val indexWrite = Regex("/catalog/recordings/[0-9a-f-]{36}/(save|reject|restore)")
+    private val indexRead = Regex("/catalog/(search|source-search|releases|recordings/[0-9a-f-]{36}/sources|release-groups/[0-9a-f-]{36}/offers)")
+    private val indexWrite = Regex("/catalog/recordings/[0-9a-f-]{36}/(save|reject|restore|soulseek)")
     private val http = client.newBuilder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .callTimeout(20, TimeUnit.SECONDS)
         .addInterceptor { chain ->
@@ -138,7 +140,7 @@ class SoundQApi internal constructor(
         SecretTokens(body.getValue("accessToken").jsonPrimitive.content,body.getValue("refreshToken").jsonPrimitive.content,body.getValue("user").jsonObject.getValue("id").jsonPrimitive.content)
     } catch (_: Exception) { throw SafeFailure(SafeFailure.Reason.InvalidResponse) }
     private class Reply(val code: Int, val body: JsonObject, val text: String = "", val missingDiscoverCatalogRoute:Boolean=false, val unpublishedIndex: Boolean = false,
-        val libraryAuthRefusal:Boolean=false, val retryAfterSeconds:Int?=null, val catalogBusy:Boolean=false, val presenceExpired:Boolean=false)
+        val sourceSearch: Boolean = false, val libraryAuthRefusal:Boolean=false, val retryAfterSeconds:Int?=null, val catalogBusy:Boolean=false, val presenceExpired:Boolean=false)
 
     // A generic proxy 404 must not send a private search to providers. Only
     // the two collection reads can establish that this server has no index.
@@ -315,7 +317,10 @@ class SoundQApi internal constructor(
                         throw SafeFailure(SafeFailure.Reason.ServiceUnavailable)
                     if (method == "GET" && response.code == 404 &&
                         (pathOnly == "/catalog/search" || pathOnly == "/catalog/releases")) {
-                        return Reply(404, buildJsonObject {}, unpublishedIndex = indexAbsent(response))
+                        val absent = indexAbsent(response)
+                        val available = absent && response.body.contentType()?.type == "application" &&
+                            response.headers("X-SoundQ-Sources").any { it.split(',').any { name -> name.trim() == "recordings" } }
+                        return Reply(404, buildJsonObject {}, unpublishedIndex = absent, sourceSearch = available)
                     }
                     if (method == "GET" && pathOnly == "/discovery/catalog" && response.code == 503) {
                         val busy = try {
@@ -469,6 +474,11 @@ class SoundQApi internal constructor(
             playAlongReply(result)
             return result.body
         }
+        if (discoveryRead && (result.code == 200 || result.code == 404)) {
+            when (path.substringBefore('?')) {
+                "/catalog/search", "/catalog/releases" -> recordings.value = scope.takeIf { result.sourceSearch }
+            }
+        }
         if (result.unpublishedIndex) throw NoCatalogSnapshot()
         if(result.missingDiscoverCatalogRoute)throw DiscoveryCatalogRouteMissing()
         if (result.catalogBusy) throw DiscoveryCatalogBusy()
@@ -509,7 +519,7 @@ class SoundQApi internal constructor(
         require(if (body == null) indexRead.matches(path.substringBefore('?'))
             else path == "/catalog/recommendations" || indexWrite.matches(path) && dispatch != null)
         return authorized(scope, path, if (body == null) "GET" else "POST", body, readOnly = read, valid = valid,
-            calls = calls, expectedStatus = 200, privateFeature = read, dispatchValid = dispatch)
+            calls = calls, expectedStatus = 200, privateFeature = read || path.endsWith("/soulseek"), dispatchValid = dispatch)
     }
 
     /** Feature-local transport through the canonical auth/refresh and dispatch fence. */

@@ -5,6 +5,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -33,6 +34,97 @@ private class CatalogShelf {
 private class CatalogShelves {
     val songs = CatalogShelf()
     val albums = CatalogShelf()
+}
+
+@Composable private fun CatalogShelf.LoadPage(visit: EntityBrowseVisit?, invalid: Boolean = false,
+    typing: Boolean = false, fetch: (Int, DiscoveryCalls, () -> Boolean) -> CatalogPage) {
+    val token = request
+    LaunchedEffect(visit, token, invalid) {
+        if (visit == null || token == null || invalid) return@LaunchedEffect
+        val prior = page.takeUnless { restart }
+        if (page == null && typing) delay(CATALOG_TYPING_PAUSE_MS)
+        try {
+            val result = visit.read { calls, current -> fetch(prior?.next ?: 0, calls, current) }
+            if (visit.current() && request === token) {
+                val merged = if (prior == null) result else prior.append(result)
+                if (merged == null) {
+                    failed = true
+                    restart = true
+                } else {
+                    if (restart) scroll.requestScrollToItem(0)
+                    page = merged
+                    restart = false
+                }
+                request = null
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { if (visit.current() && request === token) { request = null; failed = true } }
+    }
+}
+
+private fun LazyListScope.shelfFooter(shelf: CatalogShelf, kind: DiscoveryResultType, valid: () -> Boolean,
+    invalid: Boolean = false) {
+    val page = shelf.page
+    when {
+        invalid -> item { CatalogNotice("Enter up to 160 characters.") }
+        shelf.failed -> item { SoundQFeedback("Could not load ${kind.tabLabel.lowercase()}", FeedbackKind.Error,
+            action = "Retry", onAction = { if (valid()) shelf.load() }) }
+        shelf.request != null -> items(4) { SoundQMediaRowSkeleton() }
+        page?.results.isNullOrEmpty() -> item { CatalogNotice("No ${kind.tabLabel.lowercase()} found") }
+        page.next != null -> item { SoundQListActionRow("More ${kind.tabLabel.lowercase()}", { if (valid()) shelf.load() }) }
+    }
+}
+
+@Composable internal fun RecordingSearch(model: ProductViewModel, view: DiscoveryView, query: String,
+    surface: RadarArtworkRoute?, current: () -> Boolean, close: () -> Unit) {
+    val shelves = remember { CatalogShelves() }
+    var albums by remember { mutableStateOf(false) }
+    val offers = shelves.songs.page?.offersEnabled == true
+    val shelf = if (albums) shelves.albums else shelves.songs
+    val kind = if (albums) DiscoveryResultType.Album else DiscoveryResultType.Song
+    val visit = surface?.let { catalogVisit(shelf to it, current) }
+    var selected by remember(visit) { mutableStateOf<CatalogSelection?>(null) }
+    val valid = { visit?.current() == true && selected == null }
+    fun back() { visit?.retire(); close() }
+    BackHandler(selected == null) { back() }
+    shelf.LoadPage(visit) { offset, calls, active ->
+        model.graph.api.music.sourceSearch(view.scope, query, kind, offset, calls, active)
+    }
+    val page = shelf.page
+    Column(Modifier.fillMaxSize()) {
+        MainPageHeader(query, navigation = {
+            SoundQIconButton(SoundQIcon.Back, "Back to Discover", ::back, Modifier.heightIn(min = 56.dp), outlined = false)
+        })
+        if (offers) SoundQTabs(listOf("Songs", "Albums"), if (albums) 1 else 0,
+            Modifier.fillMaxWidth(), SoundQTabsTreatment.MainPageCells) {
+            if (valid()) albums = it == 1
+        }
+        LazyColumn(Modifier.fillMaxWidth().weight(1f), state = shelf.scroll) {
+            if (albums && page?.offersEnabled == true) item { CatalogNotice("Choose an album to send its artist and title to Prowlarr.") }
+            if (page != null && (!albums || page.offersEnabled)) items(page.results, key = { it.key }) { entry ->
+                val subtitle = listOf(entry.artist, entry.album).filter(String::isNotBlank).joinToString(" · ")
+                val facts = listOfNotNull(entry.version.takeIf(String::isNotBlank), entry.releaseDate.takeIf(String::isNotBlank),
+                    entry.durationMs?.takeIf { it > 0 }?.let(::formatSongTime)).joinToString(" · ")
+                SoundQMediaRow(entry.title, subtitle.ifBlank { kind.label }, false, onMore = null,
+                    activateLabel = if (albums) "Find release" else "Sources", supporting = facts.takeIf(String::isNotBlank),
+                    supportingMaxLines = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.3f) 2 else 1,
+                    onActivate = {
+                        if (valid() && shelf.page === page) {
+                            selected = CatalogSelection(entry, page.offersEnabled) {
+                                visit?.current() == true && selected?.entry === entry && shelf.page === page
+                            }
+                        }
+                    })
+            }
+            if (albums && page?.offersEnabled == false) item { CatalogNotice("Release search unavailable") }
+            else shelfFooter(shelf, kind, valid)
+        }
+    }
+    selected?.let { target -> key(target) {
+        val dismiss = { if (selected === target) selected = null }
+        if (albums) OfferSheet(model, view, target.entry, target.current, dismiss)
+        else CatalogSourcesSheet(model, view.scope, target, dismiss)
+    } }
 }
 
 /** A release group has recordings, not an edition's track order. The existing edition and discography
@@ -74,28 +166,9 @@ private class CatalogShelves {
         if (query.isNotEmpty()) editor = TextFieldValue() else { visit?.retire(); exit() }
     }
     BackHandler(secondary == null && !offers) { back() }
-    val token = shelf.request
     val invalid = query.codePointCount(0, query.length) > 160
-    LaunchedEffect(visit, token, invalid) {
-        if (visit == null || token == null || invalid) return@LaunchedEffect
-        val prior = shelf.page.takeUnless { shelf.restart }
-        if (shelf.page == null && query.isNotEmpty()) delay(CATALOG_TYPING_PAUSE_MS)
-        try {
-            val result = visit.read { calls, current -> api.search(view.scope, query, kind, prior?.next ?: 0, entry, calls, current) }
-            if (visit.current() && shelf.request === token) {
-                val merged = if (prior == null) result else prior.append(result)
-                if (merged == null) {
-                    shelf.failed = true
-                    shelf.restart = true
-                } else {
-                    if (shelf.restart) shelf.scroll.requestScrollToItem(0)
-                    shelf.page = merged
-                    shelf.restart = false
-                }
-                shelf.request = null
-            }
-        } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { if (visit.current() && shelf.request === token) { shelf.request = null; shelf.failed = true } }
+    shelf.LoadPage(visit, invalid, query.isNotEmpty()) { offset, calls, current ->
+        api.search(view.scope, query, kind, offset, entry, calls, current)
     }
     val page = shelf.page
     Column(Modifier.fillMaxSize()) {
@@ -124,7 +197,9 @@ private class CatalogShelves {
                 }
             }
             if (!artist && selection.offers) item {
-                CatalogAction("Find release", SoundQIcon.Search) { if (valid()) { rows.clear(); offers = true } }
+                CatalogAction("Find release", SoundQIcon.Search, "Sends the artist and album title to Prowlarr.") {
+                    if (valid()) { rows.clear(); offers = true }
+                }
             }
             rows.error?.let { message -> item { CatalogNotice(message) } }
             if (page != null) items(page.results, key = { it.key }) { song ->
@@ -141,14 +216,7 @@ private class CatalogShelves {
                 }
                 CatalogRow(song, rows, current, open, open.takeIf { song.kind == DiscoveryResultType.Song })
             }
-            when {
-                invalid -> item { CatalogNotice("Enter up to 160 characters.") }
-                shelf.failed -> item { SoundQFeedback("Could not load ${kind.tabLabel.lowercase()}", FeedbackKind.Error,
-                    action = "Retry", onAction = { if (valid()) shelf.load() }) }
-                token != null -> items(4) { SoundQMediaRowSkeleton() }
-                page?.results.isNullOrEmpty() -> item { CatalogNotice("No ${kind.tabLabel.lowercase()} found") }
-                page.next != null -> item { SoundQListActionRow("More ${kind.tabLabel.lowercase()}", { if (valid()) shelf.load() }) }
-            }
+            shelfFooter(shelf, kind, valid, invalid)
         }
     }
     if (secondary != null && shown()) key(secondary, root) {
@@ -171,7 +239,7 @@ private class CatalogShelves {
         if (visit == null || sent) return@LaunchedEffect
         sent = true
         try {
-            val page = visit.read { calls, valid -> model.graph.api.music.offers(view.scope, ReleaseGroupMbid(entry.mbid), calls, valid) }
+            val page = visit.read { calls, valid -> model.graph.api.music.offers(view.scope, ReleaseGroupMbid(entry.mbid), calls, entry.indexRef, valid) }
             if (visit.current()) result = page
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { if (visit.current()) failed = true }
@@ -188,7 +256,7 @@ private class CatalogShelves {
             page == null -> SoundQMediaRowSkeleton()
             else -> {
                 if (page.partial) CatalogNotice("Some results unavailable")
-                if (page.offers.isEmpty()) CatalogNotice("No releases found")
+                if (!page.partial && page.offers.isEmpty()) CatalogNotice("No releases found")
                 for (offer in page.offers) {
                     Column(Modifier.fillMaxWidth().mediaRowBottomRule().padding(SoundQ.spacing.gutter)) {
                         Text(offer.title, style = SoundQ.typography.body)

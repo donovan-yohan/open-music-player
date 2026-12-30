@@ -23,6 +23,7 @@ func IndexTastePicks(ctx context.Context, repo *db.CatalogRepository, idx *metad
 	}
 	fresh := now.Sub(stamp) < radarSnapshotLifetime
 	artists := p.Index().Artists
+	selected := idx.Selections()
 	var seeds []catalog.Seed
 	var records []catalog.Record
 	// Missing or ambiguous credits need not consume the recording budget.
@@ -35,7 +36,7 @@ func IndexTastePicks(ctx context.Context, repo *db.CatalogRepository, idx *metad
 		if !found || taste.Key(artist.Title) != taste.Key(name) {
 			continue
 		}
-		rows, err := indexRecordings(ctx, idx, artist, stamp, fresh)
+		rows, err := indexRecordings(ctx, selected, artist, stamp, fresh)
 		if err != nil {
 			return taste.Picks{}, err
 		}
@@ -60,10 +61,22 @@ func IndexTastePicks(ctx context.Context, repo *db.CatalogRepository, idx *metad
 		return taste.Empty(current.Revision, "none", "no_catalog"), nil
 	}
 	page.IndexAsOf = &stamp
+	// Older clients strictly validate each pick's fields. Send only the final
+	// visible MBIDs alongside the shelves, never the shortlist or artist seeds.
+	page.IndexRefs = make(map[string]string, len(page.Songs)+len(page.Releases))
+	for _, shelf := range [][]catalog.Entry{page.Songs, page.Releases} {
+		for _, item := range shelf {
+			ref, err := selected.Reference(item.MBID)
+			if err != nil {
+				return taste.Picks{}, err
+			}
+			page.IndexRefs[item.MBID] = ref
+		}
+	}
 	return page, nil
 }
 
-func indexRecordings(ctx context.Context, idx *metadataindex.Index, artist catalog.Record, stamp time.Time, fresh bool) ([]catalog.Record, error) {
+func indexRecordings(ctx context.Context, idx *metadataindex.Selections, artist catalog.Record, stamp time.Time, fresh bool) ([]catalog.Record, error) {
 	rows, err := idx.RecordingsByArtist(ctx, artist.MBID, 32)
 	if err != nil {
 		return nil, err

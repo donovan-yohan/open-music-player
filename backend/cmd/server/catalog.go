@@ -87,7 +87,7 @@ func catalogLookup(read func(context.Context, uuid.UUID) (*musicbrainz.Recording
 // One disabled or incorrectly configured indexer must not take the catalog or
 // server down. Only expose the capability when a complete client exists.
 func catalogOffers(getenv func(string) string) (func(context.Context, string, string) ([]api.ReleaseOffer, bool, error), error) {
-	client, err := prowlarr.NewFromEnv(getenv)
+	client, err := prowlarr.NewFromEnv(mountedKey(getenv, "PROWLARR_API_KEY"))
 	if err != nil || client == nil {
 		return nil, err
 	}

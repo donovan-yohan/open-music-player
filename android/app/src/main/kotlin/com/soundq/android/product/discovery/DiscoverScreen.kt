@@ -221,6 +221,22 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
         CatalogRow(entry, indexRows, current, open, open.takeIf { entry.kind == DiscoveryResultType.Song })
     }
     val podcastQuery = !state.uploadsOnly && state.draft.source == null && !showRadarCollection
+    val recordingOwner by model.graph.api.recordingsAvailable.collectAsStateWithLifecycle()
+    val draft = state.draft
+    val query = draft.text.trim()
+    val canFind = podcastQuery && !podcastsOnly && query.isNotEmpty() && query.codePointCount(0, query.length) <= 160 &&
+        state.results?.indexed == null && recordingOwner?.let(model.graph.session::discoveryCurrent) == true
+    var finding by remember(view, draft, canFind) { mutableStateOf(false) }
+    if (view != null && finding) {
+        key(view, draft) {
+            RecordingSearch(model, view, query, radarArtworkRoot.takeIf { radarShown }, {
+                finding && radarVisible() && radarArtworkRoot.current() && repository.current(view) &&
+                    repository.state.value.draft === draft &&
+                    model.graph.api.recordingsAvailable.value?.let(model.graph.session::discoveryCurrent) == true
+            }) { finding = false }
+        }
+        return
+    }
     val podcasts = if (view != null && podcastEnabled && podcastQuery) {
         remember(view, state.draft) { PodcastResults(view, state.draft) }
     } else null
@@ -300,6 +316,14 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
         }
         LazyColumn(Modifier.fillMaxWidth().weight(1f).testTag("discover-list"),state=scroll) {
         if (podcastsOnly && podcastRows != null) { episodes(); return@LazyColumn }
+        if (canFind && view != null) item(key = "find-recordings") {
+            SoundQListActionRow("Find recordings", {
+                if (repository.current(view) && repository.state.value.draft === draft && radarVisible() &&
+                    radarArtworkRoot.current() && selection == null && entityDetails == null) {
+                    indexRows?.clear(); rows.renew(); focus.clearFocus(); finding = true
+                }
+            })
+        }
         if (showFirst) episodes()
         if(shown.invalidQuery)discoverHeader {SoundQFeedback(if (shown.catalogFirst) "Enter up to 160 characters." else "Enter a query up to 512 UTF-8 bytes.",FeedbackKind.Error)}
         indexRows?.error?.let { message -> item { CatalogNotice(message) } }

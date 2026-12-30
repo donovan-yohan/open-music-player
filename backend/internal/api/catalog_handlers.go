@@ -22,14 +22,17 @@ import (
 	"github.com/openmusicplayer/backend/internal/db"
 	"github.com/openmusicplayer/backend/internal/discovery"
 	"github.com/openmusicplayer/backend/internal/metadataindex"
+	"github.com/openmusicplayer/backend/internal/slskd"
 )
 
 const catalogStreamPattern = "GET /api/v1/catalog/recordings/{mb_id}/stream"
 
 type CatalogOptions struct {
 	Repository             *db.CatalogRepository
+	MetadataIndex          *metadataindex.Index
+	PeerAccounts           map[uuid.UUID]bool
+	PeerSearch             func(context.Context, catalog.Record) ([]slskd.Listing, bool, error)
 	TasteOnline            *discovery.TasteService
-	TasteIndex             *metadataindex.Index
 	Objects                catalog.AudioStore
 	Lookup                 func(context.Context, catalog.Record) ([]catalog.Source, bool)
 	Offers                 func(context.Context, string, string) ([]ReleaseOffer, bool, error)
@@ -45,9 +48,10 @@ type ReleaseOffer struct {
 
 type CatalogHandlers struct {
 	CatalogOptions
-	transfers   chan struct{}
-	tasteWrites chan struct{}
-	presented   presentedSources
+	transfers          chan struct{}
+	tasteWrites        chan struct{}
+	presented          presentedSources
+	selectionNamespace uuid.UUID
 }
 
 func NewCatalogHandlers(o CatalogOptions) *CatalogHandlers {
@@ -55,10 +59,20 @@ func NewCatalogHandlers(o CatalogOptions) *CatalogHandlers {
 		o.Location = time.UTC
 	}
 	// Four bounded objects is at most 40 MB of admitted audio payload per server.
-	return &CatalogHandlers{CatalogOptions: o, transfers: make(chan struct{}, 4), tasteWrites: make(chan struct{}, 4)}
+	return &CatalogHandlers{CatalogOptions: o, transfers: make(chan struct{}, 4), tasteWrites: make(chan struct{}, 4), selectionNamespace: uuid.New()}
 }
 
 type catalogAction func(http.ResponseWriter, *http.Request, uuid.UUID) (any, error)
+
+func advertiseSource(w http.ResponseWriter, name string) {
+	const header = "X-SoundQ-Sources"
+	if prior := w.Header().Get(header); prior != "" {
+		name = prior + ", " + name
+	} else if w.Header().Get("Access-Control-Allow-Origin") != "" {
+		w.Header().Add("Access-Control-Expose-Headers", header)
+	}
+	w.Header().Set(header, name)
+}
 
 func (r *Router) registerCatalog() {
 	h := r.catalog
@@ -71,11 +85,9 @@ func (r *Router) registerCatalog() {
 			}
 			// Advertise the independent index even before the music catalog is published.
 			// Unconfigured and older servers need no extra probe or search request.
-			if r.podcastsEnabled && (pattern == "GET /api/v1/catalog/search" || pattern == "GET /api/v1/catalog/releases") {
-				w.Header().Set("X-SoundQ-Sources", "rss")
-				if w.Header().Get("Access-Control-Allow-Origin") != "" {
-					w.Header().Add("Access-Control-Expose-Headers", "X-SoundQ-Sources")
-				}
+			discoveryPage := pattern == "GET /api/v1/catalog/search" || pattern == "GET /api/v1/catalog/releases"
+			if r.podcastsEnabled && discoveryPage {
+				advertiseSource(w, "rss")
 			}
 			if h == nil || h.Repository == nil {
 				catalogError(w, catalog.ErrUnavailable)
@@ -87,6 +99,9 @@ func (r *Router) registerCatalog() {
 			}
 			result, err := action(w, req, user.UserID)
 			if err != nil {
+				if discoveryPage && errors.Is(err, catalog.ErrUnpublished) && h.MetadataIndex != nil {
+					advertiseSource(w, "recordings")
+				}
 				catalogError(w, err)
 				return
 			}
@@ -115,8 +130,10 @@ func (r *Router) registerCatalog() {
 	register("GET /api/v1/me/discovery/picks", 15*time.Second, h.tastePicks)
 	register("GET /api/v1/me/discovery/starters", radioRequestTimeout, r.libraryStarters)
 	register("GET /api/v1/catalog/search", 3*time.Second, h.search)
+	register("GET /api/v1/catalog/source-search", 3*time.Second, h.sourceSearch)
 	register("GET /api/v1/catalog/releases", 3*time.Second, h.releases)
 	register("GET /api/v1/catalog/recordings/{mb_id}/sources", 12*time.Second, h.sources)
+	register("POST /api/v1/catalog/recordings/{mb_id}/soulseek", 12*time.Second, h.soulseek)
 	register("GET /api/v1/catalog/release-groups/{mb_id}/offers", 12*time.Second, h.offers)
 	register("POST /api/v1/catalog/recordings/{mb_id}/reject", 5*time.Second, h.reject)
 	register("POST /api/v1/catalog/recordings/{mb_id}/restore", 5*time.Second, h.restore)
@@ -162,27 +179,35 @@ func (h *CatalogHandlers) releases(_ http.ResponseWriter, r *http.Request, user 
 	return h.page(r, user, true)
 }
 func (h *CatalogHandlers) page(r *http.Request, user uuid.UUID, releases bool) (any, error) {
+	s, err := pageQuery(r, releases)
+	if err != nil {
+		return nil, err
+	}
+	page, err := h.Repository.Search(r.Context(), user, s, time.Now().In(h.Location))
+	page.OffersEnabled = h.Offers != nil
+	return page, err
+}
+
+func pageQuery(r *http.Request, releases bool) (catalog.Search, error) {
 	keys := []string{"offset", "limit"}
 	if !releases {
 		keys = append(keys, "q", "kind", "artistMbid", "albumMbid")
 	}
 	q, err := catalogQuery(r, keys...)
 	if err != nil {
-		return nil, err
+		return catalog.Search{}, err
 	}
 	s := catalog.Search{Kind: q.Get("kind"), Text: strings.TrimSpace(q.Get("q")), ArtistMBID: q.Get("artistMbid"), AlbumMBID: q.Get("albumMbid"), Releases: releases, Limit: 20}
 	for k, v := range map[string]*int{"limit": &s.Limit, "offset": &s.Offset} {
 		if q.Has(k) {
 			n, err := strconv.Atoi(q.Get(k))
 			if err != nil || strconv.Itoa(n) != q.Get(k) {
-				return nil, catalog.ErrInvalid
+				return catalog.Search{}, catalog.ErrInvalid
 			}
 			*v = n
 		}
 	}
-	page, err := h.Repository.Search(r.Context(), user, s, time.Now().In(h.Location))
-	page.OffersEnabled = h.Offers != nil
-	return page, err
+	return s, nil
 }
 
 // An ambiguous numeric target must never turn "Save and add" into just Save.

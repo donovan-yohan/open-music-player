@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -82,34 +83,45 @@ func (p *presentedSources) label(key presentation) (string, bool) {
 }
 
 func (h *CatalogHandlers) sources(_ http.ResponseWriter, r *http.Request, user uuid.UUID) (any, error) {
-	q, err := catalogQuery(r, "lookup")
+	q, err := catalogQuery(r, "lookup", "indexRef")
 	if err != nil || q.Has("lookup") && q.Get("lookup") != "providers" {
 		return nil, catalog.ErrInvalid
 	}
 	mbid := r.PathValue("mb_id")
+	ref := q.Get("indexRef")
 	var extra []catalog.Source
 	var observed *catalog.Record
 	var partial bool
-	if q.Has("lookup") {
-		record, err := h.Repository.Record(r.Context(), catalog.Song, mbid)
+	if ref != "" || q.Has("lookup") {
+		record, err := h.sourceRecord(r.Context(), catalog.Song, mbid, ref)
 		if err != nil {
 			return nil, err
 		}
 		observed = &record
+	}
+	if q.Has("lookup") {
 		if h.Lookup == nil {
 			partial = true
 		} else {
 			ctx, cancel := context.WithTimeout(r.Context(), 9*time.Second)
 			defer cancel()
-			extra, partial = h.Lookup(ctx, record)
+			extra, partial = h.Lookup(ctx, *observed)
 		}
 	}
-	reply, err := h.Repository.Sources(r.Context(), user, mbid, observed, extra)
+	var reply catalog.Sources
+	if ref == "" {
+		reply, err = h.Repository.Sources(r.Context(), user, mbid, observed, extra)
+	} else {
+		reply, err = h.Repository.IndexSources(r.Context(), user, *observed, ref, extra)
+	}
 	if err != nil {
 		return nil, err
 	}
 	reply.Partial = partial
-	h.presented.record(user, reply)
+	reply.SoulseekSearchID = h.peerSelection(user, reply.Recording.Identity, ref)
+	if ref == "" {
+		h.presented.record(user, reply)
+	}
 	return reply, nil
 }
 
@@ -142,13 +154,14 @@ func (h *CatalogHandlers) restore(w http.ResponseWriter, r *http.Request, user u
 }
 
 func (h *CatalogHandlers) offers(_ http.ResponseWriter, r *http.Request, _ uuid.UUID) (any, error) {
-	if r.URL.RawQuery != "" {
+	q, err := catalogQuery(r, "indexRef")
+	if err != nil {
 		return nil, catalog.ErrInvalid
 	}
 	if h.Offers == nil {
 		return nil, catalog.ErrUnavailable
 	}
-	album, err := h.Repository.Record(r.Context(), catalog.Album, r.PathValue("mb_id"))
+	album, err := h.sourceRecord(r.Context(), catalog.Album, r.PathValue("mb_id"), q.Get("indexRef"))
 	if err != nil {
 		return nil, err
 	}
@@ -158,6 +171,13 @@ func (h *CatalogHandlers) offers(_ http.ResponseWriter, r *http.Request, _ uuid.
 	items, partial, err := h.Offers(r.Context(), album.Artist, album.Title)
 	if err != nil {
 		return nil, catalog.ErrUnavailable
+	}
+	current, err := h.sourceRecord(r.Context(), catalog.Album, album.MBID, q.Get("indexRef"))
+	if err != nil {
+		return nil, err
+	}
+	if !reflect.DeepEqual(album.Identity, current.Identity) {
+		return nil, catalog.ErrChanged
 	}
 	if items == nil {
 		items = []ReleaseOffer{}

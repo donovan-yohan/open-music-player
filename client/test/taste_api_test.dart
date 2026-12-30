@@ -348,6 +348,22 @@ void main() {
     final picks = await api.personalPicks();
     expect(picks.indexAsOf, DateTime.utc(2026, 12, 28, 0, 1, 2));
     expect(picks.online, isFalse);
+    final ref = '${'ab' * 32}.0000000000000001';
+    expect(picks.songs.single.indexRef, isNull);
+    for (final invalid in [
+      null,
+      3,
+      {},
+      {nextId: ref},
+      {songId: 'bad'},
+      {songId: ref, nextId: ref}
+    ]) {
+      body['indexRefs'] = invalid;
+      await reject();
+    }
+    body['indexRefs'] = {songId: ref};
+    expect((await api.personalPicks()).songs.single.indexRef, ref);
+    body.remove('indexRefs');
     for (final source in ['musicbrainz', 'catalog']) {
       body['source'] = source;
       await reject();

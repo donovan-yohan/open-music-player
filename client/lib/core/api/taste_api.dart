@@ -274,12 +274,24 @@ extension PersonalDiscovery on CatalogApi {
     if ((source == 'index') != data.containsKey('indexAsOf')) _invalid();
     final indexAsOf =
         source == 'index' ? _indexTimestamp(data['indexAsOf']) : null;
+    final refs = data['indexRefs'];
+    if (data.containsKey('indexRefs') &&
+        (indexAsOf == null || refs is! Map<String, dynamic>)) {
+      _invalid();
+    }
     final seen = <String>{};
     List<CatalogEntry> shelf(String field) {
       final rows = data[field] as List;
       if (rows.length > 20) _invalid();
       return rows.map((item) {
-        final entry = CatalogEntry._parse(this, item);
+        if (item is! Map<String, dynamic> || item.containsKey('indexRef')) {
+          _invalid();
+        }
+        final entry = refs == null
+            ? CatalogEntry._parse(this, item)
+            : CatalogEntry._parse(
+                this, {...item, 'indexRef': refs[item['mbid']]},
+                snapshot: true);
         if (entry.kind != CatalogKind.song ||
             entry.trackId != null ||
             !seen.add(entry.mbid) ||
@@ -304,6 +316,7 @@ extension PersonalDiscovery on CatalogApi {
     }
 
     final songs = shelf('songs'), releases = shelf('releases');
+    if (refs != null && refs.length != seen.length) _invalid();
     if ((status == PickStatus.ready) != seen.isNotEmpty ||
         (revision == 'none' && status != PickStatus.noProfile)) {
       _invalid();

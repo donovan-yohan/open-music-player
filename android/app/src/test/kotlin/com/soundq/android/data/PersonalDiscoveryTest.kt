@@ -59,6 +59,11 @@ class PersonalDiscoveryTest {
         val api = f.catalogApi()
         val scope = api.session.capture()!!
         val malformed = listOf(
+            INDEX.dropLast(1) + ""","indexRefs":{}}""",
+            INDEX.dropLast(1) + ""","indexRefs":{"$COPY":"$snapshotRef"}}""",
+            INDEX.dropLast(1) + ""","indexRefs":{"$SONG":"$snapshotRef","$COPY":"$snapshotRef"}}""",
+            INDEX.dropLast(1) + ""","indexRefs":{"$SONG":"bad"}}""",
+            PICKS.dropLast(1) + ""","indexRefs":{"$SONG":"$snapshotRef"}}""",
             INDEX.replace("\"indexAsOf\":\"$STAMP\",", ""), INDEX.replace("\"$STAMP\"", "null"),
             INDEX.replace(STAMP, "2026-02-30T00:00:00Z"), INDEX.replace(STAMP, "2026-12-28"),
             INDEX.replace(STAMP, "2026-12-28T00:00Z"), INDEX.replace(STAMP, "2026-12-28T00:00:00-05:00"),

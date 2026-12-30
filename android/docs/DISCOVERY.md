@@ -17,7 +17,9 @@ import opens the landing page without enabling online artist matching.
 
 With an empty search, **For you** and **Release radar** show personal picks separately from
 **New releases**. A catalog song can offer **+** to save a permitted copy. For a metadata-only
-result, **Find sources** opens a search. A search is not a decision to import audio. The first
+result, **Find sources** opens the exact [recording](../../docs/recording-sources.md) when the
+server supplies a local reference. Online picks and older servers still use a text search.
+Opening Sources does not grant playback or contact peers. The first
 song in an empty private playlist can come from **Recommended songs**. If the catalog is absent
 or returns no usable suggestions, the sheet can offer matches from the current account's Library.
 **Add** uses the same private-playlist write and readback as Song radio. A confirmed first track

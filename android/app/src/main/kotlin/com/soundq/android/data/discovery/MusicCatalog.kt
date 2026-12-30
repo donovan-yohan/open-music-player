@@ -13,12 +13,17 @@ internal data class CatalogCopy(val recording: RecordingMbid, val sourceId: Stri
     init { canonicalMembershipId(recording.value); canonicalMembershipId(sourceId) }
 }
 
+internal data class IndexRef(val value: String) {
+    init { require(value.matches(Regex("[0-9a-f]{64}\\.[0-9a-f]{16}"))) }
+}
+
 class CatalogEntry internal constructor(
     val kind: DiscoveryResultType, val mbid: String, val title: String, val artist: String = "",
     val album: String = "", val version: String = "", val releaseDate: String = "", val durationMs: Long? = null,
     val trackId: TrackId? = null, val sourceId: String? = null, val canSave: Boolean = false,
     val reason: String = "", val artists: List<ArtistMbid> = emptyList(), val group: ReleaseGroupMbid? = null,
     internal val observedAt: Long = observations.incrementAndGet(),
+    internal val indexRef: IndexRef? = null,
 ) {
     // Public sequence numbers do not version personal Library membership or source decisions.
     private companion object { val observations = java.util.concurrent.atomic.AtomicLong() }
@@ -27,15 +32,19 @@ class CatalogEntry internal constructor(
         require(kind != DiscoveryResultType.All && title.isNotBlank())
         require(kind == DiscoveryResultType.Song || trackId == null && sourceId == null)
         require(!canSave || sourceId != null)
+        if (indexRef != null) {
+            require(kind == DiscoveryResultType.Song || kind == DiscoveryResultType.Album)
+            require(!canSave)
+        }
     }
     val recording get() = RecordingMbid(mbid).also { check(kind == DiscoveryResultType.Song) }
     internal val copy = sourceId?.let { CatalogCopy(recording, it) }
     internal val key = "${kind.name}:$mbid"
     internal fun entity() = DiscoveryEntity(kind, mbid, title, version, artist, releaseDate, indexed = this)
     internal fun withoutPlayback() = CatalogEntry(kind, mbid, title, artist, album, version, releaseDate,
-        durationMs, reason = reason, artists = artists, group = group, observedAt = observedAt)
+        durationMs, reason = reason, artists = artists, group = group, observedAt = observedAt, indexRef = indexRef)
     internal fun withSource(source: CatalogSource) = CatalogEntry(kind, mbid, title, artist, album, version, releaseDate,
-        durationMs, source.trackId, source.copy.sourceId, source.canSave, reason, artists, group, observedAt).also {
+        durationMs, source.trackId, source.copy.sourceId, source.canSave, reason, artists, group, observedAt, indexRef).also {
         require(source.copy.recording == recording && source.link == null)
     }
 }
@@ -52,9 +61,12 @@ class CatalogPage internal constructor(
 }
 
 internal enum class CatalogMatch { Owned, Authorized, Linked, Candidate }
+internal data class AudioFacts(val format: String?, val sizeBytes: Long?, val durationMs: Long?,
+    val bitrateKbps: Long?, val sampleRateHz: Long?, val origin: String? = null, val bitDepth: Long? = null)
+internal class PeerListings(val listings: List<AudioFacts>, val partial: Boolean)
 internal class CatalogSource(val copy: CatalogCopy, val match: CatalogMatch, val trackId: TrackId?,
     val link: ImportSource?, val canSave: Boolean, val uploadTitle: String? = null,
-    val uploader: String? = null, val durationMs: Long? = null)
+    val uploader: String? = null, val durationMs: Long? = null, val audio: AudioFacts? = null)
 internal class HiddenSource(val copy: CatalogCopy, val rejectionId: String, val label: String) {
     init {
         canonicalMembershipId(rejectionId)
@@ -62,7 +74,7 @@ internal class HiddenSource(val copy: CatalogCopy, val rejectionId: String, val 
     }
 }
 internal class CatalogSources(val recording: CatalogEntry, val sources: List<CatalogSource>, val partial: Boolean,
-    val hidden: List<HiddenSource>? = null)
+    val hidden: List<HiddenSource>? = null, val soulseekSearchId: String? = null)
 internal class ReleaseOffer(val title: String, val indexer: String, val sizeBytes: Long)
 internal class ReleaseOffers(val offers: List<ReleaseOffer>, val partial: Boolean)
 internal sealed interface CatalogSeed {
@@ -92,6 +104,18 @@ internal class MusicCatalog(private val api: SoundQApi) {
         return page(scope, "/catalog/search?$args", kind, offset, calls, valid)
     }
 
+    fun sourceSearch(scope: AccountScope, query: String, kind: DiscoveryResultType, offset: Int,
+        calls: DiscoveryCalls, valid: () -> Boolean): CatalogPage {
+        require(kind == DiscoveryResultType.Song || kind == DiscoveryResultType.Album)
+        require(api.recordingsAvailable.value?.let(api.session::discoveryCurrent) == true)
+        require(offset in 0..200 && query.isNotBlank() && query.codePointCount(0, query.length) <= 160)
+        val args = api.session.endpoint.base.newBuilder().addQueryParameter("kind", kind.name.lowercase())
+            .addQueryParameter("q", query).addQueryParameter("limit", "20").addQueryParameter("offset", offset.toString())
+            .build().encodedQuery
+        val reply = api.indexExchange(scope, "/catalog/source-search?$args", calls = calls, valid = valid)
+        return MusicCatalogJson.page(reply, kind, offset, 20, snapshot = true)
+    }
+
     fun releases(scope: AccountScope, offset: Int, calls: DiscoveryCalls, valid: () -> Boolean): CatalogPage {
         require(offset in 0..200)
         return page(scope, "/catalog/releases?limit=20&offset=$offset", DiscoveryResultType.Album, offset, calls, valid)
@@ -105,15 +129,29 @@ internal class MusicCatalog(private val api: SoundQApi) {
     }
 
     fun sources(scope: AccountScope, id: RecordingMbid, providers: Boolean = false,
-        calls: DiscoveryCalls? = null, valid: () -> Boolean): CatalogSources {
+        calls: DiscoveryCalls? = null, ref: IndexRef? = null, valid: () -> Boolean): CatalogSources {
         canonicalMembershipId(id.value)
-        val path = "/catalog/recordings/${id.value}/sources" + if (providers) "?lookup=providers" else ""
-        return MusicCatalogJson.sources(api.indexExchange(scope, path, calls = calls, valid = valid), id)
+        val query = listOfNotNull(ref?.let { "indexRef=${it.value}" }, "lookup=providers".takeIf { providers })
+        val path = "/catalog/recordings/${id.value}/sources" + if (query.isEmpty()) "" else "?" + query.joinToString("&")
+        return MusicCatalogJson.sources(api.indexExchange(scope, path, calls = calls, valid = valid), id, ref)
     }
 
-    fun offers(scope: AccountScope, album: ReleaseGroupMbid, calls: DiscoveryCalls, valid: () -> Boolean): ReleaseOffers {
+    fun soulseek(scope: AccountScope, page: CatalogSources, calls: DiscoveryCalls, valid: () -> Boolean): PeerListings {
+        val id = page.recording.recording
+        val search = requireNotNull(page.soulseekSearchId)
+        val body = buildJsonObject {
+            put("searchId", search)
+            page.recording.indexRef?.let { put("indexRef", it.value) }
+        }
+        val reply = api.indexExchange(scope, "/catalog/recordings/${id.value}/soulseek", body, calls, dispatch = valid, valid = valid)
+        return MusicCatalogJson.listings(reply, id, search)
+    }
+
+    fun offers(scope: AccountScope, album: ReleaseGroupMbid, calls: DiscoveryCalls, ref: IndexRef? = null,
+        valid: () -> Boolean): ReleaseOffers {
         canonicalMembershipId(album.value)
-        return MusicCatalogJson.offers(api.indexExchange(scope, "/catalog/release-groups/${album.value}/offers",
+        val query = ref?.let { "?indexRef=${it.value}" }.orEmpty()
+        return MusicCatalogJson.offers(api.indexExchange(scope, "/catalog/release-groups/${album.value}/offers$query",
             calls = calls, valid = valid))
     }
 
