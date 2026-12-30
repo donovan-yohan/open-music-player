@@ -27,7 +27,11 @@ class _MusicPreferences extends StatefulWidget {
   State<_MusicPreferences> createState() => _MusicPreferencesState();
 }
 
-enum _Confirm { match, remove }
+final class _Confirm {
+  const _Confirm.match() : removing = null;
+  const _Confirm.remove(TasteSource source) : removing = source;
+  final TasteSource? removing;
+}
 
 enum _Write { save, match, withdraw }
 
@@ -112,14 +116,14 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
     } catch (error) {
       if (!_active) return;
       setState(() => _message = error is ApiException && error.statusCode == 404
-          ? 'Update your SoundQ server to import YouTube Music preferences.'
+          ? 'Update your SoundQ server to manage listening imports.'
           : 'Could not load your preferences. Check your connection and try again.');
     } finally {
       if (_active && identical(_read, request)) setState(() => _read = null);
     }
   }
 
-  Future<void> _choose() async {
+  Future<void> _choose(TasteSource source) async {
     if (!_active || _busy || _profile == null) return;
     final picker = TakeoutRead();
     setState(() {
@@ -128,12 +132,13 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
     });
     bool current() => _active && identical(picker, _picker);
     try {
-      final draft = await picker.choose();
+      final draft = await picker.choose(source);
       if (!current() || draft == null) return;
       setState(() {
         if (draft.songs.isEmpty) {
-          _message =
-              'No songs found. Try the music library CSV or export your watch history as JSON.';
+          _message = source == TasteSource.spotify
+              ? 'No eligible songs found. Choose saved tracks or music history with plays of at least 30 seconds.'
+              : 'No songs found. Try the music library CSV or export your watch history as JSON.';
         } else {
           _draft = draft;
         }
@@ -141,12 +146,16 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
     } catch (error) {
       if (!current()) return;
       setState(() => _message = switch (error) {
-            PlatformException(code: 'conflict') =>
-              'Choose one export at a time, with one music library and one watch history at most.',
-            PlatformException(code: 'limit') =>
-              'This export is too large. Choose just the music library CSV or request a smaller export.',
+            PlatformException(code: 'conflict') => source == TasteSource.spotify
+                ? 'Choose files from one Spotify account and only one saved library.'
+                : 'Choose one export at a time, with one music library and one watch history at most.',
+            PlatformException(code: 'limit') => source == TasteSource.spotify
+                ? 'This export is too large. Choose fewer Spotify history files or just YourLibrary.json.'
+                : 'This export is too large. Choose just the music library CSV or request a smaller export.',
             PlatformException(code: 'busy') =>
               'The last export is still closing. Try again in a moment.',
+            _ when source == TasteSource.spotify =>
+              'Could not read this Spotify export. Try the original ZIP or choose saved tracks and music history as JSON.',
             _ =>
               'Could not read this export. Try the original Takeout ZIP, music library CSV or watch history (HTML or JSON).',
           });
@@ -204,24 +213,27 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
       'Artist matching is off.',
       action: _Write.withdraw);
 
-  Future<void> _openTakeout() async {
+  Future<void> _openExport(TasteSource source) async {
+    final url = switch (source) {
+      TasteSource.youtube => Uri.https('takeout.google.com', '/'),
+      TasteSource.spotify => Uri.https('www.spotify.com', '/account/privacy/'),
+    };
     try {
-      if (await launchUrl(Uri.https('takeout.google.com', '/'),
-          mode: LaunchMode.externalApplication)) {
+      if (await launchUrl(url, mode: LaunchMode.externalApplication)) {
         return;
       }
     } catch (_) {
       // The address below also works when there is no default browser.
     }
     if (_active && !_busy) {
-      setState(() => _message = 'Open takeout.google.com in a browser.');
+      setState(() => _message = 'Open $url in a browser.');
     }
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('YouTube Music')),
+      appBar: AppBar(title: const Text('Listening imports')),
       body: Align(
           alignment: Alignment.topCenter,
           child: ConstrainedBox(
@@ -236,7 +248,7 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
   Widget _body() {
     if (!_active) {
       return const Text(
-          'Your session changed. Reopen YouTube Music from Settings.');
+          'Your session changed. Reopen Listening imports from Settings.');
     }
     final profile = _profile;
     if (_busy) {
@@ -269,12 +281,13 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
           bindings: {const SingleActivator(LogicalKeyboardKey.escape): cancel},
           child: TakeoutReview(
             draft: draft,
-            replacing: profile.songCount > 0,
+            profile: profile,
             onCancel: cancel,
             onSave: (songs) => _write(
                 profile,
-                (current) => profile.replace(songs, current: current),
-                'Preferences saved.'),
+                (current) =>
+                    profile.replace(draft.source, songs, current: current),
+                '${draft.source.label} preferences saved.'),
           ));
     }
     return ListView(padding: const EdgeInsets.only(bottom: 32), children: [
@@ -292,75 +305,82 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
                 TextButton(onPressed: _load, child: const Text('Check status')))
       else if (_confirm != null)
         ..._confirmation(profile, _confirm!)
-      else if (profile.songCount == 0)
-        ..._setup()
       else
-        ..._saved(profile),
+        ..._imports(profile),
     ]);
   }
 
-  List<Widget> _setup() => [
-        Text('Import from Google Takeout',
-            style: Theme.of(context).textTheme.headlineSmall),
-        const SizedBox(height: 8),
-        const Text(
-            'Use your YouTube Music library and listening history to tune Discover and Song radio on every device signed in to this SoundQ account.'),
-        const SizedBox(height: 16),
-        Wrap(
-            spacing: 16,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
+  List<Widget> _source(TasteProfile profile, TasteSource source) {
+    final songs = profile.selection(source).songCount;
+    final spotify = source == TasteSource.spotify;
+    return [
+      const Divider(height: 32),
+      Text(source.label, style: Theme.of(context).textTheme.titleMedium),
+      const SizedBox(height: 4),
+      Text(songs > 0
+          ? '$songs ${songs == 1 ? 'song' : 'songs'} imported'
+          : spotify
+              ? 'Choose a Spotify ZIP or select saved tracks and music history JSON files together.'
+              : 'Choose Google Takeout ZIP files, a music library CSV or watch history in HTML or JSON.'),
+      const SizedBox(height: 8),
+      Wrap(
+          spacing: 12,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            if (songs == 0)
               FilledButton.icon(
-                  onPressed: _choose,
+                  onPressed: () => _choose(source),
                   icon: const Icon(Icons.folder_open, size: 20),
-                  label: const Text('Choose export')),
-              TextButton.icon(
-                  onPressed: _openTakeout,
-                  icon: const Icon(Icons.open_in_new, size: 20),
-                  label: const Text('Open Google Takeout')),
-            ]),
-        const Divider(height: 40),
-        Text('Which files?', style: Theme.of(context).textTheme.titleMedium),
-        const SizedBox(height: 8),
-        const Text(
-            'In Google Takeout, choose YouTube and YouTube Music. Select the ZIP files from one export together, or choose your music library (CSV), watch history (HTML or JSON), or both.'),
-        const SizedBox(height: 24),
-        Text('What stays on this Mac?',
-            style: Theme.of(context).textTheme.titleMedium),
-        const SizedBox(height: 8),
-        const Text(
-            'SoundQ reads the export here. You review the songs before sending any preferences. Your files and raw history stay on this Mac. Importing won’t add songs to your Library or count as plays.'),
-      ];
+                  label: Text('Import ${source.label}'))
+            else ...[
+              OutlinedButton(
+                  onPressed: () => _choose(source),
+                  child: Text('Replace ${source.label}')),
+              TextButton(
+                  onPressed: () => _ask(_Confirm.remove(source)),
+                  child: Text('Remove ${source.label}')),
+            ],
+            TextButton.icon(
+                onPressed: () => _openExport(source),
+                icon: const Icon(Icons.open_in_new, size: 18),
+                label: Text(
+                    spotify ? 'Request Spotify data' : 'Open Google Takeout')),
+          ]),
+    ];
+  }
 
-  List<Widget> _saved(TasteProfile profile) {
+  List<Widget> _imports(TasteProfile profile) {
     final songs = profile.songCount, artists = profile.artistCount;
     final linked = profile.onlineArtistCount;
     final theme = Theme.of(context).textTheme;
     return [
-      Text(
-          '$songs ${songs == 1 ? 'song' : 'songs'} · $artists ${artists == 1 ? 'artist' : 'artists'}',
-          style: theme.headlineSmall),
-      const SizedBox(height: 8),
-      const Text(
-          'These preferences tune Discover and Song radio on this account, including on Android.'),
-      const SizedBox(height: 16),
-      Wrap(
-          spacing: 16,
-          runSpacing: 8,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            FilledButton(
-                onPressed: () => Navigator.of(context).pop(true),
-                child: const Text('Open Discover')),
-            TextButton(onPressed: _choose, child: const Text('Replace import')),
-            TextButton(
-                onPressed: () => _ask(_Confirm.remove),
-                child: const Text('Remove import')),
-          ]),
-      const Divider(height: 40),
-      Text('Top artists', style: theme.titleMedium),
-      ..._samples(profile),
+      if (songs == 0)
+        const Text(
+            'Import either service or both to tune Discover and Song radio across your account.')
+      else ...[
+        Wrap(
+            spacing: 24,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                  '$songs ${songs == 1 ? 'song' : 'songs'} · $artists ${artists == 1 ? 'artist' : 'artists'}',
+                  style: theme.headlineSmall),
+              FilledButton(
+                  onPressed: () => Navigator.of(context).pop(true),
+                  child: const Text('Open Discover')),
+            ]),
+        const SizedBox(height: 8),
+        const Text(
+            'Discover and Song radio use your imports across your account. Shared songs count once.'),
+      ],
+      for (final source in TasteSource.values) ..._source(profile, source),
+      if (songs > 0) ...[
+        const Divider(height: 32),
+        Text('Top artists', style: theme.titleMedium),
+        ..._samples(profile),
+      ],
       if (profile.canMatch || linked > 0) ...[
         const Divider(height: 40),
         Text('Artist matching', style: theme.titleMedium),
@@ -372,12 +392,15 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
             alignment: Alignment.centerLeft,
             child: TextButton(
               onPressed: linked == 0
-                  ? () => _ask(_Confirm.match)
+                  ? () => _ask(const _Confirm.match())
                   : () => _withdraw(profile),
               child: Text(
                   linked == 0 ? 'Review artist matching' : 'Turn off matching'),
             )),
       ],
+      const Divider(height: 32),
+      const Text(
+          'Review songs before saving. The files and raw history stay on this Mac. Imports don’t add songs to your Library or count as plays.'),
     ];
   }
 
@@ -392,14 +415,20 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
           child: Text('${song.artist} · ${song.title}')));
 
   List<Widget> _confirmation(TasteProfile profile, _Confirm action) {
-    final remove = action == _Confirm.remove;
+    final source = action.removing;
     return [
-      Text(remove ? 'Remove this import?' : 'Match artists with MusicBrainz?',
+      Text(
+          source != null
+              ? 'Remove the ${source.label} import?'
+              : 'Match artists with MusicBrainz?',
           style: Theme.of(context).textTheme.headlineSmall),
       const SizedBox(height: 8),
-      if (remove)
-        const Text(
-            'SoundQ will remove these preferences and stop artist matching across your account. Your Library, playlists and listening history won’t change.')
+      if (source != null)
+        Text(
+            'SoundQ will remove ${source.label} preferences across your account. '
+            '${profile.selection(source.other).songCount > 0 ? 'Your ${source.other.label} import will stay. ' : ''}'
+            '${profile.onlineArtistCount > 0 ? 'Artist matching will turn off. ' : ''}'
+            'Your Library, playlists and listening history won’t change.')
       else ...[
         const Text(
             'Your server will send these artist and song names to MusicBrainz:'),
@@ -418,17 +447,18 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
                 onPressed: () => setState(() => _confirm = null),
                 child: const Text('Cancel')),
             FilledButton(
-                onPressed: () => remove
+                onPressed: () => source != null
                     ? _write(
                         profile,
-                        (current) => profile.remove(current: current),
-                        'Import removed.')
+                        (current) => profile.remove(source, current: current),
+                        '${source.label} import removed.')
                     : _write(
                         profile,
                         (current) => profile.match(true, current: current),
                         null,
                         action: _Write.match),
-                child: Text(remove ? 'Confirm removal' : 'Match artists')),
+                child:
+                    Text(source != null ? 'Confirm removal' : 'Match artists')),
           ]),
     ];
   }

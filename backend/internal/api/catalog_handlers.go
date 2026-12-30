@@ -119,9 +119,14 @@ func (r *Router) registerCatalog() {
 			authorized(w, req.WithContext(ctx))
 		})
 	}
-	register("GET /api/v1/me/discovery/taste", 4*time.Second, h.tasteSummary)
-	register("POST /api/v1/me/discovery/taste", 7*time.Second, h.replaceTaste)
-	register("POST /api/v1/me/discovery/taste/match", 15*time.Second, h.matchTaste)
+	legacy := tasteEndpoint{CatalogHandlers: h}
+	imports := tasteEndpoint{CatalogHandlers: h, multiSource: true}
+	register("GET /api/v1/me/discovery/taste", 4*time.Second, legacy.tasteSummary)
+	register("POST /api/v1/me/discovery/taste", 7*time.Second, legacy.replaceTaste)
+	register("POST /api/v1/me/discovery/taste/match", 15*time.Second, legacy.matchTaste)
+	register("GET /api/v1/me/discovery/taste/imports", 4*time.Second, imports.tasteSummary)
+	register("POST /api/v1/me/discovery/taste/imports", 7*time.Second, imports.replaceTaste)
+	register("POST /api/v1/me/discovery/taste/imports/match", 15*time.Second, imports.matchTaste)
 	register("GET /api/v1/me/discovery/picks", 15*time.Second, h.tastePicks)
 	register("GET /api/v1/me/discovery/starters", radioRequestTimeout, r.libraryStarters)
 	register("GET /api/v1/catalog/search", 3*time.Second, h.search)

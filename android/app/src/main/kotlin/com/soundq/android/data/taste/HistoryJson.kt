@@ -4,24 +4,55 @@ import java.io.Reader
 
 // Bound each object before allocating its values. Reject duplicate keys rather than
 // letting a second header, title or products array overwrite contrary evidence.
-internal class HistoryJson(private val input: Reader) {
+internal class HistoryJson(private val input: Reader, private val typed: Boolean = false) {
+    object JsonNull
     private var next = input.read()
     private var remaining = 16384
     private var nodes = 0
     private val literal = Regex("""true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[Ee][+-]?[0-9]+)?""")
 
     fun records(consume: (Map<*, *>) -> Unit) {
+        array { consume(it as Map<*, *>) }
+        end()
+    }
+
+    // The library's other arrays (albums, shows, etc.) can also be large.
+    // Validate and discard them one element at a time, just like history.
+    fun musicRows(consume: (library: Boolean, row: Map<*, *>?) -> Unit): Boolean {
+        val library = take('{')
+        if (library) {
+            val keys = mutableSetOf<String>()
+            do {
+                val key = string()
+                require(keys.size < 128 && keys.add(key))
+                expect(':')
+                whitespace()
+                when {
+                    key == "tracks" -> array { consume(true, it as? Map<*, *>) }
+                    next == '['.code -> array { }
+                    else -> value(0)
+                }
+            } while (take(','))
+            expect('}')
+            require("tracks" in keys)
+        } else array { consume(false, it as? Map<*, *>) }
+        end()
+        return library
+    }
+
+    private fun array(consume: (Any) -> Unit) {
         expect('[')
         if (!take(']')) {
             do {
                 remaining = 16384
                 nodes = 0
-                val record = value(0)
-                require(record is Map<*, *>)
-                consume(record)
+                consume(value(0))
             } while (take(','))
             expect(']')
         }
+    }
+
+    private fun end() {
         whitespace()
         require(next == -1)
     }
@@ -77,7 +108,13 @@ internal class HistoryJson(private val input: Reader) {
             }
         }
         require(literal.matches(token))
-        return Unit // Non-string primitives never supply music evidence.
+        if (!typed) return Unit
+        return when (token) {
+            "null" -> JsonNull
+            "true" -> true
+            "false" -> false
+            else -> token.toLongOrNull() ?: Unit
+        }
     }
 
     private fun string(): String = buildString {
@@ -105,5 +142,12 @@ internal class HistoryJson(private val input: Reader) {
             }
         }
         advance()
+        if (typed) {
+            var i = 0
+            while (i < length) {
+                val c = get(i++)
+                if (c.isSurrogate()) require(c.isHighSurrogate() && i < length && get(i++).isLowSurrogate())
+            }
+        }
     }
 }

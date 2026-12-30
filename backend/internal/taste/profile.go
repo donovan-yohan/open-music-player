@@ -3,6 +3,7 @@ package taste
 
 import (
 	"cmp"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -26,16 +27,15 @@ type Song struct {
 
 type Profile struct {
 	Revision      string
+	Imports       Imports
 	Songs         []Song
 	OnlineArtists []string
 }
 
 type Summary struct {
+	SelectionSummary
 	Revision          string `json:"revision"`
-	SongCount         int    `json:"songCount"`
-	ArtistCount       int    `json:"artistCount"`
 	OnlineArtistCount int    `json:"onlineArtistCount"`
-	Samples           []Song `json:"samples"`
 	CanMatch          bool   `json:"canMatch"`
 }
 
@@ -45,8 +45,12 @@ func Key(s string) string {
 	return strings.ToLower(norm.NFC.String(strings.Join(strings.Fields(s), " ")))
 }
 
+// A Spotify link stands in for a missing name. "Spotify: Live Session" is a title.
+var spotifyURI = regexp.MustCompile(`(?i)\bspotify:[a-z]+:\S`)
+
 func validText(s string, limit int) bool {
 	return len(s) > 0 && len(s) <= limit && s == strings.TrimSpace(s) && !strings.Contains(s, "://") &&
+		!spotifyURI.MatchString(s) &&
 		!strings.ContainsFunc(s, func(r rune) bool { return unicode.IsControl(r) || r == utf8.RuneError })
 }
 
@@ -119,10 +123,5 @@ func (i Index) Affinity(artist, title string) int {
 }
 
 func (p Profile) Summary() Summary {
-	artists := p.Index().Artists
-	s := Summary{Revision: p.Revision, SongCount: len(p.Songs), ArtistCount: len(artists), OnlineArtistCount: len(p.OnlineArtists), Samples: []Song{}}
-	for _, a := range artists[:min(MaxLookups, len(artists))] {
-		s.Samples = append(s.Samples, a.Sample)
-	}
-	return s
+	return Summary{SelectionSummary: summarize(p.Songs), Revision: p.Revision, OnlineArtistCount: len(p.OnlineArtists)}
 }

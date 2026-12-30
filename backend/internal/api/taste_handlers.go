@@ -2,14 +2,12 @@ package api
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -45,7 +43,28 @@ func (h *CatalogHandlers) tastePicks(_ http.ResponseWriter, r *http.Request, use
 	return page, err
 }
 
-func (h *CatalogHandlers) tasteSummary(_ http.ResponseWriter, r *http.Request, user uuid.UUID) (any, error) {
+type tasteEndpoint struct {
+	*CatalogHandlers
+	multiSource bool
+}
+
+// An older client labels every sample as YouTube. It cannot review a combined
+// selection, including the samples that would leave the server for matching.
+func (h tasteEndpoint) checkReview(ctx context.Context, user uuid.UUID, revision string) error {
+	if h.multiSource {
+		return nil
+	}
+	p, err := h.Repository.Taste(ctx, user)
+	if err != nil {
+		return err
+	}
+	if p.Revision != revision || len(p.Imports.Spotify) != 0 {
+		return catalog.ErrChanged
+	}
+	return nil
+}
+
+func (h tasteEndpoint) tasteSummary(_ http.ResponseWriter, r *http.Request, user uuid.UUID) (any, error) {
 	if r.URL.RawQuery != "" {
 		return nil, catalog.ErrInvalid
 	}
@@ -53,19 +72,28 @@ func (h *CatalogHandlers) tasteSummary(_ http.ResponseWriter, r *http.Request, u
 	if err != nil {
 		return nil, err
 	}
+	if !h.multiSource && len(p.Imports.Spotify) != 0 {
+		return nil, catalog.ErrChanged
+	}
 	return h.describeTaste(r.Context(), p), nil
 }
 
-func (h *CatalogHandlers) describeTaste(ctx context.Context, p taste.Profile) taste.Summary {
+func (h tasteEndpoint) describeTaste(ctx context.Context, p taste.Profile) any {
 	s := p.Summary()
 	if h.TasteOnline != nil && s.SongCount > 0 && s.OnlineArtistCount == 0 {
 		_, err := h.Repository.Publication(ctx)
 		s.CanMatch = errors.Is(err, catalog.ErrUnpublished)
 	}
-	return s
+	if !h.multiSource {
+		return s
+	}
+	return struct {
+		taste.Summary
+		Imports map[taste.Source]taste.SelectionSummary `json:"imports"`
+	}{s, p.Imports.Summaries()}
 }
 
-func (h *CatalogHandlers) matchTaste(w http.ResponseWriter, r *http.Request, user uuid.UUID) (any, error) {
+func (h tasteEndpoint) matchTaste(w http.ResponseWriter, r *http.Request, user uuid.UUID) (any, error) {
 	select {
 	case h.tasteWrites <- struct{}{}:
 		defer func() { <-h.tasteWrites }()
@@ -77,6 +105,9 @@ func (h *CatalogHandlers) matchTaste(w http.ResponseWriter, r *http.Request, use
 	fields, err := catalogBody(w, r, map[string]any{"revision": &revision, "enabled": &enabled})
 	if err != nil || !catalog.ValidID(revision) || !fields["enabled"] {
 		return nil, catalog.ErrInvalid
+	}
+	if err := h.checkReview(r.Context(), user, revision); err != nil {
+		return nil, err
 	}
 	var p taste.Profile
 	if enabled {
@@ -93,34 +124,44 @@ func (h *CatalogHandlers) matchTaste(w http.ResponseWriter, r *http.Request, use
 	return h.describeTaste(r.Context(), p), nil
 }
 
-func (h *CatalogHandlers) replaceTaste(w http.ResponseWriter, r *http.Request, user uuid.UUID) (any, error) {
+func (h tasteEndpoint) replaceTaste(w http.ResponseWriter, r *http.Request, user uuid.UUID) (any, error) {
 	select {
 	case h.tasteWrites <- struct{}{}:
 		defer func() { <-h.tasteWrites }()
 	default:
 		return nil, catalog.ErrUnavailable
 	}
-	var p taste.Profile
+	var revision string
 	var remove bool
 	var raw json.RawMessage
-	fields, err := boundedCatalogBody(w, r, 2<<20, map[string]any{"revision": &p.Revision, "songs": &raw, "remove": &remove})
-	if err != nil || (p.Revision != taste.NoRevision && !catalog.ValidID(p.Revision)) || fields["remove"] != remove || fields["songs"] == remove {
+	source := taste.YouTube
+	allowed := map[string]any{"revision": &revision, "songs": &raw, "remove": &remove}
+	if h.multiSource {
+		allowed["source"] = &source
+	}
+	fields, err := boundedCatalogBody(w, r, 2<<20, allowed)
+	if err != nil || (revision != taste.NoRevision && !catalog.ValidID(revision)) || fields["remove"] != remove || fields["songs"] == remove ||
+		fields["source"] != h.multiSource || (source != taste.YouTube && source != taste.Spotify) {
 		return nil, catalog.ErrInvalid
 	}
+	var songs []taste.Song
 	if !remove {
-		p.Songs, err = decodeTasteSongs(raw)
+		songs, err = decodeTasteSongs(raw)
 		if err != nil {
 			return nil, err
 		}
 	}
-	saved, err := h.Repository.ReplaceTaste(r.Context(), user, p)
+	if err := h.checkReview(r.Context(), user, revision); err != nil {
+		return nil, err
+	}
+	saved, err := h.Repository.ReplaceTaste(r.Context(), user, revision, source, songs)
 	if err != nil {
 		return nil, err
 	}
 	return h.describeTaste(r.Context(), saved), nil
 }
 
-// Decode only the phone's bounded summary. Refuse extra fields at both levels,
+// Decode only the reviewed selection. Refuse extra fields at both levels,
 // including well-formed but raw history, video URLs and caller-supplied identities.
 func decodeTasteSongs(raw []byte) ([]taste.Song, error) {
 	d := json.NewDecoder(bytes.NewReader(raw))
@@ -149,8 +190,6 @@ func decodeTasteSongs(raw []byte) ([]taste.Song, error) {
 	if end, err := d.Token(); err != nil || end != json.Delim(']') || len(songs) == 0 || d.Decode(new(any)) != io.EOF {
 		return nil, catalog.ErrInvalid
 	}
-	slices.SortFunc(songs, func(a, b taste.Song) int {
-		return cmp.Or(cmp.Compare(b.Weight, a.Weight), strings.Compare(a.Artist, b.Artist), strings.Compare(a.Title, b.Title))
-	})
+	slices.SortFunc(songs, taste.CompareSongs)
 	return songs, nil
 }

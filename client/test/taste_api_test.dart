@@ -8,18 +8,28 @@ import 'package:open_music_player/shared/models/playlist.dart';
 import 'support/catalog_fixture.dart';
 
 const sample = {'artist': 'Circuit', 'title': 'Rain', 'weight': 72};
+const coast = {'artist': 'Paper Moons', 'title': 'Skyline', 'weight': 36};
+Map<String, Object> selection(List<Map<String, Object>> samples) => {
+      'songCount': samples.length,
+      'artistCount': samples.length,
+      'samples': samples,
+    };
+
 Map<String, Object> status(
         {String revision = 'none',
         bool saved = false,
+        bool spotify = false,
         bool canMatch = false,
         int linked = 0}) =>
     {
       'revision': revision,
-      'songCount': saved ? 1 : 0,
-      'artistCount': saved ? 1 : 0,
+      ...selection([if (saved) sample, if (spotify) coast]),
       'onlineArtistCount': linked,
       'canMatch': canMatch,
-      'samples': [if (saved) sample],
+      'imports': {
+        'youtube': selection([if (saved) sample]),
+        'spotify': selection([if (spotify) coast]),
+      },
     };
 
 void main() {
@@ -36,30 +46,33 @@ void main() {
     final api = CatalogApi(wire.api);
     final profile = await api.taste();
     final selected = TasteSong.parse(sample);
-    final saved = await profile.replace([selected], current: () => true);
+    final saved = await profile.replace(TasteSource.youtube, [selected],
+        current: () => true);
     expect(saved.samples.single.title, 'Rain');
     final linked = await saved.match(true, current: () => true);
-    final cleared = await linked.remove(current: () => true);
+    final cleared =
+        await linked.remove(TasteSource.youtube, current: () => true);
     expect(cleared.songCount, 0);
     expect(wire.requests.map((o) => [o.method, o.path, o.data]), [
-      ['GET', '/me/discovery/taste', null],
+      ['GET', '/me/discovery/taste/imports', null],
       [
         'POST',
-        '/me/discovery/taste',
+        '/me/discovery/taste/imports',
         {
           'revision': 'none',
+          'source': 'youtube',
           'songs': [sample]
         }
       ],
       [
         'POST',
-        '/me/discovery/taste/match',
+        '/me/discovery/taste/imports/match',
         {'revision': songId, 'enabled': true}
       ],
       [
         'POST',
-        '/me/discovery/taste',
-        {'revision': nextId, 'remove': true}
+        '/me/discovery/taste/imports',
+        {'revision': nextId, 'source': 'youtube', 'remove': true}
       ],
     ]);
     for (final request in wire.requests) {
@@ -73,8 +86,80 @@ void main() {
         () => TasteSong.parse({...sample, 'weight': 0}), throwsFormatException);
     await expectLater(
         profile.match(true, current: () => true), throwsStateError);
-    await expectLater(saved.replace([], current: () => true), throwsStateError);
+    await expectLater(
+        saved.replace(TasteSource.youtube, [], current: () => true),
+        throwsStateError);
     expect(wire.requests, hasLength(4));
+  });
+
+  test('Spotify receipt keeps YouTube, even when the same song ranks higher',
+      () async {
+    final higher = {...sample, 'weight': 92};
+    final original = status(revision: songId, saved: true, linked: 1);
+    final both = {
+      ...status(revision: nextId),
+      ...selection([higher]),
+      'imports': {
+        'youtube': selection([sample]),
+        'spotify': selection([higher])
+      },
+    };
+    var reply = both;
+    final wire =
+        CatalogWire((o) => jsonReply(o.method == 'GET' ? original : reply));
+    final profile = await CatalogApi(wire.api).taste();
+    Future<TasteProfile> save() =>
+        profile.replace(TasteSource.spotify, [TasteSong.parse(higher)],
+            current: () => true);
+    final updated = await save();
+    expect(updated.songCount, 1);
+    expect(updated.samples.single.weight, 92);
+    expect(updated.selection(TasteSource.youtube).samples.single.weight, 72);
+    expect(updated.onlineArtistCount, 0);
+    expect(wire.requests.last.data, {
+      'source': 'spotify',
+      'revision': songId,
+      'songs': [higher]
+    });
+    reply = {
+      ...both,
+      'imports': {
+        'youtube': selection([]),
+        'spotify': selection([higher])
+      }
+    };
+    await expectLater(save(), throwsFormatException);
+    reply = status(revision: lastId);
+    await expectLater(updated.remove(TasteSource.spotify, current: () => true),
+        throwsFormatException);
+    reply = status(revision: lastId, saved: true);
+    final restored =
+        await updated.remove(TasteSource.spotify, current: () => true);
+    expect(restored.samples.single.weight, 72);
+    expect(wire.requests.last.data,
+        {'revision': nextId, 'source': 'spotify', 'remove': true});
+  });
+
+  test('two full imports fit, impossible totals and legacy replies do not',
+      () async {
+    final both = status(revision: songId, saved: true, spotify: true);
+    final groups = both['imports'] as Map;
+    for (final group in groups.values) {
+      group['songCount'] = 2048;
+    }
+    both['songCount'] = 4096;
+    final wire = CatalogWire((o) => jsonReply(both));
+    final api = CatalogApi(wire.api);
+    expect((await api.taste()).songCount, 4096);
+    for (final count in [2047, 4097]) {
+      both['songCount'] = count;
+      await expectLater(api.taste(), throwsFormatException);
+    }
+    both['songCount'] = 2048;
+    both.remove('imports');
+    await expectLater(api.taste(), throwsFormatException);
+    expect(wire.requests.map((o) => o.path).toSet(),
+        {'/me/discovery/taste/imports'});
   });
 
   test('a write cannot substitute songs or grant unreviewed matching',
@@ -87,7 +172,7 @@ void main() {
     final profile = await api.taste();
     final selection = [TasteSong.parse(sample)];
     Future<TasteProfile> save() =>
-        profile.replace(selection, current: () => true);
+        profile.replace(TasteSource.youtube, selection, current: () => true);
     reply['samples'] = [
       {...sample, 'title': 'Unreviewed'}
     ];
@@ -117,11 +202,13 @@ void main() {
         throwsA(
             isA<ApiException>().having((e) => e.statusCode, 'status', 409)));
     expect(wire.requests.last.data, {'revision': songId, 'enabled': false});
-    await expectLater(profile.remove(current: () => false), throwsStateError);
+    await expectLater(profile.remove(TasteSource.youtube, current: () => false),
+        throwsStateError);
     await wire.storage
         .saveTokens(accessToken: 'another', refreshToken: 'fixture');
     await expectLater(
-        profile.replace([TasteSong.parse(sample)], current: () => true),
+        profile.replace(TasteSource.youtube, [TasteSong.parse(sample)],
+            current: () => true),
         throwsStateError);
     expect(wire.requests, hasLength(2));
   });
@@ -160,7 +247,7 @@ void main() {
     final old = Completer<void>(), fresh = Completer<void>();
     final first = Completer<void>(), second = Completer<void>();
     final wire = CatalogWire((o) async {
-      if (o.path == '/me/discovery/taste') {
+      if (o.path == '/me/discovery/taste/imports') {
         return jsonReply(o.method == 'GET'
             ? status(revision: songId, saved: true)
             : status(revision: nextId));
@@ -190,7 +277,7 @@ void main() {
     final profile = await api.taste();
     final retired = expectLater(api.personalPicks(), throwsStateError);
     await first.future;
-    await profile.remove(current: () => true);
+    await profile.remove(TasteSource.youtube, current: () => true);
     // The server can have admitted the read after committing the change but
     // before the response arrived. Ignore its result without cancelling it.
     final reads = wire.requests.where((o) => o.path.endsWith('/picks'));

@@ -22,7 +22,7 @@ import '../../core/providers/settings_provider.dart';
 import '../dj/dj_deck_copy.dart';
 import '../../shared/formatters/byte_formatter.dart';
 import 'listening_history_screen.dart';
-import 'youtube_music_screen.dart';
+import 'listening_imports_screen.dart';
 
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key});
@@ -133,9 +133,8 @@ class _AccountSection extends ConsumerWidget {
           if (supportsTakeout && authState.isAuthenticated)
             ListTile(
               leading: const Icon(Icons.library_music_outlined),
-              title: const Text('YouTube Music'),
-              subtitle:
-                  const Text('Import or manage Google Takeout preferences'),
+              title: const Text('Listening imports'),
+              subtitle: const Text('YouTube Music and Spotify'),
               trailing: const Icon(Icons.chevron_right),
               onTap: () async {
                 final client = legacy_provider.Provider.of<ApiClient>(context,

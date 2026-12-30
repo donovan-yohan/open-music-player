@@ -10,8 +10,10 @@ import org.junit.Assert.*
 import org.junit.Test
 
 private const val SAMPLE = """{"artist":"Ária","title":"Summer","weight":70}"""
-private const val INITIAL = """{"revision":"none","songCount":0,"artistCount":0,"samples":[],"onlineArtistCount":0,"canMatch":false}"""
-private const val IMPORTED = """{"revision":"$SONG","songCount":1,"artistCount":1,"samples":[$SAMPLE],"onlineArtistCount":0,"canMatch":true}"""
+private const val EMPTY_SELECTION = """{"songCount":0,"artistCount":0,"samples":[]}"""
+private const val ONE_SELECTION = """{"songCount":1,"artistCount":1,"samples":[$SAMPLE]}"""
+private const val INITIAL = """{"revision":"none","songCount":0,"artistCount":0,"samples":[],"onlineArtistCount":0,"canMatch":false,"imports":{"youtube":$EMPTY_SELECTION,"spotify":$EMPTY_SELECTION}}"""
+private const val IMPORTED = """{"revision":"$SONG","songCount":1,"artistCount":1,"samples":[$SAMPLE],"onlineArtistCount":0,"canMatch":true,"imports":{"youtube":$ONE_SELECTION,"spotify":$EMPTY_SELECTION}}"""
 private const val PICKS = """{"revision":"$SONG","status":"ready","source":"catalog","songs":[$ENTRY],"releases":[]}"""
 private fun privateJSON(body: String) = MockResponse.Builder().addHeader("Content-Type", "application/json")
     .addHeader("Cache-Control", "private, no-store").body(body).build()
@@ -153,25 +155,81 @@ class PersonalDiscoveryTest {
         val before = api.personal.profile(scope,calls) { true }
         assertEquals(0,before.songCount)
         f.server.enqueue(privateJSON(IMPORTED))
-        val receipt = api.personal.replace(scope,before,listOf(TasteSong("Ária","Summer",70)),calls) { true }
+        val receipt = api.personal.replace(scope,before,TasteSource.YouTube,listOf(TasteSong("Ária","Summer",70)),calls) { true }
         assertTrue(receipt.canMatch)
         assertEquals(2,f.server.requestCount)
         assertEquals("GET",f.server.takeRequest().method)
         val submit = f.server.takeRequest()
-        assertEquals("/api/v1/me/discovery/taste",submit.url.encodedPath)
+        assertEquals("/api/v1/me/discovery/taste/imports",submit.url.encodedPath)
         assertEquals("POST",submit.method)
         assertNull(submit.url.query)
-        assertEquals(Json.parseToJsonElement("""{"revision":"none","songs":[$SAMPLE]}"""),Json.parseToJsonElement(submit.body!!.utf8()))
-        val linked = IMPORTED.replace(SONG,CREDIT).replace("Count\":0","Count\":1").replace("true","false")
+        assertEquals(Json.parseToJsonElement("""{"revision":"none","source":"youtube","songs":[$SAMPLE]}"""),Json.parseToJsonElement(submit.body!!.utf8()))
+        val linked = IMPORTED.replace(SONG,CREDIT).replace("onlineArtistCount\":0","onlineArtistCount\":1").replace("true","false")
         f.server.enqueue(privateJSON(linked))
         val after = api.personal.match(scope,receipt,true,calls) { true }
         assertEquals(1,after.onlineArtistCount)
         val req = f.server.takeRequest()
-        assertEquals("/api/v1/me/discovery/taste/match",req.url.encodedPath)
+        assertEquals("/api/v1/me/discovery/taste/imports/match",req.url.encodedPath)
         assertEquals(Json.parseToJsonElement("""{"revision":"$SONG","enabled":true}"""),Json.parseToJsonElement(req.body!!.utf8()))
         f.server.enqueue(privateJSON(INITIAL.replace("none",GROUP)))
-        assertEquals(0,api.personal.remove(scope,after,calls) { true }.songCount)
-        assertEquals(Json.parseToJsonElement("""{"revision":"$CREDIT","remove":true}"""),Json.parseToJsonElement(f.server.takeRequest().body!!.utf8()))
+        assertEquals(0,api.personal.remove(scope,after,TasteSource.YouTube,calls) { true }.songCount)
+        assertEquals(Json.parseToJsonElement("""{"revision":"$CREDIT","source":"youtube","remove":true}"""),Json.parseToJsonElement(f.server.takeRequest().body!!.utf8()))
+    }
+
+    @Test fun sourceReceiptsKeepTheOtherSelectionAndCountOneOverlappingSong() = HttpsFixture().use { f ->
+        val api = f.catalogApi()
+        val scope = api.session.capture()!!
+        val calls = DiscoveryCalls()
+        f.server.enqueue(privateJSON(IMPORTED))
+        val before = api.personal.profile(scope, calls) { true }
+        assertEquals("/api/v1/me/discovery/taste/imports", f.server.takeRequest().url.encodedPath)
+        val both = IMPORTED.replace(SONG, COPY).replace(EMPTY_SELECTION, ONE_SELECTION.replace("70", "60"))
+        val songs = listOf(TasteSong("Ária", "Summer", 60))
+        fun save() = api.personal.replace(scope, before, TasteSource.Spotify, songs, calls) { true }
+        f.server.enqueue(privateJSON(both))
+        val combined = save()
+        assertEquals(1, combined.songCount)
+        assertEquals(70, combined.samples.single().weight)
+        assertEquals(songs, combined.selection(TasteSource.Spotify).samples)
+        val post = f.server.takeRequest()
+        assertEquals("/api/v1/me/discovery/taste/imports", post.url.encodedPath)
+        val expected = """{"revision":"$SONG","source":"spotify","songs":[${SAMPLE.replace("70", "60")}]}"""
+        assertEquals(Json.parseToJsonElement(expected), Json.parseToJsonElement(post.body!!.utf8()))
+        f.server.enqueue(privateJSON(IMPORTED.replace(SONG, GROUP)))
+        val remaining = api.personal.remove(scope, combined, TasteSource.Spotify, calls) { true }
+        assertEquals(1, remaining.songCount)
+        val remove = """{"revision":"$COPY","source":"spotify","remove":true}"""
+        assertEquals(Json.parseToJsonElement(remove), Json.parseToJsonElement(f.server.takeRequest().body!!.utf8()))
+        for (wrong in listOf(both.replace(COPY, SONG), both.replace("70", "60"),
+            both.replace("60", "90"), both.replace("spotify", "unknown"),
+            both.replaceFirst("songCount\":1", "songCount\":3"), IMPORTED)) {
+            f.server.enqueue(privateJSON(wrong))
+            assertThrows(SafeFailure::class.java) { save() }
+        }
+    }
+
+    @Test fun bothFullSourcesFitNineEscapedSamplesButUnboundedOrLegacyRepliesFail() = HttpsFixture().use { f ->
+        val api = f.catalogApi()
+        val scope = api.session.capture()!!
+        val escaped = "\\u0026"
+        fun selection(first: Int, size: Int): String {
+            val samples = (first..first+2).joinToString(",") {
+                """{"artist":"${escaped.repeat(159)}$it","title":"${escaped.repeat(240)}","weight":100}"""
+            }
+            return """{"songCount":$size,"artistCount":$size,"samples":[$samples]}"""
+        }
+        val body = """{"revision":"$COPY","onlineArtistCount":0,"canMatch":true,"imports":{"youtube":${selection(0, 2048)},"spotify":${selection(3, 2048)}},${selection(0, 4096).drop(1)}"""
+        fun read() = api.personal.profile(scope, DiscoveryCalls()) { true }
+        f.server.enqueue(privateJSON(body))
+        assertEquals(4096, read().songCount)
+        for (wrong in listOf(body + " ".repeat(32768), body.replace("2048", "2049"),
+            IMPORTED.substringBefore(",\"imports\"") + "}")) {
+            f.server.enqueue(privateJSON(wrong))
+            assertThrows(SafeFailure::class.java) { read() }
+        }
+        f.server.enqueue(MockResponse.Builder().code(404).build())
+        assertEquals(404, assertThrows(FeatureFailure::class.java) { read() }.status)
+        assertEquals(5, f.server.requestCount)
     }
 
     @Test fun typedShelvesCannotGrantMetadataPlaybackOrDuplicateAnEdition() = HttpsFixture().use { f ->
@@ -202,10 +260,10 @@ class PersonalDiscoveryTest {
         assertThrows(SafeFailure::class.java) { api.personal.match(scope,profile,true,calls) { false } }
         assertEquals(1,f.server.requestCount)
         f.server.enqueue(MockResponse.Builder().code(503).addHeader("Retry-After","0").build())
-        assertEquals(503, assertThrows(FeatureFailure::class.java) { api.personal.remove(scope,profile,calls) { true } }.status)
+        assertEquals(503, assertThrows(FeatureFailure::class.java) { api.personal.remove(scope,profile,TasteSource.YouTube,calls) { true } }.status)
         assertEquals(2,f.server.requestCount)
         f.server.enqueue(privateJSON(IMPORTED))
-        assertThrows(SafeFailure::class.java) { api.personal.remove(scope,profile,calls) { true } }
+        assertThrows(SafeFailure::class.java) { api.personal.remove(scope,profile,TasteSource.YouTube,calls) { true } }
         calls.cancel()
         assertThrows(SafeFailure::class.java) { api.personal.profile(scope,calls) { true } }
         assertEquals(3,f.server.requestCount)

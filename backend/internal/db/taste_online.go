@@ -21,7 +21,7 @@ func (r *CatalogRepository) CheckTasteOnline(ctx context.Context, user uuid.UUID
 
 func checkUnpublishedTaste(ctx context.Context, q catalogReader, user uuid.UUID, revision string) error {
 	var ok bool
-	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM taste_profiles WHERE user_id=$1 AND revision=$2 AND songs IS NOT NULL)
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM taste_profiles WHERE user_id=$1 AND revision=$2 AND (songs IS NOT NULL OR spotify_songs IS NOT NULL))
 	AND NOT EXISTS(SELECT 1 FROM catalog_publication WHERE id=1)`, user, revision).Scan(&ok)
 	if err != nil {
 		return err

@@ -6,7 +6,12 @@ import '../api/catalog_api.dart';
 bool get supportsTakeout =>
     !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
 
-typedef TakeoutDraft = ({List<TasteSong> songs, int skipped, int omitted});
+typedef TakeoutDraft = ({
+  TasteSource source,
+  List<TasteSong> songs,
+  int skipped,
+  int omitted
+});
 
 /// The open panel and its background reader share an operation ID. Leaving a
 /// review cannot cancel the next visit's panel, even across a session change.
@@ -15,8 +20,12 @@ final class TakeoutRead {
   static int _serial = 0;
   final _id = ++_serial;
 
-  Future<TakeoutDraft?> choose() async {
-    final data = await _channel.invokeMethod<Object?>('choose', _id);
+  Future<TakeoutDraft?> choose(TasteSource source) async {
+    final method = switch (source) {
+      TasteSource.youtube => 'choose',
+      TasteSource.spotify => 'chooseSpotify',
+    };
+    final data = await _channel.invokeMethod<Object?>(method, _id);
     if (data == null) return null;
     if (data
         case {
@@ -25,6 +34,7 @@ final class TakeoutRead {
           'omitted': final int omitted
         } when rows.length <= 2048 && skipped >= 0 && omitted >= 0) {
       return (
+        source: source,
         songs: List<TasteSong>.unmodifiable(rows.map(TasteSong.parse)),
         skipped: skipped,
         omitted: omitted

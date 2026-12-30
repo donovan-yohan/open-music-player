@@ -4,7 +4,7 @@ A catalog result identifies a recording, release group or artist. A source is
 one way to reach a particular recording. Your Library is the set you saved.
 Publishing metadata grants neither playback nor membership.
 
-For recommendations before your first play, see [Import YouTube Music preferences](youtube-music.md).
+For recommendations before your first play, see [Import YouTube Music and Spotify preferences](youtube-music.md).
 The import supplies artists and songs for ranking. It does not add sources to the catalog.
 
 | Action | What changes |

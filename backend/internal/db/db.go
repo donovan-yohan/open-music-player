@@ -76,8 +76,19 @@ func (db *DB) Migrate() error {
 		user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
 		revision UUID NOT NULL,
 		songs JSONB CHECK (jsonb_typeof(songs)='array' AND jsonb_array_length(songs) BETWEEN 1 AND 2048 AND octet_length(songs::text) <= 2097152),
-		online_artists UUID[] CHECK (songs IS NOT NULL AND cardinality(online_artists) BETWEEN 1 AND 3 OR online_artists IS NULL)
+		online_artists UUID[]
 	);
+	-- Existing songs remain the YouTube selection, including after a restart.
+	ALTER TABLE taste_profiles ADD COLUMN IF NOT EXISTS spotify_songs JSONB
+		CHECK (jsonb_typeof(spotify_songs)='array' AND jsonb_array_length(spotify_songs) BETWEEN 1 AND 2048 AND octet_length(spotify_songs::text) <= 2097152);
+	DO $$ BEGIN
+		IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='taste_profiles'::regclass AND conname='taste_profiles_online_sources_check') THEN
+			ALTER TABLE taste_profiles DROP CONSTRAINT IF EXISTS taste_profiles_check,
+				ADD CONSTRAINT taste_profiles_online_sources_check CHECK (
+					online_artists IS NULL OR ((songs IS NOT NULL OR spotify_songs IS NOT NULL) AND cardinality(online_artists) BETWEEN 1 AND 3)
+				);
+		END IF;
+	END $$;
 
 	-- Weekly current state has one transactional owner per account. Quota survives
 	-- profile resets within this separately retained state. No tap ledger.

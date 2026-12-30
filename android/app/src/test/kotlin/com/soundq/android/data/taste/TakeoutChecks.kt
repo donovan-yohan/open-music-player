@@ -6,6 +6,10 @@ import java.time.Instant
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
+/** Real spellings that resemble a domain, a link or hidden formatting. */
+internal val ordinaryNames = listOf("will.i.am", "Mr.Kitty", "A.CHAL", "re:member", "Music:Response", "NieR:Automata", "Spotify: Live Session",
+    "\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645", "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67")
+
 object TakeoutChecks {
     @JvmStatic fun main(args: Array<String>) {
         libraryNormalizesQuotedFieldsAndMergesEquivalentNames()
@@ -177,6 +181,10 @@ object TakeoutChecks {
         val rows = listOf("x,Unknown,,A", "y,Hi,,<unknown>", "z,Hi,,${"é".repeat(81)}", "a,${"é".repeat(121)},,B", "b,Hi,,A\t", "c,go https://private.invalid,,A")
         assertEquals(TasteDraft(emptyList(), rows.size, 0), read(header + rows.joinToString("\n")))
         assertEquals(TasteDraft(emptyList(), 1, 0), read(header + "broken,Silver,,Be\uFFFDll"))
+        for (name in ordinaryNames) {
+            val song = read(header + "id,$name,,$name").songs.single()
+            assertEquals(name to name, song.artist to song.title)
+        }
     }
 
     private fun zip(vararg entries: Pair<String, String>, extra: ZipOutputStream.() -> Unit = {}): ByteArray {

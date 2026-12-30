@@ -9,10 +9,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'catalog_journey_test.dart' show mount, capture, tap, finish, query;
 import 'support/catalog_fixture.dart';
 import 'support/catalog_playback_fixture.dart';
-import 'taste_api_test.dart' show status, sample;
+import 'taste_api_test.dart' show status, sample, coast;
 
 const _picks = '/me/discovery/picks';
-const _taste = '/me/discovery/taste';
+const _taste = '/me/discovery/taste/imports';
 const _channel = MethodChannel('soundq/takeout');
 const _draft = {
   'songs': [
@@ -80,9 +80,9 @@ void main() {
     _picker((call) async => _draft);
     await mount(tester, f);
     try {
-      await tap(tester, find.text('Import YouTube Music'));
+      await tap(tester, find.text('Import preferences'));
       await capture(tester, 'mac-choose');
-      await tap(tester, find.text('Choose export'));
+      await tap(tester, find.text('Import YouTube Music'));
       expect(find.text('Save preferences for 2 songs'), findsOneWidget);
       await tester.enterText(find.byType(TextField), 'moon');
       await tester.pumpAndSettle();
@@ -95,6 +95,7 @@ void main() {
       await tap(tester, find.text('Save preferences for 1 song'));
       expect(f.wire.requests.where((o) => o.method == 'POST').single.data, {
         'revision': 'none',
+        'source': 'youtube',
         'songs': [sample]
       });
       await capture(tester, 'mac-saved');
@@ -113,6 +114,103 @@ void main() {
       await query(tester);
       expect(find.text('For you'), findsNothing);
       expect(f.wire.requests.where((o) => o.path == _picks), hasLength(2));
+    } finally {
+      await finish(tester, f);
+    }
+  }, variant: _mac);
+
+  testWidgets('Spotify review adds to YouTube and removes just Spotify',
+      (tester) async {
+    var attempts = 0;
+    _picker((call) async {
+      expect(call.method, 'chooseSpotify');
+      return switch (++attempts) {
+        1 => null,
+        2 => throw PlatformException(code: 'invalid', message: 'private path'),
+        3 => {'songs': [], 'skipped': 4, 'omitted': 0},
+        _ => _draft,
+      };
+    });
+    final f = CatalogPlaybackFixture(override: (o) {
+      if (o.path == _picks) {
+        return jsonReply(
+            {..._none, 'revision': songId, 'status': 'no_catalog'});
+      }
+      if (o.path != _taste) return null;
+      if (o.method == 'GET') {
+        return jsonReply(status(revision: songId, saved: true, linked: 1));
+      }
+      return jsonReply(o.data['remove'] == true
+          ? status(revision: lastId, saved: true)
+          : status(revision: nextId, saved: true, spotify: true));
+    });
+    await mount(tester, f, width: 960);
+    try {
+      final writes = f.wire.requests.where((o) => o.method == 'POST');
+      await tap(tester, find.text('Manage preferences'));
+      await tap(tester, find.text('Import Spotify'));
+      await tap(tester, find.text('Import Spotify'));
+      expect(
+          find.textContaining('Could not read this Spotify'), findsOneWidget);
+      expect(find.textContaining('private path'), findsNothing);
+      await tap(tester, find.text('Import Spotify'));
+      expect(find.textContaining('No eligible songs'), findsOneWidget);
+      await tap(tester, find.text('Import Spotify'));
+      expect(find.text('Review Spotify songs'), findsOneWidget);
+      expect(find.textContaining('Your YouTube Music import will stay'),
+          findsOneWidget);
+      expect(find.textContaining('turns off artist matching'), findsOneWidget);
+      await tap(tester, find.text('Rain'));
+      expect(writes, isEmpty);
+      await capture(tester, 'mac-spotify-review');
+      await tap(tester, find.text('Save preferences for 1 song'));
+      expect(writes.single.data, {
+        'revision': songId,
+        'source': 'spotify',
+        'songs': [coast]
+      });
+      expect(find.text('2 songs · 2 artists'), findsOneWidget);
+      expect(find.text('Replace YouTube Music'), findsOneWidget);
+      expect(find.text('Replace Spotify'), findsOneWidget);
+      await capture(tester, 'mac-both');
+      await tap(tester, find.text('Replace Spotify'));
+      expect(
+          find.textContaining('replaces your Spotify import'), findsOneWidget);
+      await tap(tester, find.text('Cancel'));
+      await tap(tester, find.text('Remove Spotify'));
+      expect(find.textContaining('Your YouTube Music import will stay'),
+          findsOneWidget);
+      expect(writes, hasLength(1));
+      await tap(tester, find.text('Confirm removal'));
+      expect(writes.last.data,
+          {'revision': nextId, 'source': 'spotify', 'remove': true});
+      expect(find.text('1 song · 1 artist'), findsOneWidget);
+      expect(find.text('Import Spotify'), findsOneWidget);
+      expect(find.text('Replace YouTube Music'), findsOneWidget);
+      expect(f.plays, isEmpty);
+      expect(f.loads, isEmpty);
+    } finally {
+      await finish(tester, f);
+    }
+  }, variant: _mac);
+
+  testWidgets('an old server cannot receive a replace-all fallback',
+      (tester) async {
+    final f = CatalogPlaybackFixture(
+        override: (o) => switch (o.path) {
+              _picks => jsonReply(_none),
+              _taste => jsonReply({}, 404),
+              _ => null,
+            });
+    await mount(tester, f);
+    try {
+      await tap(tester, find.text('Import preferences'));
+      expect(find.textContaining('Update your SoundQ server'), findsOneWidget);
+      expect(find.text('Import Spotify'), findsNothing);
+      expect(
+          f.wire.requests.map((o) => o.path).where((p) => p.contains('/taste')),
+          [_taste]);
+      expect(f.wire.requests.every((o) => o.method == 'GET'), isTrue);
     } finally {
       await finish(tester, f);
     }
@@ -146,16 +244,16 @@ void main() {
     await mount(tester, f, width: 960);
     try {
       await tap(tester, find.text('Manage preferences'));
-      await tap(tester, find.text('Replace import'));
-      await tap(tester, find.text('Replace import'));
+      await tap(tester, find.text('Replace YouTube Music'));
+      await tap(tester, find.text('Replace YouTube Music'));
       expect(find.textContaining('one export'), findsWidgets);
       expect(find.textContaining('private path'), findsNothing);
-      await tap(tester, find.text('Replace import'));
+      await tap(tester, find.text('Replace YouTube Music'));
       await tester.enterText(find.byType(TextField), 'moon');
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
-      expect(find.text('Review songs'), findsNothing);
-      await tap(tester, find.text('Replace import'));
+      expect(find.text('Review YouTube Music songs'), findsNothing);
+      await tap(tester, find.text('Replace YouTube Music'));
       await tap(tester, find.text('Cancel'));
       await tap(tester, find.text('Review artist matching'));
       expect(find.textContaining('Rain'), findsWidgets);
@@ -164,13 +262,14 @@ void main() {
       expect(writes, isEmpty);
       await tap(tester, find.text('Match artists'));
       expect(writes.single.data, {'revision': songId, 'enabled': true});
-      await tap(tester, find.text('Remove import'));
+      await tap(tester, find.text('Remove YouTube Music'));
       await tap(tester, find.text('Cancel'));
       expect(writes, hasLength(1));
-      await tap(tester, find.text('Remove import'));
+      await tap(tester, find.text('Remove YouTube Music'));
       await tap(tester, find.text('Confirm removal'));
-      expect(writes.last.data, {'revision': nextId, 'remove': true});
-      expect(find.text('Choose export'), findsOneWidget);
+      expect(writes.last.data,
+          {'revision': nextId, 'source': 'youtube', 'remove': true});
+      expect(find.text('Import YouTube Music'), findsOneWidget);
     } finally {
       await finish(tester, f);
     }
@@ -194,8 +293,8 @@ void main() {
             });
     await mount(tester, f);
     try {
-      await tap(tester, find.text('Import YouTube Music'));
-      await tester.tap(find.text('Choose export'));
+      await tap(tester, find.text('Import preferences'));
+      await tester.tap(find.text('Import YouTube Music'));
       await tester.pump();
       await f.wire.storage
           .saveTokens(accessToken: 'new', refreshToken: 'fixture');
@@ -228,13 +327,13 @@ void main() {
     });
     await mount(tester, f);
     try {
-      await tap(tester, find.text('Import YouTube Music'));
-      await tap(tester, find.text('Choose export'));
+      await tap(tester, find.text('Import preferences'));
+      await tap(tester, find.text('Import Spotify'));
       await tap(tester, find.text('Save preferences for 2 songs'));
       expect(find.textContaining('changed on another device'), findsOneWidget);
       expect(find.text('Skyline'), findsNothing);
       await tap(tester, find.text('Check status'));
-      expect(find.text('Replace import'), findsOneWidget);
+      expect(find.text('Replace YouTube Music'), findsOneWidget);
       expect(
           f.wire.requests
               .where((o) => o.method == 'POST')

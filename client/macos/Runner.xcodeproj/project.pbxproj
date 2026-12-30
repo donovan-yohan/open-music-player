@@ -33,6 +33,7 @@
 		A6F400000000000000000044 /* QueueMP3Preparation.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6F400000000000000000045 /* QueueMP3Preparation.swift */; };
 		A6F400000000000000000050 /* TakeoutPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6F400000000000000000051 /* TakeoutPicker.swift */; };
 		A6F400000000000000000052 /* TakeoutInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6F400000000000000000053 /* TakeoutInput.swift */; };
+		D9FB432AC25A913000D76C01 /* SpotifyInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9FB432AC25A913000D76C02 /* SpotifyInput.swift */; };
 		A6F400000000000000000054 /* TakeoutRecords.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6F400000000000000000055 /* TakeoutRecords.swift */; };
 		A6F400000000000000000056 /* TakeoutHistoryHTML.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6F400000000000000000057 /* TakeoutHistoryHTML.swift */; };
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
@@ -89,6 +90,7 @@
 		A6F400000000000000000045 /* QueueMP3Preparation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueueMP3Preparation.swift; sourceTree = "<group>"; };
 		A6F400000000000000000051 /* TakeoutPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TakeoutPicker.swift; sourceTree = "<group>"; };
 		A6F400000000000000000053 /* TakeoutInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TakeoutInput.swift; sourceTree = "<group>"; };
+		D9FB432AC25A913000D76C02 /* SpotifyInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpotifyInput.swift; sourceTree = "<group>"; };
 		A6F400000000000000000055 /* TakeoutRecords.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TakeoutRecords.swift; sourceTree = "<group>"; };
 		A6F400000000000000000057 /* TakeoutHistoryHTML.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TakeoutHistoryHTML.swift; sourceTree = "<group>"; };
 		33CEB47222A05771004F2AC0 /* Flutter-Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Flutter-Debug.xcconfig"; sourceTree = "<group>"; };
@@ -205,6 +207,7 @@
 				A6F400000000000000000045 /* QueueMP3Preparation.swift */,
 				A6F400000000000000000051 /* TakeoutPicker.swift */,
 				A6F400000000000000000053 /* TakeoutInput.swift */,
+				D9FB432AC25A913000D76C02 /* SpotifyInput.swift */,
 				A6F400000000000000000055 /* TakeoutRecords.swift */,
 				A6F400000000000000000057 /* TakeoutHistoryHTML.swift */,
 				33E51913231747F40026EE4D /* DebugProfile.entitlements */,
@@ -500,6 +503,7 @@
 				A6F400000000000000000044 /* QueueMP3Preparation.swift in Sources */,
 				A6F400000000000000000050 /* TakeoutPicker.swift in Sources */,
 				A6F400000000000000000052 /* TakeoutInput.swift in Sources */,
+				D9FB432AC25A913000D76C01 /* SpotifyInput.swift in Sources */,
 				A6F400000000000000000054 /* TakeoutRecords.swift in Sources */,
 				A6F400000000000000000056 /* TakeoutHistoryHTML.swift in Sources */,
 				33CC10F12044A3C60003C045 /* AppDelegate.swift in Sources */,
