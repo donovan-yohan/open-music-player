@@ -58,7 +58,6 @@ private fun export(path: String): Export? {
 }
 
 private val trackUri = Regex("spotify:track:[A-Za-z0-9]{22}")
-private val scheme = Regex("""(?i)spotify:|(?:^|\s)[a-z][a-z0-9+.\-]*:[^\s]""")
 private val standardTime = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm", Locale.ROOT).withResolverStyle(ResolverStyle.STRICT)
 private val extendedTime = Regex("""[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|\+00:00)""")
 
@@ -78,10 +77,7 @@ private fun endInstant(value: Any?, extended: Boolean): Instant? {
     }
 }
 
-private fun credit(value: Any?, bytes: Int): String? {
-    val text = clean(value as? String ?: return null, bytes) ?: return null
-    return text.takeUnless { scheme.containsMatchIn(it) }
-}
+private fun credit(value: Any?, bytes: Int): String? = (value as? String)?.let { clean(it, bytes) }
 
 private val privacy = setOf(
     "incognito_mode", "incognitoMode", "incognito", "private_session", "privateSession", "private", "isPrivate",

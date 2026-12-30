@@ -17,6 +17,10 @@ WATCH = json.dumps([{'title': 'Watched Video', 'titleUrl': 'https://www.youtube.
                      'subtitles': [{'name': 'Artist'}], 'time': '2026-12-22T12:34:56Z'},
                     {'title': 'Searched for private things'}])
 
+# Real spellings that resemble a domain, a link or hidden formatting.
+ORDINARY_NAMES = ['will.i.am', 'Mr.Kitty', 'A.CHAL', 're:member', 'Music:Response', 'NieR:Automata', 'Spotify: Live Session',
+                  '\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645', '\U0001f468\u200d\U0001f469\u200d\U0001f467']
+
 
 def archive(path, rows):
     with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
@@ -159,7 +163,8 @@ def spotify_checks(root, read, large):
         dict(spotify_track_uri='spotify:episode:' + 'A' * 22), dict(episode_name='Episode'),
         dict(audiobook_title='Book'), dict(master_metadata_album_artist_name='Unknown artist'),
         dict(master_metadata_album_artist_name=uri), dict(master_metadata_album_artist_name='a\nb'),
-        dict(master_metadata_album_artist_name='https://example.org')]]
+        dict(master_metadata_album_artist_name='https://example.org'),
+        dict(master_metadata_album_artist_name='Hear SPOTIFY:album:123'), dict(master_metadata_album_artist_name='Get it at example.com')]]
     lib = loose('renamed', library)
     short = loose('standard', [standard])
     first = loose('part1', [extended, old, *excluded])
@@ -169,6 +174,9 @@ def spotify_checks(root, read, large):
                           dict(artist='ipek σ', title='Old', weight=24)],
                 'skipped': len(excluded) + 3, 'omitted': 0}
     assert draft(short, first, second, lib) == draft(lib, second, first, short) == expected
+    for name in ORDINARY_NAMES:
+        named = draft(loose('named', [dict(extended, master_metadata_track_name=name, master_metadata_album_artist_name=name)]))
+        assert [(s['artist'], s['title']) for s in named['songs']] == [(name, name)], name
     assert draft(lib) == dict(songs=[dict(expected['songs'][0], weight=60)], skipped=1, omitted=0)
     assert draft(short, short) == dict(songs=[dict(artist='Other', title='Private', weight=28)], skipped=1, omitted=0)
     assert draft(short, loose('private', excluded[:1])) == dict(songs=[], skipped=2, omitted=0)

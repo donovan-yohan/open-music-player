@@ -261,7 +261,6 @@ private final class SpotifySelection {
     init(now: Date) { self.now = now.timeIntervalSince1970 }
 
     private static let track = try! NSRegularExpression(pattern: #"\Aspotify:track:[a-zA-Z0-9]{22}\z"#)
-    private static let uri = try! NSRegularExpression(pattern: #"(?i)spotify:|(?:^|\s)[a-z][a-z0-9+.-]*:\S"#)
     private static let skipFlags = ["skipped", "isSkipped", "is_skipped"]
     private static let mediaTypes = ["type", "media_type", "mediaType"]
     private static let excludedFlags = ["incognito_mode", "incognitoMode", "private_session", "privateSession", "private", "incognito",
@@ -274,9 +273,7 @@ private final class SpotifySelection {
                                     "audiobook_chapter_name"]
 
     private func credit(_ value: Any?, _ limit: Int) -> String? {
-        guard let raw = value as? String, let text = TakeoutRecords.clean(raw, limit),
-              Self.uri.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) == nil else { return nil }
-        return text
+        (value as? String).flatMap { TakeoutRecords.clean($0, limit) }
     }
 
     func checkAccount(_ account: Any) throws {

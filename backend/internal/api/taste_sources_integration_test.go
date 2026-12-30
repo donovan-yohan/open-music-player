@@ -123,6 +123,14 @@ func TestTasteSourcesRequireOneReviewedSource(t *testing.T) {
 	}
 	tasteRequest(t, f, f.account, tastePath, removeImport("none", "spotify"), 400)
 	f.count(`taste_profiles WHERE user_id=$1`, 0, f.account)
+	// One of these names must not sink the rest of someone's import.
+	names := []taste.Song{
+		{Artist: "will.i.am", Title: "Spotify: Live Session", Weight: 68}, {Artist: "re:member", Title: "NieR:Automata", Weight: 60},
+	}
+	profileOf(t, f, f.other, map[string]any{"revision": "none", "songs": names})
+	if p := importsOf(t, f, f.account, replaceImport("none", "spotify", names...)); p.SongCount != len(names) {
+		t.Fatal("dropped an ordinary name", p)
+	}
 }
 
 func TestTasteSourcesConcurrentAndFull(t *testing.T) {

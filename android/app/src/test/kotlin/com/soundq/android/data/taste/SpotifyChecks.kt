@@ -92,11 +92,15 @@ object SpotifyChecks {
         for (bad in listOf("spotify:ad:x", "spotify:episode:x", "spotify:local:test", uri + "X", uri.dropLast(1) + "_")) {
             invalid += play("Not music").replace(uri, bad)
         }
-        for (name in listOf("Unknown Artist", "[null]", "spotify:track:123", "file:x", "https://fixture.invalid", "A\\nB", "A\\u200eB", "x".repeat(241))) {
+        for (name in listOf("Unknown Artist", "[null]", "spotify:track:123", "Hear SPOTIFY:album:123", "https://fixture.invalid", "Get it at fixture.com", "A\\nB", "A\\u200eB", "x".repeat(241))) {
             invalid += play(name)
         }
         val valid = play("Song (Live)", extra = """, "incognito_mode":false,"skipped":false,"device":{"private":[1,false]}""")
         check(read((invalid + valid).joinToString(",", "[", "]")) == TasteDraft(listOf(TasteSong("ipek", "Song (Live)", 28)), invalid.size, 0))
+        for (name in ordinaryNames) {
+            check(read("[${play(name)}]").songs.single().title == name)
+            check(read("[${play("Song").replace("ipek", name)}]").songs.single().artist == name)
+        }
         val standardBad = listOf("2026-12-15 12:01", "2026-02-29 12:00", "2026-2-02 12:00", recent).map { standard.replace("2026-12-15 12:00", it) } +
             standard.replace("30000", "true") + standard.replace("}", ",\"skipped\":true}")
         check(read(standardBad.joinToString(",", "[", "]")) == TasteDraft(emptyList(), standardBad.size, 0))

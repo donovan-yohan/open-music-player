@@ -3,6 +3,7 @@ package taste
 
 import (
 	"cmp"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -44,9 +45,12 @@ func Key(s string) string {
 	return strings.ToLower(norm.NFC.String(strings.Join(strings.Fields(s), " ")))
 }
 
+// A Spotify link stands in for a missing name. "Spotify: Live Session" is a title.
+var spotifyURI = regexp.MustCompile(`(?i)\bspotify:[a-z]+:\S`)
+
 func validText(s string, limit int) bool {
 	return len(s) > 0 && len(s) <= limit && s == strings.TrimSpace(s) && !strings.Contains(s, "://") &&
-		!strings.Contains(strings.ToLower(s), "spotify:") &&
+		!spotifyURI.MatchString(s) &&
 		!strings.ContainsFunc(s, func(r rune) bool { return unicode.IsControl(r) || r == utf8.RuneError })
 }
 

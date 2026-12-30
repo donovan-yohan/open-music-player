@@ -36,7 +36,11 @@ internal const val MIB = 1024 * 1024
 internal const val DOCUMENT_LIMIT = 96 * MIB
 private const val MAX_SONGS = 2048
 private val videoId = Regex("[A-Za-z0-9_-]{1,64}")
-private val unsafe = Regex("""[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]|//|www\.|https?:|\b[\w-]+\.[a-z]{2,}\b""", RegexOption.IGNORE_CASE)
+// Keep dotted and colon names (will.i.am, NieR:Automata) and the joiners used in Persian and emoji.
+private val unsafe = Regex(
+    """(?![\u200C\u200D])[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]|//|www\.|https?:|\b[\w-]+\.(?:com|net|org)\b|\bspotify:[a-z]+:\S""",
+    RegexOption.IGNORE_CASE,
+)
 private val spaces = Regex("\\p{Zs}+")
 private val missing = setOf("unknown", "unknown artist", "unknown title", "unknown song", "unknown track", "n/a", "null", "deleted video", "private video",
     "ad", "an ad", "advertisement", "an advertisement", "ads", "a video", "unavailable video", "various artists")

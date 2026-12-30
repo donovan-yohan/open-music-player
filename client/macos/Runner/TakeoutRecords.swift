@@ -101,8 +101,9 @@ final class TakeoutRecords {
         rows += 1
     }
 
+    // Keep dotted and colon names (will.i.am, NieR:Automata) and the joiners used in Persian and emoji.
     private static let unsafe = try! NSRegularExpression(
-        pattern: #"[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}�]|//|www\.|https?:|\b[\w-]+\.[a-z]{2,}\b"#,
+        pattern: #"(?![\u200C\u200D])[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}�]|//|www\.|https?:|\b[\w-]+\.(?:com|net|org)\b|\bspotify:[a-z]+:\S"#,
         options: .caseInsensitive)
     private static let missing: Set<String> = [
         "unknown", "unknown artist", "unknown title", "unknown song", "unknown track", "n/a", "null",
