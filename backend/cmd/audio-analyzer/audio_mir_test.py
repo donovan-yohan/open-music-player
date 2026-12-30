@@ -273,6 +273,102 @@ class AudioMIRTest(unittest.TestCase):
                 msg="the invariant must reject per-band normalization",
             )
 
+    @unittest.skipUnless(
+        LIBROSA_RUNTIME_AVAILABLE,
+        "requires the pinned librosa runtime",
+    )
+    def test_block_analysis_matches_the_whole_song(self):
+        import librosa
+
+        sample_rate = audio_mir.BEAT_THIS_SAMPLE_RATE
+        block = audio_mir.BLOCK_FRAMES * audio_mir.SPECTRAL_HOP
+        rng = np.random.default_rng(7)
+        # A partial last block, an exact block edge and less than one block.
+        for sample_count in (2 * block + 12_345, 2 * block, sample_rate):
+            with self.subTest(sample_count=sample_count):
+                time = np.arange(sample_count) / sample_rate
+                signal = 0.3 * np.sin(2 * np.pi * 223 * time)
+                signal += rng.normal(scale=0.02, size=sample_count)
+                signal[:: sample_rate // 2] += 0.6
+
+                harmonic = audio_mir.extract_harmonic(signal)
+                np.testing.assert_allclose(
+                    harmonic,
+                    librosa.effects.harmonic(signal),
+                    rtol=0,
+                    atol=1e-9,
+                )
+                self.assertEqual(
+                    audio_mir.estimate_tuning(harmonic, sample_rate, 36),
+                    librosa.estimate_tuning(
+                        y=harmonic, sr=sample_rate, bins_per_octave=36
+                    ),
+                )
+
+                frame_count = sample_count * 80 // sample_rate
+                blocks = audio_mir.extract_spectral_bands(
+                    signal, sample_rate, frame_count
+                )["spectral_bands"]
+                with mock.patch.object(audio_mir, "BLOCK_FRAMES", frame_count + 1):
+                    whole = audio_mir.extract_spectral_bands(
+                        signal, sample_rate, frame_count
+                    )["spectral_bands"]
+                for name, values in whole.items():
+                    np.testing.assert_allclose(
+                        blocks[name], values, rtol=0, atol=2e-6
+                    )
+
+    @unittest.skipUnless(
+        BEAT_THIS_RUNTIME_AVAILABLE and LIBROSA_RUNTIME_AVAILABLE,
+        "requires the pinned Beat This and librosa runtimes",
+    )
+    def test_analyze_memory_does_not_follow_song_length(self):
+        import tracemalloc
+
+        import torch
+        from beat_this import inference
+
+        sample_rate = audio_mir.BEAT_THIS_SAMPLE_RATE
+
+        def peak_bytes(seconds):
+            time = np.arange(seconds * sample_rate) / sample_rate
+            signal = np.random.default_rng(7).normal(scale=0.05, size=time.size)
+            for frequency in (261.63, 329.63, 392.0):  # C major
+                signal += np.sin(2 * np.pi * frequency * time)
+            logits = torch.zeros(seconds * audio_mir.BEAT_POSTERIOR_FPS)
+            beats = np.arange(0, seconds, 0.5)
+            with (
+                tempfile.NamedTemporaryFile() as unused_file,
+                mock.patch.object(
+                    audio_mir, "load_beat_this_signal", return_value=signal
+                ),
+                mock.patch.object(
+                    inference,
+                    "Audio2Frames",
+                    return_value=mock.Mock(return_value=(logits, logits)),
+                ),
+                mock.patch(
+                    "beat_this.model.postprocessor.Postprocessor",
+                    return_value=mock.Mock(return_value=(beats, beats[::4])),
+                ),
+            ):
+                path = Path(unused_file.name)
+                tracemalloc.start()
+                try:
+                    result = audio_mir.analyze(
+                        path, path, waveform_frames=seconds * 80
+                    )
+                    self.assertIsNotNone(result["key_index"])
+                    return tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+
+        peak_bytes(2)  # Compile librosa's helpers outside the measurement.
+        growth = peak_bytes(60) - peak_bytes(20)
+        # One spectrogram of the extra 40 seconds is 28 MiB, and separating a
+        # whole song at once holds several.
+        self.assertLess(growth, 64 * 1024 * 1024)
+
     def test_spectral_frames_follow_exact_80hz_pcm_boundaries(self):
         sample_count = audio_mir.BEAT_THIS_SAMPLE_RATE
         frame_count = 80
@@ -439,7 +535,7 @@ class AudioMIRTest(unittest.TestCase):
                 result = audio_mir.analyze(audio_path, model_path)
 
         self.assertEqual(result, audio_mir.empty_mir_result())
-        inference.load_audio.assert_called_once_with(str(audio_path))
+        inference.load_audio.assert_called_once_with(str(audio_path), dtype="float32")
         inference.Audio2Beats.assert_not_called()
 
     def test_analyze_does_not_treat_decoder_errors_as_short_audio(self):

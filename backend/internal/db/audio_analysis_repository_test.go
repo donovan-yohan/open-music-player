@@ -967,7 +967,7 @@ func TestAnalysisRepositoryRejectsLateResultAfterShutdownRecoveryAgainstPostgres
 	if err := analysisRepo.MarkAnalyzing(ctx, track.ID, provenance); err != nil {
 		t.Fatal(err)
 	}
-	if err := analysisRepo.MarkFailed(ctx, track.ID, "shutdown deadline exceeded", provenance); err != nil {
+	if err := analysisRepo.MarkInterrupted(ctx, track.ID, "shutdown deadline exceeded", provenance); err != nil {
 		t.Fatal(err)
 	}
 	if err := analysisRepo.MarkAnalyzing(ctx, track.ID, provenance); !errors.Is(err, ErrAnalysisResultSuperseded) {
@@ -989,8 +989,25 @@ func TestAnalysisRepositoryRejectsLateResultAfterShutdownRecoveryAgainstPostgres
 	if err != nil {
 		t.Fatal(err)
 	}
-	if analysis.Status != AnalysisStatusFailed || !analysis.Error.Valid || analysis.Error.String != "shutdown deadline exceeded" {
-		t.Fatalf("analysis after late result = status %q error %#v, want recovered failure", analysis.Status, analysis.Error)
+	if analysis.Status != AnalysisStatusStale || !analysis.Error.Valid || analysis.Error.String != "shutdown deadline exceeded" {
+		t.Fatalf("analysis after late result = status %q error %#v, want interrupted work", analysis.Status, analysis.Error)
+	}
+
+	// The next startup selects and claims it without waiting for the lease.
+	candidates, err := trackRepo.GetMaintenanceCandidates(ctx, false, true, 0, 1)
+	if err != nil || len(candidates) != 1 || candidates[0].ID != track.ID {
+		t.Fatalf("startup candidates = %+v, %v; want interrupted track %d", candidates, err, track.ID)
+	}
+	repair, err := analysisRepo.RequestRepairAnalysis(ctx, track.ID, provenance, false, true, 0)
+	if err != nil || !repair.Queued || repair.Status != AnalysisStatusPending {
+		t.Fatalf("startup repair = %+v, %v; want interrupted track requeued", repair, err)
+	}
+	if err := analysisRepo.MarkFailed(ctx, track.ID, "MIR analysis failed", provenance); err != nil {
+		t.Fatal(err)
+	}
+	repair, err = analysisRepo.RequestRepairAnalysis(ctx, track.ID, provenance, false, true, 0)
+	if err != nil || repair.Queued || repair.Status != AnalysisStatusFailed {
+		t.Fatalf("startup repair of a failed song = %+v, %v; want it left alone", repair, err)
 	}
 }
 
@@ -1059,5 +1076,82 @@ func TestMaintenanceCandidatesPrioritizeStaleAnalysisAgainstPostgres(t *testing.
 	}
 	if len(candidates) != 1 || candidates[0].ID != staleTrack.ID {
 		t.Fatalf("maintenance candidates = %+v, want stale track %d before failed track %d", candidates, staleTrack.ID, failedTrack.ID)
+	}
+}
+
+// The startup scan reads a limited batch. Songs the analyzer keeps dropping
+// must not fill it and hide the songs behind them.
+func TestMaintenanceCandidatesPutDroppedSongsLastAgainstPostgres(t *testing.T) {
+	database, ctx := newPostgresAnalysisTestDB(t)
+	tracks, analysis := NewTrackRepository(database), NewAnalysisRepository(database)
+	provenance := json.RawMessage(`{"expected_analyzer":"fixture","expected_analyzer_version":"v1"}`)
+	var ids []int64
+	for _, title := range []string{"Dropped", "Waiting"} {
+		track, _, err := tracks.CreateTrackFromMetadata(ctx, "Fixture Artist", title, "", 120000, WithStorage("tracks/fixture/"+title+".wav", 1024), WithMetadata(json.RawMessage(`{}`)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := analysis.RequestAnalysis(ctx, track.ID, provenance); err != nil {
+			t.Fatal(err)
+		}
+		if err := analysis.MarkInterrupted(ctx, track.ID, "analyzer did not answer", provenance); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, track.ID)
+	}
+	dropped, waiting := ids[0], ids[1]
+	first := func() int64 {
+		t.Helper()
+		candidates, err := tracks.GetMaintenanceCandidates(ctx, false, true, 0, 1)
+		if err != nil || len(candidates) != 1 {
+			t.Fatalf("candidates = %+v, %v; want one", candidates, err)
+		}
+		return candidates[0].ID
+	}
+	if got := first(); got != dropped {
+		t.Fatalf("first candidate = %d, want the longest wait %d", got, dropped)
+	}
+	if repair, err := analysis.RequestRepairAnalysis(ctx, dropped, provenance, false, true, 0); err != nil || !repair.Queued {
+		t.Fatalf("repair = %+v, %v; want queued", repair, err)
+	}
+	if err := analysis.MarkInterrupted(ctx, dropped, "analyzer did not answer", provenance); err != nil {
+		t.Fatal(err)
+	}
+	if got := first(); got != waiting {
+		t.Fatalf("first candidate = %d after another drop, want waiting song %d", got, waiting)
+	}
+	// Work left behind by a crash waits in the same queue.
+	if _, err := database.ExecContext(ctx, `UPDATE track_analysis SET status = 'analyzing', updated_at = NOW() - INTERVAL '2 hours' WHERE track_id = $1`, waiting); err != nil {
+		t.Fatal(err)
+	}
+	if got := first(); got != waiting {
+		t.Fatalf("first candidate = %d, want abandoned song %d ahead of the dropped one", got, waiting)
+	}
+}
+
+func TestAnalysisRepositorySavesAFailureWithAnyMessageAgainstPostgres(t *testing.T) {
+	database, ctx := newPostgresAnalysisTestDB(t)
+	tracks, analysis := NewTrackRepository(database), NewAnalysisRepository(database)
+	provenance := json.RawMessage(`{}`)
+	for _, tc := range []struct{ name, message, saved string }{
+		{"cut-off character", "bad tag: caf\xc3", "bad tag: caf"},
+		{"zero byte", "bad tag: \x00title", "bad tag: title"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			track, _, err := tracks.CreateTrackFromMetadata(ctx, "Fixture Artist", tc.name, "", 120000, WithStorage("tracks/fixture/message.wav", 1024), WithMetadata(json.RawMessage(`{}`)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := analysis.RequestAnalysis(ctx, track.ID, provenance); err != nil {
+				t.Fatal(err)
+			}
+			if err := analysis.MarkFailed(ctx, track.ID, tc.message, provenance); err != nil {
+				t.Fatal(err)
+			}
+			row, err := analysis.GetByTrackID(ctx, track.ID)
+			if err != nil || row.Status != AnalysisStatusFailed || row.Error.String != tc.saved {
+				t.Fatalf("row = %+v, %v; want failed with %q", row, err, tc.saved)
+			}
+		})
 	}
 }

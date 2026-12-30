@@ -57,6 +57,7 @@ type AnalysisStore interface {
 	MarkAnalyzing(ctx context.Context, trackID int64, provenance json.RawMessage) error
 	StoreResult(ctx context.Context, trackID int64, result db.AnalysisResult) error
 	MarkFailed(ctx context.Context, trackID int64, errText string, provenance json.RawMessage) error
+	MarkInterrupted(ctx context.Context, trackID int64, errText string, provenance json.RawMessage) error
 	MarkUnsupported(ctx context.Context, trackID int64, errText string, provenance json.RawMessage) error
 }
 
@@ -1469,9 +1470,19 @@ func (p *Processor) markAnalysisSchedulingFailedWithContext(ctx context.Context,
 		return
 	}
 	provenance, _ := json.Marshal(analysisWorkProvenance(req, "analysis_queue"))
-	if err := p.analysisRepo.MarkFailed(ctx, req.TrackID, scheduleErr.Error(), provenance); err != nil && !errors.Is(err, db.ErrAnalysisResultSuperseded) {
-		log.Printf("Warning: failed to mark unscheduled analysis for track %d failed: %v", req.TrackID, err)
+	if err := p.markAnalysisUnanswered(ctx, req, scheduleErr.Error(), provenance); err != nil && !errors.Is(err, db.ErrAnalysisResultSuperseded) {
+		log.Printf("Warning: failed to release unscheduled analysis for track %d: %v", req.TrackID, err)
 	}
+}
+
+// markAnalysisUnanswered keeps an interruption from looking like a bad song:
+// the startup repair queues it again. Private imports recover through their
+// own claims.
+func (p *Processor) markAnalysisUnanswered(ctx context.Context, req analyzer.Request, errText string, provenance json.RawMessage) error {
+	if req.PrivateSource != nil {
+		return p.analysisRepo.MarkFailed(ctx, req.TrackID, errText, provenance)
+	}
+	return p.analysisRepo.MarkInterrupted(ctx, req.TrackID, errText, provenance)
 }
 
 func (p *Processor) runAnalysis(req analyzer.Request) {
@@ -1515,6 +1526,10 @@ func (p *Processor) runAnalysis(req analyzer.Request) {
 		}
 		if errors.Is(err, analyzer.ErrUnsupported) {
 			_ = p.analysisRepo.MarkUnsupported(terminalCtx, req.TrackID, errText, provenance)
+			return
+		}
+		if errors.Is(err, analyzer.ErrNoAnswer) {
+			_ = p.markAnalysisUnanswered(terminalCtx, req, errText, provenance)
 			return
 		}
 		_ = p.analysisRepo.MarkFailed(terminalCtx, req.TrackID, errText, provenance)

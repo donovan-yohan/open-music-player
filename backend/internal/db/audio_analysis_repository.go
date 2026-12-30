@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -592,11 +593,20 @@ func (r *AnalysisRepository) MarkFailed(ctx context.Context, trackID int64, errT
 	return r.markTerminal(ctx, trackID, AnalysisStatusFailed, errText, provenance)
 }
 
+// MarkInterrupted releases work that never got an answer about the song. The
+// startup repair requeues stale rows but leaves failed ones alone.
+func (r *AnalysisRepository) MarkInterrupted(ctx context.Context, trackID int64, errText string, provenance json.RawMessage) error {
+	return r.markTerminal(ctx, trackID, AnalysisStatusStale, errText, provenance)
+}
+
 func (r *AnalysisRepository) MarkUnsupported(ctx context.Context, trackID int64, errText string, provenance json.RawMessage) error {
 	return r.markTerminal(ctx, trackID, AnalysisStatusUnsupported, errText, provenance)
 }
 
 func (r *AnalysisRepository) markTerminal(ctx context.Context, trackID int64, status, errText string, provenance json.RawMessage) error {
+	// PostgreSQL refuses broken UTF-8 and zero bytes. An odd message must not
+	// leave the song in progress.
+	errText = strings.ReplaceAll(strings.ToValidUTF8(errText, ""), "\x00", "")
 	query := `
 		UPDATE track_analysis
 		SET status = $2,

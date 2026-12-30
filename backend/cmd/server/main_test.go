@@ -747,6 +747,41 @@ func TestReconcileAnalyzerVersionIsIdempotentAfterFirstRepairBatch(t *testing.T)
 	}
 }
 
+// droppedTrackStore plays back one scan at a time and refuses endless scanning.
+type droppedTrackStore struct {
+	scans [][]db.Track
+	calls int
+}
+
+func (s *droppedTrackStore) GetMaintenanceCandidates(context.Context, bool, bool, time.Duration, int) ([]db.Track, error) {
+	s.calls++
+	if s.calls > len(s.scans)+5 {
+		return nil, errors.New("startup scan did not end")
+	}
+	return append([]db.Track(nil), s.scans[min(s.calls, len(s.scans))-1]...), nil
+}
+
+func TestReconcileAnalyzerVersionQueuesADroppedSongOnce(t *testing.T) {
+	// The analyzer drops song 43 every time, so each scan finds it stale again.
+	// Song 44 turns stale while the scan is running.
+	tracks := &droppedTrackStore{scans: [][]db.Track{{{ID: 43}}, {{ID: 43}, {ID: 44}}, {{ID: 43}}}}
+	repairs := &startupRepairProcessor{}
+
+	report, err := reconcileAnalyzerVersion(
+		context.Background(),
+		startupInfoClient{info: analyzer.Info{Analyzer: "omp-mir-analyzer", AnalyzerVersion: "2026-07-24-1"}},
+		&startupVersionStore{},
+		tracks,
+		repairs,
+	)
+	if err != nil {
+		t.Fatalf("reconcileAnalyzerVersion returned error: %v (queued %v)", err, repairs.trackIDs)
+	}
+	if report.Queued != 2 || len(repairs.trackIDs) != 2 || !containsTrackIDs(repairs.trackIDs, 43, 44) {
+		t.Fatalf("queued tracks = %v, want 43 and 44 once each", repairs.trackIDs)
+	}
+}
+
 func TestReconcileAnalyzerVersionSettlesRowsCreatedDuringInitialMark(t *testing.T) {
 	versions := &startupVersionStore{markResults: []int64{0, 1, 0}}
 	tracks := &lateStartupTrackStore{versions: versions}

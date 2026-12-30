@@ -23,6 +23,20 @@ const (
 	SourceTimingResponseReserve = 2 * time.Second
 )
 
+// ErrNoAnswer means the connection ended before the analyzer answered, so
+// nothing was learned about the song.
+var ErrNoAnswer = errors.New("analyzer did not answer")
+
+// noAnswer marks a lost connection. A timeout stays an ordinary failure: the
+// song took too long.
+func noAnswer(err error) error {
+	var timeout interface{ Timeout() bool }
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrNoAnswer, err)
+}
+
 // ServiceConfig controls the optional out-of-process analyzer integration.
 // A nil service client means analysis is disabled; callers must not enqueue
 // pending rows unless a client exists.
@@ -218,13 +232,10 @@ func (c *ServiceClient) Analyze(ctx context.Context, req Request) (*Result, erro
 
 	resp, err := c.client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("call analyzer service: %w", err)
+		return nil, fmt.Errorf("call analyzer service: %w", noAnswer(err))
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAnalyzerResponseBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read analyzer response: %w", err)
-	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxAnalyzerResponseBytes+1))
 	if len(body) > maxAnalyzerResponseBytes {
 		return nil, fmt.Errorf("analyzer service response exceeds %d byte limit", maxAnalyzerResponseBytes)
 	}
@@ -233,6 +244,10 @@ func (c *ServiceClient) Analyze(ctx context.Context, req Request) (*Result, erro
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("analyzer service returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	// Checked after the status: a refusal is an answer even when its body is cut off.
+	if readErr != nil {
+		return nil, fmt.Errorf("read analyzer response: %w", noAnswer(readErr))
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil, errors.New("analyzer service returned empty response")

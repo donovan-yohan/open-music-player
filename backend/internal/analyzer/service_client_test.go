@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -512,5 +513,36 @@ func TestServiceClientInfoRejectsBlankSpectralIdentity(t *testing.T) {
 		if infoErr == nil || !strings.Contains(infoErr.Error(), "spectral identity") {
 			t.Fatalf("Info error = %v, want missing spectral identity error", infoErr)
 		}
+	}
+}
+
+func TestServiceClientSeparatesACutOffAnswerFromARefusal(t *testing.T) {
+	for _, tc := range []struct {
+		status      int
+		noAnswer    bool
+		unsupported bool
+	}{
+		{status: http.StatusOK, noAnswer: true},
+		{status: http.StatusInternalServerError},
+		{status: http.StatusUnprocessableEntity, unsupported: true},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Length", "1000")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, `{"error":`)
+				_ = http.NewResponseController(w).Flush()
+				panic(http.ErrAbortHandler)
+			}))
+			defer server.Close()
+			client, err := NewServiceClient(ServiceConfig{Enabled: true, BaseURL: server.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.Analyze(context.Background(), Request{TrackID: 7})
+			if err == nil || errors.Is(err, ErrNoAnswer) != tc.noAnswer || errors.Is(err, ErrUnsupported) != tc.unsupported {
+				t.Fatalf("error = %v, want no answer %t, unsupported %t", err, tc.noAnswer, tc.unsupported)
+			}
+		})
 	}
 }

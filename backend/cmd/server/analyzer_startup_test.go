@@ -18,6 +18,90 @@ import (
 	"github.com/openmusicplayer/backend/internal/processor"
 )
 
+// scanAfterAnswer holds each startup scan until the analyzer has answered, the
+// order in which a dropped song is already stale when the next scan reads it.
+type scanAfterAnswer struct {
+	analyzerMaintenanceTrackStore
+	answered func()
+}
+
+func (s scanAfterAnswer) GetMaintenanceCandidates(ctx context.Context, includeMetadata, includeAnalysis bool, staleAfter time.Duration, limit int) ([]db.Track, error) {
+	s.answered()
+	return s.analyzerMaintenanceTrackStore.GetMaintenanceCandidates(ctx, includeMetadata, includeAnalysis, staleAfter, limit)
+}
+
+func TestAnalyzerStartupRetriesASongTheAnalyzerDropped(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	database, tracks, analysis := privateAnalysisFixtureDB(t, ctx)
+	const name, version = "startup-dropped-song", "opaque-current"
+	id := uuid.NewString()
+	track := &db.Track{IdentityHash: id, Title: "Synthetic dropped song " + id, StorageKey: sql.NullString{String: "fixture/" + id, Valid: true}}
+	if err := tracks.Create(ctx, track); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		if _, err := database.ExecContext(cleanup, `DELETE FROM tracks WHERE id=$1 AND identity_hash=$2 AND private_owner_id IS NULL`, track.ID, id); err != nil {
+			t.Error(err)
+		}
+	})
+
+	var attempts atomic.Int32
+	var working atomic.Bool
+	client := privateAnalysisStartupClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/health" {
+			writePrivateAnalysisHealth(w, name, version)
+			return
+		}
+		var req struct {
+			TrackID int64 `json:"track_id"`
+		}
+		if json.NewDecoder(r.Body).Decode(&req) == nil && req.TrackID == track.ID {
+			attempts.Add(1)
+		}
+		if !working.Load() {
+			panic(http.ErrAbortHandler) // Hang up without an answer.
+		}
+		_, _ = fmt.Fprintf(w, `{"schema_version":1,"summary":{"bpm":123},"provenance":{"analyzer":%q,"analyzer_version":%q}}`, name, version)
+	})
+	scans := scanAfterAnswer{analyzerMaintenanceTrackStore: tracks, answered: func() {
+		for ctx.Err() == nil {
+			row, err := analysis.GetByTrackID(ctx, track.ID)
+			if err != nil || row == nil || (row.Status != db.AnalysisStatusPending && row.Status != db.AnalysisStatusAnalyzing) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}}
+
+	// Each call is one backend lifetime: scan at startup, then stop cleanly.
+	backend := func(stage, wantStatus string, wantAttempts int32, work func(*processor.Processor)) {
+		t.Helper()
+		worker := processor.New(&processor.ProcessorConfig{TrackRepo: tracks, AnalysisRepo: analysis, AnalyzerClient: client, RequireAnalyzerIdentity: true})
+		_, startupErr := reconcileAnalyzerVersion(ctx, client, analysis, scans, worker)
+		if startupErr == nil && work != nil {
+			work(worker)
+		}
+		if err := worker.Shutdown(ctx); startupErr != nil || err != nil {
+			t.Fatalf("%s: startup scan %v, shutdown %v after %d attempts", stage, startupErr, err, attempts.Load())
+		}
+		row, err := analysis.GetByTrackID(ctx, track.ID)
+		if err != nil || row == nil || row.Status != wantStatus || attempts.Load() != wantAttempts {
+			t.Fatalf("%s: row %+v, err %v, %d attempts; want %s after %d", stage, row, err, attempts.Load(), wantStatus, wantAttempts)
+		}
+	}
+	backend("new download", db.AnalysisStatusStale, 1, func(worker *processor.Processor) {
+		if ok, err := worker.SchedulePostStoreAnalysis(ctx, track, processor.PostStoreDownload); !ok || err != nil {
+			t.Fatalf("download analysis was not queued: %t %v", ok, err)
+		}
+	})
+	backend("restart, analyzer still hanging up", db.AnalysisStatusStale, 2, nil)
+	working.Store(true)
+	backend("restart, analyzer working", db.AnalysisStatusAnalyzed, 3, nil)
+}
+
 func TestAnalyzerStartupKeepsOrdinaryWorkIndependentOfPrivateMigrationGate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()

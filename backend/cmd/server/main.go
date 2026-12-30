@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -435,11 +436,15 @@ func reconcileAnalyzerVersion(
 	if _, err := markNewlyStale(); err != nil {
 		return report, err
 	}
+	// A song the analyzer drops turns stale again. Queue each song once per
+	// scan, so an analyzer that keeps crashing cannot keep this loop running.
+	queued := make(map[int64]bool)
 	for {
 		candidates, err := tracks.GetMaintenanceCandidates(ctx, false, true, 0, startupAnalyzerRepairLimit)
 		if err != nil {
 			return report, err
 		}
+		candidates = slices.DeleteFunc(candidates, func(track db.Track) bool { return queued[track.ID] })
 		if len(candidates) == 0 {
 			marked, err := markNewlyStale()
 			if err != nil {
@@ -456,13 +461,16 @@ func reconcileAnalyzerVersion(
 		report.Batches++
 		report.Candidates += len(candidates)
 		batchQueued, batchSkipped, batchFailures := queueAnalyzerRepairBatch(ctx, repairs, candidates, info)
-		report.Queued += batchQueued
+		for _, id := range batchQueued {
+			queued[id] = true
+		}
+		report.Queued += len(batchQueued)
 		report.Skipped += batchSkipped
 		report.Failures += batchFailures
 		if batchFailures > 0 {
 			return report, fmt.Errorf("%d analyzer repairs failed to queue", batchFailures)
 		}
-		if batchQueued == 0 {
+		if len(batchQueued) == 0 {
 			marked, err := markNewlyStale()
 			if err != nil {
 				return report, err
@@ -513,17 +521,18 @@ func waitAnalyzerMaintenanceRetry(ctx context.Context, interval time.Duration) b
 // queueAnalyzerRepairBatch claims stale rows with bounded concurrency. The
 // repository claim is idempotent, so concurrent startup retries can safely
 // race without turning a stale batch into duplicate analyzer work.
-func queueAnalyzerRepairBatch(ctx context.Context, repairs analyzerMaintenanceProcessor, candidates []db.Track, info analyzer.Info) (queued, skipped, failures int) {
+func queueAnalyzerRepairBatch(ctx context.Context, repairs analyzerMaintenanceProcessor, candidates []db.Track, info analyzer.Info) (queued []int64, skipped, failures int) {
 	type outcome struct {
-		queued bool
-		err    error
+		trackID int64
+		queued  bool
+		err     error
 	}
 	workers := startupAnalyzerRepairWorkers
 	if workers > len(candidates) {
 		workers = len(candidates)
 	}
 	if workers == 0 {
-		return 0, 0, 0
+		return nil, 0, 0
 	}
 
 	semaphore := make(chan struct{}, workers)
@@ -541,7 +550,7 @@ func queueAnalyzerRepairBatch(ctx context.Context, repairs analyzerMaintenancePr
 				ExpectedAnalyzer:        info.Analyzer,
 				ExpectedAnalyzerVersion: info.AnalyzerVersion,
 			})
-			outcomes <- outcome{queued: result.Queued, err: err}
+			outcomes <- outcome{trackID: track.ID, queued: result.Queued, err: err}
 		}()
 	}
 	wg.Wait()
@@ -550,7 +559,7 @@ func queueAnalyzerRepairBatch(ctx context.Context, repairs analyzerMaintenancePr
 		if outcome.err != nil {
 			failures++
 		} else if outcome.queued {
-			queued++
+			queued = append(queued, outcome.trackID)
 		} else {
 			skipped++
 		}

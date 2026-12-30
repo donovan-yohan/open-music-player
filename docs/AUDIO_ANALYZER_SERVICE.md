@@ -253,7 +253,7 @@ Analysis rows use these lifecycle states:
 - `analyzing`: the analyzer worker has started.
 - `analyzed`: ready for playback, queue, and timeline UI. Mobile clients also accept the public alias `ready`.
 - `failed`: analyzer work failed and can be retried by maintenance repair.
-- `stale`: stored artifacts were invalidated by a newer analyzer/model/source identity and should be repaired asynchronously.
+- `stale`: a newer analyzer/model/source identity invalidated the stored artifacts, or the backend or analyzer stopped before the song finished. The next backend start queues the row again.
 - `unsupported`: the source could not be analyzed.
 
 When an analyzer version or model version changes, backend maintenance marks
@@ -480,6 +480,13 @@ bounded by the same analyzer concurrency setting before its per-track timeout
 starts, so a bulk repair queues locally instead of launching enough model
 processes to exhaust memory or timing out behind the service semaphore.
 
+Give the analyzer container 1.5 GiB of memory and two CPUs. A five-minute song
+peaks around 820 MiB and takes about a minute. With less memory the kernel can
+kill the MIR helper, and with less CPU the request can pass
+`ANALYZER_TIMEOUT_MS`. Either way the track is saved as `failed` without a BPM
+or key, and it stays that way until `POST /api/v1/maintenance/repair` queues it
+again.
+
 ## Beat-locked transition defaults
 
 Fresh queue sessions stay contiguous when analysis is missing or low
@@ -529,5 +536,6 @@ before the user hears a broken transition.
 ## Failure modes
 
 - `415 Unsupported Media Type` or `422 Unprocessable Entity` marks analysis `unsupported`.
-- Other non-2xx responses, network errors, malformed JSON, or missing summaries mark analysis `failed`.
+- Other non-2xx responses, timeouts, malformed JSON, or missing summaries mark analysis `failed`.
+- A backend shutdown, or an analyzer that drops the connection before answering, marks analysis `stale`. Each backend start queues the song at most once. Private imports recover through their own claims and are marked `failed`.
 - Import/share completion is not blocked by analyzer work; analysis runs asynchronously after storage and library insertion.

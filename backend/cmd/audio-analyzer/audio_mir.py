@@ -10,7 +10,7 @@ import math
 import os
 import sys
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable, Iterator
 
 import numpy as np
 
@@ -58,6 +58,11 @@ LOW_MIDPOINT_POSTERIOR = 0.30
 MIN_CLIENT_INTERVAL_MEDIAN_RATIO = 0.45
 MAX_CLIENT_INTERVAL_MEDIAN_RATIO = 1.8
 MIN_OCTAVE_SUPPORT_SECONDS = 20.0
+# A spectrogram of a whole song costs megabytes per second of audio, so
+# spectral work walks the song in blocks. This is about 12 s at the fixed hop.
+SPECTRAL_N_FFT = 2048
+SPECTRAL_HOP = 512
+BLOCK_FRAMES = 512
 
 
 def _clamp(value: float, minimum: float, maximum: float) -> float:
@@ -467,6 +472,81 @@ def regularize_downbeats(
     return regular_downbeats, round(confidence, 3)
 
 
+def iter_frame_blocks(
+    signal: np.ndarray,
+    hop_length: int,
+    transform: Callable[[np.ndarray], np.ndarray],
+) -> Iterator[np.ndarray]:
+    """Yield a centered per-frame transform of the signal in blocks of frames.
+
+    Each block is transformed with a full window of neighboring samples on both
+    sides, so its kept frames match a transform of the whole signal.
+    """
+    margin = math.ceil(SPECTRAL_N_FFT / hop_length)
+    frame_count = 1 + signal.size // hop_length
+    for start in range(0, frame_count, BLOCK_FRAMES):
+        stop = min(start + BLOCK_FRAMES, frame_count)
+        first = max(0, start - margin)
+        samples = signal[first * hop_length : (stop + margin) * hop_length]
+        yield transform(samples)[..., start - first : stop - first]
+
+
+def extract_harmonic(signal: np.ndarray) -> np.ndarray:
+    """Match librosa.effects.harmonic without a spectrogram of the whole signal.
+
+    An output sample depends on frames up to 2 hops away, their median filter
+    reaches 15 more, and those frames read 2 hops of samples. A 32-hop margin
+    keeps block edges out of every sample that is kept.
+    """
+    import librosa
+
+    block = BLOCK_FRAMES * SPECTRAL_HOP
+    margin = 32 * SPECTRAL_HOP
+    harmonic = np.empty_like(signal)
+    for start in range(0, signal.size, block):
+        first = max(0, start - margin)
+        part = librosa.effects.harmonic(
+            signal[first : start + block + margin],
+            n_fft=SPECTRAL_N_FFT,
+            hop_length=SPECTRAL_HOP,
+        )
+        harmonic[start : start + block] = part[start - first :][:block]
+    return harmonic
+
+
+def estimate_tuning(signal: np.ndarray, sample_rate: int, bins_per_octave: int) -> float:
+    """Match librosa.estimate_tuning while keeping only the spectral peaks."""
+    import librosa
+
+    pitches: list[np.ndarray] = []
+    magnitudes: list[np.ndarray] = []
+    for pitch, magnitude in iter_frame_blocks(
+        signal,
+        SPECTRAL_HOP,
+        lambda samples: np.stack(
+            librosa.piptrack(
+                y=samples,
+                sr=sample_rate,
+                n_fft=SPECTRAL_N_FFT,
+                hop_length=SPECTRAL_HOP,
+            )
+        ),
+    ):
+        peaks = pitch > 0
+        pitches.append(pitch[peaks])
+        magnitudes.append(magnitude[peaks])
+    pitch = np.concatenate(pitches)
+    magnitude = np.concatenate(magnitudes)
+    if pitch.size == 0:
+        return 0.0
+    return float(
+        librosa.pitch_tuning(
+            pitch[magnitude >= np.median(magnitude)],
+            bins_per_octave=bins_per_octave,
+        )
+    )
+
+
 def _empty_spectral_result() -> dict[str, object]:
     return {
         "spectral_bands": {"low": [], "mid": [], "high": []},
@@ -623,17 +703,26 @@ def extract_spectral_bands(
             else int(pcm_sample_count)
         )
         hop_length = max(1, int(samples.size) // frame_count)
-        mel_power = librosa.feature.melspectrogram(
-            y=samples,
-            sr=sample_rate,
-            n_fft=2048,
-            hop_length=hop_length,
-            n_mels=SPECTRAL_MEL_BANDS,
-            fmin=SPECTRAL_FMIN_HZ,
-            fmax=float(sample_rate / 2),
-            power=2.0,
-            center=True,
-            pad_mode="constant",
+        mel_power = np.concatenate(
+            list(
+                iter_frame_blocks(
+                    samples,
+                    hop_length,
+                    lambda block: librosa.feature.melspectrogram(
+                        y=block,
+                        sr=sample_rate,
+                        n_fft=SPECTRAL_N_FFT,
+                        hop_length=hop_length,
+                        n_mels=SPECTRAL_MEL_BANDS,
+                        fmin=SPECTRAL_FMIN_HZ,
+                        fmax=float(sample_rate / 2),
+                        power=2.0,
+                        center=True,
+                        pad_mode="constant",
+                    ),
+                )
+            ),
+            axis=1,
         )
         mel_power = np.nan_to_num(
             np.asarray(mel_power, dtype=np.float64),
@@ -735,7 +824,9 @@ def load_beat_this_signal(
     """Decode and resample exactly as Beat This 1.1.0 does before its STFT."""
     from beat_this.inference import load_audio
 
-    signal, sample_rate = load_audio(str(audio_path))
+    # Decoded samples are float32. Widening them here would hold two more
+    # full-rate copies of the song; the downmix below widens one channel.
+    signal, sample_rate = load_audio(str(audio_path), dtype="float32")
     signal = np.asanyarray(signal)
     if signal.ndim == 0:
         signal = signal.reshape(1)
@@ -746,7 +837,9 @@ def load_beat_this_signal(
         # has been flushed and Go grants the remaining optional budget.
         source_buffer.append((signal, sample_rate))
     if signal.ndim == 2:
-        signal = signal.mean(1)
+        signal = signal.mean(1, dtype=np.float64)
+    else:
+        signal = signal.astype(np.float64)
     # One-shot soxr resamples this complete signal; no seek, crop or offset.
     # The centered STFT and Beat This's frame-index/FPS postprocessor keep
     # timestamp zero at the start of these decoded samples.
@@ -799,8 +892,10 @@ def analyze(
     from beat_this.inference import Audio2Frames
     from beat_this.model.postprocessor import Postprocessor
 
-    tracker = Audio2Frames(checkpoint_path=str(model_path), device="cpu")
-    beat_logits, downbeat_logits = tracker(signal, BEAT_THIS_SAMPLE_RATE)
+    # Drop the model as soon as it has run; nothing below needs it.
+    beat_logits, downbeat_logits = Audio2Frames(
+        checkpoint_path=str(model_path), device="cpu"
+    )(signal, BEAT_THIS_SAMPLE_RATE)
     postprocessor = Postprocessor(type="minimal", fps=BEAT_POSTERIOR_FPS)
     beats, downbeats = postprocessor(beat_logits, downbeat_logits)
     beat_posterior = _logits_to_posterior(beat_logits)
@@ -842,12 +937,13 @@ def analyze(
     if signal.size < BEAT_THIS_SAMPLE_RATE:
         key_index, mode, key_confidence = None, None, 0.0
     else:
-        harmonic = librosa.effects.harmonic(signal)
+        harmonic = extract_harmonic(signal)
         chroma = librosa.feature.chroma_cqt(
             y=harmonic,
             sr=BEAT_THIS_SAMPLE_RATE,
             hop_length=4096,
             bins_per_octave=36,
+            tuning=estimate_tuning(harmonic, BEAT_THIS_SAMPLE_RATE, 36),
         )
         key_index, mode, key_confidence = estimate_key(chroma)
 
