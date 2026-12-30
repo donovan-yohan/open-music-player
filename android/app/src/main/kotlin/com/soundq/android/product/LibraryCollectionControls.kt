@@ -1,7 +1,6 @@
 package com.soundq.android.product
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -23,7 +22,7 @@ import com.soundq.designsystem.*
             SoundQIconButton(SoundQPlayerIcon.Shuffle,"Shuffle collection",onShuffle,enabled=enabled,outlined=false)
             if(collection!=null)SoundQIconButton(SoundQIcon.Close,"Clear collection",onClear,outlined=false)
         }
-        HorizontalDivider(color=SoundQ.colors.border)
+        SoundQDivider()
     }
     if(state.sortError)SoundQFeedback("Sort could not be saved",FeedbackKind.Error,"Previous sort retained. Apply refinement to retry.")
     if(state.collectionLoading)SoundQFeedback("Loading collection",FeedbackKind.Loading)

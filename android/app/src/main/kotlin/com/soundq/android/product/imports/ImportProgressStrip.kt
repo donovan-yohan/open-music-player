@@ -35,7 +35,7 @@ import com.soundq.designsystem.*
         {model.dismissImportProgress(captured)})
 }
 
-/** No wrapper, spacer or reserved height is emitted at idle. */
+/** No wrapper, spacer or reserved height is emitted at idle. The player below draws its own top edge. */
 @Composable internal fun ImportProgressContent(progress:ImportBatchProgress?,onOpen:()->Unit,onDismiss:()->Unit) {
     if(progress==null)return
     Row(Modifier.fillMaxWidth().heightIn(min=48.dp).padding(start=SoundQ.spacing.gutter),verticalAlignment=Alignment.CenterVertically,
@@ -46,7 +46,6 @@ import com.soundq.designsystem.*
         SoundQIconButton(SoundQIcon.Info,"Open Imports",onOpen,outlined=false)
         SoundQIconButton(SoundQIcon.Close,"Dismiss import progress",onDismiss,outlined=false)
     }
-    SoundQDivider()
 }
 
 internal fun importProgressText(progress:ImportBatchProgress):String {

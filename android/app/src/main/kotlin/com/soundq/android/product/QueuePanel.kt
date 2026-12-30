@@ -150,7 +150,8 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
                         sourceOwner=listOf(playback.connection,playback.source,playback.accountEpoch,playback.sessionIdentity,playback.sourceQueueIncarnation,item))
                 })
         }
-        SoundQDivider()
+        // The player draws its own top edge, so a rule belongs here only above a message.
+        if(auditionMessage!=null||queueMessage!=null)SoundQDivider()
         auditionMessage?.let {Text(it,Modifier.padding(horizontal=20.dp),style=SoundQ.typography.caption,color=SoundQ.colors.error)}
         queueMessage?.let {Text(it,Modifier.padding(horizontal=20.dp),style=SoundQ.typography.caption,color=SoundQ.colors.error)}
         val arrangementControl=timelineVisible&&playback.source!=com.soundq.android.playback.PlaybackSource.DiscoveryPreview

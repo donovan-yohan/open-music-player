@@ -55,6 +55,7 @@ fun rememberScrollState()=0
 fun Modifier.selectableGroup()=add("group")
 fun Modifier.background(color:Int)=add("background:$color")
 fun Modifier.drawBehind(block:Draw.()->Unit)=add("rule")
+fun Modifier.cellRule(start:Boolean=false,top:Boolean=false,bottom:Boolean=false)=if(start||top||bottom)add("rule")else this
 fun Modifier.selectable(selected:Boolean,role:Role,onClick:()->Unit)=Modifier(ops+"role:$role",onClick,selected)
 fun Modifier.padding(horizontal:Int,vertical:Int=0)=add("padding:$horizontal:$vertical")
 class Draw {val size=Size(0f);fun drawLine(color:Int,start:Offset,end:Offset,width:Float){}}

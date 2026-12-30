@@ -25,7 +25,6 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
-import androidx.compose.foundation.border
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.ui.unit.Dp
@@ -181,11 +180,10 @@ fun Modifier.closeRowRevealOutside(owner:RowRevealOwner):Modifier=pointerInput(o
     val motion=SoundQ.motion.selection
     val targetFill=if(active)colors.primary else background
     val targetInk=if(active)colors.onPrimary else if(!available)colors.disabled else if(selected)colors.primary else colors.text
-    val targetOutline=if(focused)colors.focus else if(active||selected)colors.primary else colors.border
     val fill=if(queueReadiness)key(colors,background) {animateColorAsState(targetFill,tween(motion.durationMillis,easing=motion.easing),label="queue readiness fill").value}else targetFill
     val ink=if(queueReadiness)key(colors,background) {animateColorAsState(targetInk,tween(motion.durationMillis,easing=motion.easing),label="queue readiness ink").value}else targetInk
-    val outline=if(queueReadiness)key(colors,background) {animateColorAsState(targetOutline,tween(motion.durationMillis,easing=motion.easing),label="queue readiness outline").value}else targetOutline
-    Box(Modifier.requiredSize(cellSize).background(fill).border(SoundQ.sizes.border,outline)
+    // The row paints the bottom edge and the row above owns the top. State is fill and ink, never another outline.
+    Box(Modifier.requiredSize(cellSize).background(fill).cellRule(start=true).soundQCellFocus(focused,onPrimary=active)
         .semantics {
             contentDescription=label
             this.selected=selected

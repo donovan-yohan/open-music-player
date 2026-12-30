@@ -13,7 +13,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -65,14 +64,12 @@ object SoundQSpeedScale {
 @Composable internal fun RowScope.SpeedUtility(cell:SoundQSpeedCell,first:Boolean) {
     val colors=SoundQ.colors
     val ink=when {!cell.available->colors.disabled;cell.accepted!=1.0->colors.focus;else->colors.text}
-    val rule=with(LocalDensity.current){SoundQ.sizes.border.toPx()}
-    val border=colors.border
     val interactions=remember {MutableInteractionSource()}
     val focused by interactions.collectIsFocusedAsState()
     val spokenState=(if(!cell.available)"Unavailable" else if(cell.accepted==1.0)"Normal, 1 times" else SoundQSpeedScale.spoken(cell.accepted))+
         if(cell.expanded)", expanded" else ", collapsed"
     Box(Modifier.weight(1f).fillMaxHeight().testTag("player-speed-cell")
-        .drawWithRule(first,border,rule)
+        .cellRule(start=!first)
         .semantics {
             contentDescription="Playback speed";stateDescription=spokenState
             if(cell.expanded)collapse {cell.onToggle();true} else expand {cell.onToggle();true}
@@ -82,10 +79,6 @@ object SoundQSpeedScale {
         Text(SoundQSpeedScale.label(cell.accepted),style=SoundQ.typography.title,color=ink)
         if(cell.expanded)Box(Modifier.align(Alignment.BottomCenter).padding(horizontal=12.dp).fillMaxWidth().offset(y=(-4).dp).height(2.dp).background(ink))
     }
-}
-private fun Modifier.drawWithRule(first:Boolean,color:Color,rule:Float)=drawBehindRule(first,color,rule)
-private fun Modifier.drawBehindRule(first:Boolean,color:Color,rule:Float)=this.drawBehind {
-    if(!first)drawLine(color,Offset.Zero,Offset(0f,size.height),rule)
 }
 
 /** Inline panel under the utility row. Pure presentation: owns only the draft, quantisation,
@@ -129,7 +122,7 @@ private fun Modifier.drawBehindRule(first:Boolean,color:Color,rule:Float)=this.d
     val shown=draft ?: requested ?: accepted
     val inkFor={rate:Double->if(!enabled)colors.disabled else if(rate!=1.0)colors.focus else colors.text}
     Column(modifier.fillMaxWidth().testTag("player-speed-panel").semantics {paneTitle="Playback speed"}
-        .topRule(colors.border)) {
+        .cellRule(top=true)) {
         FlowRow(Modifier.fillMaxWidth().heightIn(min=48.dp).padding(horizontal=8.dp),
             horizontalArrangement=Arrangement.SpaceBetween,verticalArrangement=Arrangement.Center) {
             Text("Playback speed",Modifier.align(Alignment.CenterVertically).semantics {heading()},style=SoundQ.typography.title,color=colors.text)
@@ -196,7 +189,6 @@ private fun Modifier.drawBehindRule(first:Boolean,color:Color,rule:Float)=this.d
         }
     }
 }
-private fun Modifier.topRule(color:Color)=this.drawBehind {drawLine(color,Offset.Zero,Offset(size.width,0f),1.dp.toPx())}
 
 @Composable private fun SpeedNeedle(color:Color,hollow:Boolean) {
     Box(Modifier.size(6.dp,28.dp).testTag(if(hollow)"player-speed-needle-pending" else "player-speed-needle")
@@ -223,12 +215,12 @@ private fun DrawScope.tick(x:Float,height:Dp,width:Dp,color:Color) {
     val measurer=rememberTextMeasurer()
     val style=SoundQ.typography.body.copy(fontWeight=FontWeight.Medium)
     val widest=with(LocalDensity.current) {values.maxOf {measurer.measure(SoundQSpeedScale.label(it),style).size.width}.toDp()}
-    BoxWithConstraints(Modifier.fillMaxWidth().topRule(SoundQ.colors.border)) {
+    BoxWithConstraints(Modifier.fillMaxWidth().cellRule(top=true)) {
         val banded=values.size>2&&maxWidth<(widest+24.dp)*values.size
         val rows=if(banded)values.chunked((values.size+1)/2) else listOf(values)
         Column(Modifier.fillMaxWidth().selectableGroup()) {
             rows.forEachIndexed {r,row->
-                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).then(if(r>0)Modifier.topRule(SoundQ.colors.border) else Modifier)) {
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).cellRule(top=r>0)) {
                     row.forEachIndexed {i,rate->SpeedShortcut(rate,rate==accepted,enabled,i==0) {onSelect(rate)}}
                 }
             }
@@ -241,7 +233,7 @@ private fun DrawScope.tick(x:Float,height:Dp,width:Dp,color:Color) {
     val interactions=remember {MutableInteractionSource()}
     val focused by interactions.collectIsFocusedAsState()
     val label=if(rate==1.0)"Normal speed, 1 times. Resets this track" else SoundQSpeedScale.spoken(rate)
-    Box(Modifier.weight(1f).heightIn(min=56.dp).drawBehindRule(first,colors.border,with(LocalDensity.current){SoundQ.sizes.border.toPx()})
+    Box(Modifier.weight(1f).heightIn(min=56.dp).cellRule(start=!first)
         .semantics {contentDescription=label;this.selected=selected}
         .clickable(interactionSource=interactions,indication=androidx.compose.foundation.LocalIndication.current,enabled=enabled,role=Role.RadioButton,onClick=onClick)
         .soundQCellFocus(focused).testTag("player-speed-shortcut-${SoundQSpeedScale.label(rate)}"),contentAlignment=Alignment.Center) {

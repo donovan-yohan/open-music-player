@@ -2,7 +2,6 @@ package com.soundq.android.product.timeline
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -97,10 +96,10 @@ private enum class TempoProperty { Start, Target, Range, Curve, Gain }
                 }
             }
         }
-        Row(Modifier.fillMaxWidth()) {
-            TempoTransitionPolicy.entries.forEach {policy->
+        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+            TempoTransitionPolicy.entries.forEachIndexed {index,policy->
                 val title=when(policy){TempoTransitionPolicy.VolumeOnly->"Volume";TempoTransitionPolicy.ConstantLock->"Tempo lock";TempoTransitionPolicy.SharedRampV1->"Tempo ramp"}
-                TempoCell(title,Modifier.weight(1f),editing&&policy in state.supportedPolicies,state.policy==policy){dispatch(TempoTransitionAction.SetPolicy(policy))}
+                TempoCell(title,Modifier.weight(1f).fillMaxHeight(),first=index==0,top=true,enabled=editing&&policy in state.supportedPolicies,selected=state.policy==policy){dispatch(TempoTransitionAction.SetPolicy(policy))}
             }
         }
         if(state.policy==TempoTransitionPolicy.SharedRampV1) {
@@ -108,24 +107,24 @@ private enum class TempoProperty { Start, Target, Range, Curve, Gain }
                 Text("Shared tempo",style=SoundQ.typography.caption)
                 state.observedEffectiveBpm?.let {Text("${tempoNumber(it)} BPM",style=SoundQ.typography.mono,color=c.secondary)}
             }
-            Row(Modifier.fillMaxWidth()) {
-                TempoEndpoint("Start · outgoing effective",state.effectiveStartBpm,"Original ${tempoNumber(state.outgoingSourceBpm)}",Modifier.weight(1f),editing){
+            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                TempoEndpoint("Start · outgoing effective",state.effectiveStartBpm,"Original ${tempoNumber(state.outgoingSourceBpm)}",Modifier.weight(1f).fillMaxHeight(),first=true,enabled=editing){
                     state.upstreamOwnerId?.let {dispatch(TempoTransitionAction.OpenUpstreamOwner(it),false)} ?: run {property=TempoProperty.Start}
                 }
                 val original=state.target.kind==TempoTargetKind.Original
                 TempoEndpoint(if(original)"End · original incoming" else "End · custom held",if(original)state.incomingSourceBpm else state.target.customBpm,
-                    if(original)"Original target" else "Held after overlap",Modifier.weight(1f),editing){property=TempoProperty.Target}
+                    if(original)"Original target" else "Held after overlap",Modifier.weight(1f).fillMaxHeight(),first=false,enabled=editing){property=TempoProperty.Target}
             }
             SharedTempoLane(state.law,Modifier.fillMaxWidth().height(72.dp))
-            Row(Modifier.fillMaxWidth()) {
-                TempoCell("Beat ${state.startSharedBeat} → ${state.startSharedBeat+state.lengthBeats} · ${state.lengthBeats} beats",Modifier.weight(1f),editing){property=TempoProperty.Range}
+            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                TempoCell("Beat ${state.startSharedBeat} → ${state.startSharedBeat+state.lengthBeats} · ${state.lengthBeats} beats",Modifier.weight(1f).fillMaxHeight(),first=true,top=true,enabled=editing){property=TempoProperty.Range}
                 val curve=if(state.curve==TempoCurve.LinearTime)"Linear BPM" else "Smooth"
                 val seconds=state.law?.let {(it.endMs-it.startMs)/1000.0}
-                TempoCell("$curve · ${tempoNumber(seconds)} s",Modifier.weight(1f),editing){property=TempoProperty.Curve}
+                TempoCell("$curve · ${tempoNumber(seconds)} s",Modifier.weight(1f).fillMaxHeight(),first=false,top=true,enabled=editing){property=TempoProperty.Curve}
             }
-            Row(Modifier.fillMaxWidth()) {
-                TempoCell("Gain · ${if(state.gainLaw==TempoGainLaw.EqualPower)"equal power" else "linear"}",Modifier.weight(1f),editing){property=TempoProperty.Gain}
-                TempoCell("Restore defaults",Modifier.weight(1f),editing){dispatch(TempoTransitionAction.RestoreTransitionDefaults)}
+            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                TempoCell("Gain · ${if(state.gainLaw==TempoGainLaw.EqualPower)"equal power" else "linear"}",Modifier.weight(1f).fillMaxHeight(),first=true,top=false,enabled=editing){property=TempoProperty.Gain}
+                TempoCell("Restore defaults",Modifier.weight(1f).fillMaxHeight(),first=false,top=false,enabled=editing){dispatch(TempoTransitionAction.RestoreTransitionDefaults)}
             }
         }
         val status=when(state.status) {
@@ -161,18 +160,19 @@ private enum class TempoProperty { Start, Target, Range, Curve, Gain }
     }
 }
 
-@Composable private fun TempoCell(label:String,modifier:Modifier=Modifier,enabled:Boolean=true,selected:Boolean=false,onClick:()->Unit) {
+/** Touching cells: each ends in a rule, so [top] is only for a row with no cells directly above. */
+@Composable private fun TempoCell(label:String,modifier:Modifier,first:Boolean,top:Boolean,enabled:Boolean,selected:Boolean=false,onClick:()->Unit) {
     val c=SoundQ.colors
     Box(modifier.heightIn(min=48.dp).background(if(selected)c.raised else c.background)
-        .border(SoundQ.sizes.border,if(selected)c.primary else c.border)
+        .cellRule(start=!first,top=top,bottom=true)
         .semantics {this.selected=selected}.clickable(enabled=enabled,role=Role.Button,onClick=onClick)
         .padding(SoundQ.spacing.medium),contentAlignment=Alignment.CenterStart) {
         Text(label,style=SoundQ.typography.caption,color=if(!enabled)c.disabled else if(selected)c.primary else c.text)
     }
 }
-@Composable private fun TempoEndpoint(label:String,bpm:Double?,caption:String,modifier:Modifier,enabled:Boolean,onClick:()->Unit) {
+@Composable private fun TempoEndpoint(label:String,bpm:Double?,caption:String,modifier:Modifier,first:Boolean,enabled:Boolean,onClick:()->Unit) {
     val c=SoundQ.colors
-    Row(modifier.heightIn(min=80.dp).border(SoundQ.sizes.border,c.border).clickable(enabled=enabled,role=Role.Button,onClick=onClick)
+    Row(modifier.heightIn(min=80.dp).cellRule(start=!first,top=true,bottom=true).clickable(enabled=enabled,role=Role.Button,onClick=onClick)
         .padding(SoundQ.spacing.medium),verticalAlignment=Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(label,style=SoundQ.typography.caption,color=c.muted)
@@ -215,7 +215,7 @@ private enum class TempoProperty { Start, Target, Range, Curve, Gain }
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding().padding(SoundQ.spacing.gutter)) {
             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
                 Text(heading,style=SoundQ.typography.title,modifier=Modifier.weight(1f))
-                SoundQIconButton(SoundQIcon.Close,"Close $heading",onDismiss)
+                SoundQIconButton(SoundQIcon.Close,"Close $heading",onDismiss,outlined=false)
             }
             when(property) {
                 TempoProperty.Start,TempoProperty.Target->{
@@ -235,14 +235,16 @@ private enum class TempoProperty { Start, Target, Range, Curve, Gain }
                     val start=text.toLongOrNull()
                     val error=if(start==null||start !in -1000000000L..1000000000L)"Enter a supported whole shared-beat index." else null
                     SoundQTextField(text,{text=it},"Start shared beat",enabled=enabled,error=if(attempted)error else null)
-                    Row(Modifier.fillMaxWidth()){listOf(4,8,16,32).forEach {n->TempoCell("$n",Modifier.weight(1f),enabled,beats==n){beats=n}}}
+                    Row(Modifier.fillMaxWidth().padding(top=SoundQ.spacing.small)) {
+                        listOf(4,8,16,32).forEachIndexed {index,n->TempoCell("$n",Modifier.weight(1f),first=index==0,top=true,enabled=enabled,selected=beats==n){beats=n}}
+                    }
                     SoundQButton("Apply range",{attempted=true;if(error==null&&enabled&&start!=null)onApply(TempoTransitionAction.SetAlignedRange(start,beats))},enabled=enabled)
                 }
-                TempoProperty.Curve->TempoCurve.entries.forEach {curve->
-                    TempoCell(if(curve==TempoCurve.LinearTime)"Linear BPM" else "Smooth · eased endpoints",Modifier.fillMaxWidth(),enabled,state.curve==curve){onApply(TempoTransitionAction.SetTempoCurve(curve))}
+                TempoProperty.Curve->TempoCurve.entries.forEachIndexed {index,curve->
+                    TempoCell(if(curve==TempoCurve.LinearTime)"Linear BPM" else "Smooth · eased endpoints",Modifier.fillMaxWidth(),first=true,top=index==0,enabled=enabled,selected=state.curve==curve){onApply(TempoTransitionAction.SetTempoCurve(curve))}
                 }
-                TempoProperty.Gain->TempoGainLaw.entries.forEach {gain->
-                    TempoCell(if(gain==TempoGainLaw.EqualPower)"Equal power" else "Linear",Modifier.fillMaxWidth(),enabled,state.gainLaw==gain){onApply(TempoTransitionAction.SetGainLaw(gain))}
+                TempoProperty.Gain->TempoGainLaw.entries.forEachIndexed {index,gain->
+                    TempoCell(if(gain==TempoGainLaw.EqualPower)"Equal power" else "Linear",Modifier.fillMaxWidth(),first=true,top=index==0,enabled=enabled,selected=state.gainLaw==gain){onApply(TempoTransitionAction.SetGainLaw(gain))}
                 }
             }
             Spacer(Modifier.height(SoundQ.spacing.large))

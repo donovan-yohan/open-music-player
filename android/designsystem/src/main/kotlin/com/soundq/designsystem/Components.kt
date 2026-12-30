@@ -81,7 +81,7 @@ enum class SoundQButtonVariant { Primary, Secondary, Quiet }
             disabledTextColor = c.disabled, disabledBorderColor = c.border),
     )
 }
-@Composable fun SoundQDivider(modifier: Modifier = Modifier) { HorizontalDivider(modifier, thickness = SoundQ.sizes.border, color = SoundQ.colors.border) }
+@Composable fun SoundQDivider(modifier: Modifier = Modifier) { Box(modifier.fillMaxWidth().height(SoundQ.sizes.border).background(SoundQ.colors.border)) }
 /** Slot/data in and action out; no DTO, playback, or navigation dependencies. */
 @Composable fun SoundQRow(title: String, subtitle: String, selected: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, leading: (@Composable () -> Unit)? = null, trailing: (@Composable () -> Unit)? = null, role: Role = Role.Button, rowModifier: Modifier = Modifier, supportingContent: (@Composable () -> Unit)? = null) {
     // The shared boundary belongs to the row's hit/semantics surface too.
