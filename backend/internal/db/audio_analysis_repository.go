@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -603,6 +604,9 @@ func (r *AnalysisRepository) MarkUnsupported(ctx context.Context, trackID int64,
 }
 
 func (r *AnalysisRepository) markTerminal(ctx context.Context, trackID int64, status, errText string, provenance json.RawMessage) error {
+	// PostgreSQL refuses broken UTF-8 and zero bytes. An odd message must not
+	// leave the song in progress.
+	errText = strings.ReplaceAll(strings.ToValidUTF8(errText, ""), "\x00", "")
 	query := `
 		UPDATE track_analysis
 		SET status = $2,

@@ -1128,3 +1128,30 @@ func TestMaintenanceCandidatesPutDroppedSongsLastAgainstPostgres(t *testing.T) {
 		t.Fatalf("first candidate = %d, want abandoned song %d ahead of the dropped one", got, waiting)
 	}
 }
+
+func TestAnalysisRepositorySavesAFailureWithAnyMessageAgainstPostgres(t *testing.T) {
+	database, ctx := newPostgresAnalysisTestDB(t)
+	tracks, analysis := NewTrackRepository(database), NewAnalysisRepository(database)
+	provenance := json.RawMessage(`{}`)
+	for _, tc := range []struct{ name, message, saved string }{
+		{"cut-off character", "bad tag: caf\xc3", "bad tag: caf"},
+		{"zero byte", "bad tag: \x00title", "bad tag: title"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			track, _, err := tracks.CreateTrackFromMetadata(ctx, "Fixture Artist", tc.name, "", 120000, WithStorage("tracks/fixture/message.wav", 1024), WithMetadata(json.RawMessage(`{}`)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := analysis.RequestAnalysis(ctx, track.ID, provenance); err != nil {
+				t.Fatal(err)
+			}
+			if err := analysis.MarkFailed(ctx, track.ID, tc.message, provenance); err != nil {
+				t.Fatal(err)
+			}
+			row, err := analysis.GetByTrackID(ctx, track.ID)
+			if err != nil || row.Status != AnalysisStatusFailed || row.Error.String != tc.saved {
+				t.Fatalf("row = %+v, %v; want failed with %q", row, err, tc.saved)
+			}
+		})
+	}
+}
