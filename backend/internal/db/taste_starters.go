@@ -76,7 +76,7 @@ func starterLabel(s string) bool {
 
 func (r *CatalogRepository) CurrentTaste(ctx context.Context, user uuid.UUID, revision string) (bool, error) {
 	var current bool
-	err := r.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM taste_profiles WHERE user_id=$1 AND revision=$2 AND songs IS NOT NULL)`, user, revision).Scan(&current)
+	err := r.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM taste_profiles WHERE user_id=$1 AND revision=$2 AND (songs IS NOT NULL OR spotify_songs IS NOT NULL))`, user, revision).Scan(&current)
 	if err != nil {
 		return false, fmt.Errorf("recheck taste revision: %w", err)
 	}

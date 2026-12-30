@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/api/api_client.dart';
 import '../../core/api/catalog_api.dart';
-import '../settings/youtube_music_screen.dart';
+import '../settings/listening_imports_screen.dart';
 import 'catalog_rows.dart';
 
 /// A blank Discover visit owns both shelves, even when an absent catalog
@@ -97,7 +97,7 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
     final setup = picks.status == PickStatus.noProfile;
     final message = switch (picks.status) {
       PickStatus.noProfile =>
-        'Tune recommendations with your Google Takeout export.',
+        'Tune recommendations with YouTube Music or Spotify.',
       PickStatus.noCatalog =>
         'Your import tunes Song radio. Check artist matching to find releases.',
       PickStatus.empty => 'No new recommendations right now.',
@@ -131,7 +131,7 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
                 TextButton(
                     onPressed: _manage,
                     child: Text(
-                        setup ? 'Import YouTube Music' : 'Manage preferences')),
+                        setup ? 'Import preferences' : 'Manage preferences')),
                 IconButton(
                     tooltip: 'Refresh recommendations',
                     onPressed: () {

@@ -28,7 +28,7 @@ struct TakeoutRecordsTests {
         precondition(names == ["songs": [["artist": "ipek", "title": "οσ (live)", "weight": 60],
                                          ["artist": "İpek", "title": "ΟΣ", "weight": 60]], "skipped": 0, "omitted": 0])
         let numbered = "Video ID,Song Title,Album Title,Artist Name 2,Artist Name 1,Artist Name 3\r\n" +
-            "saved,Sea,,Foam,Blue,\r\nother,Unsafe,,Red,private.invalid,\r\nmissing,fields\n"
+            "saved,Sea,,Foam,Blue,\r\nother,Unsafe,,Red,private.example.com,\r\nmissing,fields\n"
         let other = watch.replacingOccurrences(of: "saved", with: "foreign")
         let music = other.replacingOccurrences(of: "www.youtube", with: "music.youtube")
         let escaped = music.replacingOccurrences(of: "Silver", with: #"Sea } \"[\" \uD83C\uDF0A"#)

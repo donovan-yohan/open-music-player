@@ -2,8 +2,11 @@
 
 ## Personal recommendations
 
-Signed-in listeners can [import YouTube Music preferences](../../docs/youtube-music.md) in Settings.
-Android reads a library CSV, watch history in JSON or English HTML, or a Takeout ZIP on the device.
+In **Settings → Listening imports**, signed-in listeners can [import YouTube Music or Spotify](../../docs/youtube-music.md) for the whole account. The two selections share a revision. Replace or remove one without changing the other. The strongest score for a shared song counts once.
+
+For Spotify, select the original ZIPs or the saved tracks and all music history JSON files together. The reader opens one stream at a time. Extended history takes precedence over standard history. Explicit skips, marked private sessions and plays under 30 seconds don't count. A selection can include up to 64 files, 192 MiB of input, 192 MiB expanded, 250,000 rows and 25,000 distinct songs. The ZIP limit is 16 MiB per archive. Use loose JSON or import on Mac for larger archives.
+
+For YouTube Music, Android reads a library CSV, watch history in JSON or English HTML, or a Takeout ZIP on the device.
 A ZIP can contain one library and one history. Android reads the library first so an ordinary
 YouTube watch counts only for a saved video ID. It reads `watch-history.html` as text, never
 renders it or follows links, and skips unrecognized activity. A malformed envelope, a header

@@ -52,7 +52,7 @@ enum TakeoutInput {
       let file = try LocalFile(url)
       let ext = url.pathExtension.lowercased()
       if ext == "zip" {
-        try scan(file, cancelled: cancelled, add: add)
+        try scan(file, cancelled: cancelled, classify: Kind.init(member:), add: add)
       } else if let kind = Kind(rawValue: ext) {
         try add(kind, Document(file: file, offset: 0, packed: file.size, size: file.size, crc: nil, deflated: false))
       } else {
@@ -68,7 +68,7 @@ enum TakeoutInput {
     }
   }
 
-  private final class LocalFile {
+  final class LocalFile {
     private let fd: Int32
     let size: Int
 
@@ -104,7 +104,7 @@ enum TakeoutInput {
     }
   }
 
-  private struct Document {
+  struct Document {
     let file: LocalFile
     let offset, packed, size: Int
     let crc: Int?
@@ -164,8 +164,9 @@ enum TakeoutInput {
     }
   }
 
-  private static func scan(_ file: LocalFile, cancelled: () -> Bool,
-                           add: (Kind, Document) throws -> Void) throws {
+  static func scan<Member>(_ file: LocalFile, cancelled: () -> Bool,
+                           classify: (String) -> Member?,
+                           add: (Member, Document) throws -> Void) throws {
     let (directory, offset, entries) = try centralDirectory(file)
     var cursor = 0
     for _ in 0..<entries {
@@ -180,7 +181,7 @@ enum TakeoutInput {
       defer { cursor = next }
       guard nameSize <= 1024,
             let name = String(data: directory[at..<(at + nameSize)], encoding: .utf8),
-            let kind = Kind(member: name) else { continue }
+            let kind = classify(name) else { continue }
       let flags = try directory.number(cursor + 8, 2)
       let method = try directory.number(cursor + 10, 2)
       let crc = try directory.number(cursor + 16, 4)

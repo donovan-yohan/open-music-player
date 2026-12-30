@@ -417,7 +417,7 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
                 }
             }
             if (personal?.result?.status == PicksStatus.NoProfile) item {
-                SoundQListActionRow("Import YouTube Music", {
+                SoundQListActionRow("Import preferences", {
                     if (personal.visit.current() && radarVisible() && selection == null) onTaste()
                 })
             }
