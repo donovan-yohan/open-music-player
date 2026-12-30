@@ -480,6 +480,13 @@ bounded by the same analyzer concurrency setting before its per-track timeout
 starts, so a bulk repair queues locally instead of launching enough model
 processes to exhaust memory or timing out behind the service semaphore.
 
+Give the analyzer container 1.5 GiB of memory and two CPUs. A five-minute song
+peaks around 820 MiB and takes about a minute. With less memory the kernel can
+kill the MIR helper, and with less CPU the request can pass
+`ANALYZER_TIMEOUT_MS`. Either way the track is saved as `failed` without a BPM
+or key, and it stays that way until `POST /api/v1/maintenance/repair` queues it
+again.
+
 ## Beat-locked transition defaults
 
 Fresh queue sessions stay contiguous when analysis is missing or low
