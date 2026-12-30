@@ -73,7 +73,7 @@ import kotlinx.coroutines.*
             b?.let {SourceTimingPicker("Incoming",it,waves[it.track],pickB,!busy,lifetime=document.revision){value->pickB=value;cancel()}}
         }
         Text("Incoming placement",style=SoundQ.typography.caption)
-        Row {
+        Row(horizontalArrangement=Arrangement.spacedBy(SoundQ.spacing.small)) {
             listOf(-1,1).forEach {direction->SoundQButton(if(direction<0)"−$increment beats" else "+$increment beats",{
                 if(b!=null)runCatching {grid(b,pickB)}.getOrNull()?.let {g->proposed=(proposed ?: b.globalStartMs)+direction*g.periodMs*increment;cancel()}
             },enabled=!busy&&b!=null&&runCatching {grid(b,pickB)}.isSuccess,variant=SoundQButtonVariant.Secondary)}
@@ -96,7 +96,7 @@ import kotlinx.coroutines.*
             Text("Linked · ${link.increment} beats",style=SoundQ.typography.caption)
             val reference=document.clips.single {it.occurrence==link.reference}
             Text("Move pair",style=SoundQ.typography.caption)
-            Row {
+            Row(horizontalArrangement=Arrangement.spacedBy(SoundQ.spacing.small)) {
                 listOf(-1,1).forEach {direction->SoundQButton(if(direction<0)"−${link.increment} beats" else "+${link.increment} beats",{
                     pairStart=(pairStart ?: reference.globalStartMs)+direction*link.referenceGrid.periodMs*link.increment;cancel()
                 },enabled=!busy,variant=SoundQButtonVariant.Secondary)}

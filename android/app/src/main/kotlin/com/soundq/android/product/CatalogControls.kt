@@ -55,7 +55,7 @@ internal fun CatalogNow.matches(playback: PlaybackProjection) = playback.source 
             CatalogAction(if (item.radio) "Exit radio" else "Return to your queue", SoundQIcon.Back) { leave(); open = false }
         }
     } else {
-        Row(Modifier.fillMaxWidth().mediaRowBottomRule().heightIn(min = 48.dp).padding(start = SoundQ.spacing.gutter),
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = SoundQ.spacing.gutter),
             verticalAlignment = Alignment.CenterVertically) {
             Text(status, Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
                 style = SoundQ.typography.caption, maxLines = 2, overflow = TextOverflow.Ellipsis)

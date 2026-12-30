@@ -13,9 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.RectangleShape
@@ -25,7 +23,6 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.zIndex
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.window.DialogWindowProvider
@@ -78,11 +75,7 @@ import androidx.compose.ui.window.SecureFlagPolicy
     speed:SoundQSpeedCell?=null,
     onPlayAlong:(()->Unit)?=null,
 ) {
-    val color=SoundQ.colors.border
-    val rule=with(LocalDensity.current){SoundQ.sizes.border.toPx()}
-    Row(modifier.fillMaxWidth().height(if(compact)48.dp else 56.dp).drawBehind {
-        drawLine(color,Offset.Zero,Offset(size.width,0f),rule)
-    }) {
+    Row(modifier.fillMaxWidth().height(if(compact)48.dp else 56.dp).cellRule(top=true)) {
         PlayerUtility("Open listening queue",onQueue,true) {SoundQIcon(SoundQIcon.List,null)}
         if(speed!=null)SpeedUtility(speed,false)
         if(onDevices!=null)PlayerUtility("Connected devices",onDevices,false) {SoundQIcon(SoundQPlayerIcon.Devices,null)}
@@ -94,11 +87,7 @@ import androidx.compose.ui.window.SecureFlagPolicy
 }
 
 @Composable private fun RowScope.PlayerUtility(label:String,onClick:()->Unit,first:Boolean,icon:@Composable ()->Unit) {
-    val color=SoundQ.colors.border
-    val rule=with(LocalDensity.current){SoundQ.sizes.border.toPx()}
-    Box(Modifier.weight(1f).fillMaxHeight().drawBehind {
-        if(!first)drawLine(color,Offset.Zero,Offset(0f,size.height),rule)
-    }.semantics {contentDescription=label}.clickable(role=Role.Button,onClick=onClick),contentAlignment=Alignment.Center) {icon()}
+    Box(Modifier.weight(1f).fillMaxHeight().cellRule(start=!first).semantics {contentDescription=label}.clickable(role=Role.Button,onClick=onClick),contentAlignment=Alignment.Center) {icon()}
 }
 
 /** Full-window host. Dismissal never issues transport commands. Parent retains route/capture ownership. */

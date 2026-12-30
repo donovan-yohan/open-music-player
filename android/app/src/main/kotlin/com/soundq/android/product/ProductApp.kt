@@ -16,8 +16,6 @@ import androidx.compose.ui.text.input.*
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
 import androidx.lifecycle.*
 import androidx.lifecycle.compose.*
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -797,8 +795,6 @@ internal fun libraryRowScrollIndex(index:Int,loading:Boolean,@Suppress("UNUSED_P
 }
 
 @Composable private fun LibraryFilters(liked:Boolean,total:Int?,onLiked:(Boolean)->Unit,onRefine:()->Unit) {
-    val border=SoundQ.colors.border
-    val borderWidth=with(LocalDensity.current){SoundQ.sizes.border.toPx()}
     Column(Modifier.fillMaxWidth()) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             // The nonessential visual count yields first; total remains on the Library list semantics.
@@ -808,7 +804,7 @@ internal fun libraryRowScrollIndex(index:Int,loading:Boolean,@Suppress("UNUSED_P
                     SoundQTabs(listOf("All","Liked"),if(liked)1 else 0,Modifier.fillMaxWidth(),SoundQTabsTreatment.MainPageCells,bottomRule=false) {onLiked(it==1)}
                 }
                 if(showCount)Text(total?.let {"$it tracks"} ?: "",Modifier.widthIn(max=this@BoxWithConstraints.maxWidth/3).padding(horizontal=SoundQ.spacing.gutter),style=SoundQ.typography.mono)
-                LibraryIconCell(SoundQIcon.Filter,"Refine library",onRefine,Modifier.fillMaxHeight().drawBehind {drawLine(border,Offset.Zero,Offset(0f,size.height),borderWidth)})
+                LibraryIconCell(SoundQIcon.Filter,"Refine library",onRefine,Modifier.fillMaxHeight().cellRule(start=true))
             }
         }
         SoundQDivider()

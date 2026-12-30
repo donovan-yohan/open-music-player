@@ -18,9 +18,12 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -124,8 +127,6 @@ enum class SoundQTabsTreatment { Existing, MainPageCells }
             }
         }
     } else {
-        val border=SoundQ.colors.border
-        val borderWidth=with(LocalDensity.current){SoundQ.sizes.border.toPx()}
         Column(modifier) {
             Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).horizontalScroll(rememberScrollState()).selectableGroup()) {
                 labels.forEachIndexed {index,label->
@@ -134,7 +135,7 @@ enum class SoundQTabsTreatment { Existing, MainPageCells }
                     val focused by interactions.collectIsFocusedAsState()
                     Box(Modifier.width(IntrinsicSize.Max).fillMaxHeight().sizeIn(minWidth=48.dp,minHeight=48.dp)
                         .background(if(active)SoundQ.colors.surface else SoundQ.colors.background)
-                        .drawBehind {if(index>0)drawLine(border,Offset.Zero,Offset(0f,size.height),borderWidth)}
+                        .cellRule(start=index>0)
                         .soundQCellFocus(focused)
                         .selectable(active,interactionSource=interactions,indication=LocalIndication.current,role=Role.Tab,onClick={onSelect(index)})
                         .padding(horizontal=SoundQ.spacing.gutter,vertical=SoundQ.spacing.small),contentAlignment=Alignment.Center) {
@@ -156,7 +157,7 @@ private val LocalMediaRowBottomRule=staticCompositionLocalOf {true}
         content(Modifier.drawWithContent {
             drawContent()
             val info=listState.layoutInfo
-            val thickness=width.toPx().roundToInt().coerceAtLeast(1).toFloat()
+            val thickness=ruleThickness(width)
             clipRect(left=0f,top=0f,right=size.width,bottom=size.height) {
                 info.visibleItemsInfo.forEach {item ->
                     val bottom=(item.offset+item.size-info.viewportStartOffset).toFloat()
@@ -167,6 +168,9 @@ private val LocalMediaRowBottomRule=staticCompositionLocalOf {true}
     }
 }
 
+/** Whole pixels, so every separator has the same weight at fractional densities. */
+private fun Density.ruleThickness(width:Dp)=width.toPx().roundToInt().coerceAtLeast(1).toFloat()
+
 /** Paint on the complete row host unless its list owns the stationary boundaries. */
 @Composable fun Modifier.mediaRowBottomRule():Modifier {
     if(!LocalMediaRowBottomRule.current)return this
@@ -174,7 +178,7 @@ private val LocalMediaRowBottomRule=staticCompositionLocalOf {true}
     val width=SoundQ.sizes.border
     return drawWithContent {
         drawContent()
-        val thickness=width.toPx().roundToInt().coerceAtLeast(1).toFloat()
+        val thickness=ruleThickness(width)
         drawRect(color,topLeft=Offset(0f,size.height-thickness),size=androidx.compose.ui.geometry.Size(size.width,thickness))
     }
 }
@@ -435,12 +439,18 @@ class CompactPlayerSwipe(val owner:Any,val canNext:Boolean,val canPrevious:Boole
             .drawBehind {if(fraction!=null)drawRect(colors.primary,size=androidx.compose.ui.geometry.Size(size.width*fraction,size.height))})
     }
 }
-/** A single shared edge; never stacks a second border around touching cells. */
-@Composable private fun Modifier.cellRule(start:Boolean=false):Modifier {
+/**
+ * Separators for touching cells. Each shared edge has one owner: a cell draws its start edge unless it is first,
+ * and a row draws its top edge only when nothing above already ends in a rule. A full border on touching cells doubles.
+ */
+@Composable fun Modifier.cellRule(start:Boolean=false,top:Boolean=false,bottom:Boolean=false):Modifier {
     val color=SoundQ.colors.border
-    val width=with(LocalDensity.current){SoundQ.sizes.border.toPx()}
+    val width=SoundQ.sizes.border
     return drawBehind {
-        if(start)drawLine(color,Offset(0f,0f),Offset(0f,size.height),width)
+        val thickness=ruleThickness(width)
+        if(start)drawRect(color,size=Size(thickness,size.height))
+        if(top)drawRect(color,size=Size(size.width,thickness))
+        if(bottom)drawRect(color,topLeft=Offset(0f,size.height-thickness),size=Size(size.width,thickness))
     }
 }
 

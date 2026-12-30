@@ -67,7 +67,7 @@ import com.soundq.designsystem.*
             }
         }
     }
-    Row {
+    Row(horizontalArrangement=Arrangement.spacedBy(SoundQ.spacing.small)) {
         SoundQIconButton(SoundQIcon.Retry,"Sync Incoming to Reference",{
             val captured=accepted
             if(captured!=null&&canSync&&!pending&&valid()) {

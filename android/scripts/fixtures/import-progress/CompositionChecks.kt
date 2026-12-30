@@ -16,7 +16,7 @@ fun presentationChecks() {
   val lease=f.progress.open()!!;f.submit();f.progress.receipts(lease);f.progress.refresh(lease)
   for(tab in listOf("Home","Discover","Library","Playlists","Imports")) {
    UI.reset();renderDock(model,tab)
-   check(UI.nodes==listOf("strip","divider","player")){"actual root dock must compose progress immediately above shared player across tabs: ${UI.nodes}"}
+   check(UI.nodes==listOf("strip","player")){"actual root dock must compose progress immediately above shared player across tabs: ${UI.nodes}"}
    check(UI.text.single()=="This batch · 1 active"&&UI.spinners==1)
   }
   val calls=f.api.gets

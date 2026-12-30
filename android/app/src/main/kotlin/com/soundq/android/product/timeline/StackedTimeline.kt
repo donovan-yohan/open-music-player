@@ -796,7 +796,7 @@ private fun timelineTime(ms:Long):String {
     if(kind==EditKind.Placement)TimelinePlacementPicker(clip,wave,draft,!busy,lifetime=revision){if(alive.get())draft=it}
     else SourceMarkerPicker(label,clip,wave,draft,!busy,lifetime=revision){if(alive.get())draft=it}
     Text("${timelineTime(clip.sourceInMs)}–${timelineTime(clip.sourceOutMs)} · source selection",style=SoundQ.typography.caption)
-    Row {
+    Row(horizontalArrangement=Arrangement.spacedBy(SoundQ.spacing.small)) {
         listOf(-1,1).forEach {direction->
             val next=timingBeatNudge(clip,kind,draft,direction,wave)
             SoundQButton(if(direction<0)"−1 beat" else "+1 beat",{if(alive.get()&&next!=null)draft=next},enabled=!busy&&next!=null,variant=SoundQButtonVariant.Secondary)
