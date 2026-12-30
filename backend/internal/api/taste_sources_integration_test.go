@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/openmusicplayer/backend/internal/catalog"
 	"github.com/openmusicplayer/backend/internal/taste"
 )
 
@@ -173,4 +174,39 @@ func TestTasteSourcesPersonalizeTheSameShelf(t *testing.T) {
 	if page := picksOf(t, f, f.account); len(page.Songs) != 1 || page.Songs[0].MBID != first.MBID || picksOf(t, f, f.other).Status != "no_profile" {
 		t.Fatal("stale or foreign recommendation", page)
 	}
+}
+
+// Without a publication, picks come from the local index. Every import must
+// lead to the exact recording there, including when it is the only one saved.
+func TestTasteSourcesOpenExactRecordings(t *testing.T) {
+	artist := func(name string) catalog.Record {
+		return catalog.Record{Identity: catalog.Identity{Kind: catalog.Artist, Title: name, MBID: uuid.NewString()}}
+	}
+	north, south := artist("Fixture Artist"), artist("Other Coast")
+	first, second := catalogSong(north.MBID, "North"), catalogSong(south.MBID, "South")
+	second.Artist = south.Title
+	first.ReleaseDate, second.ReleaseDate = "2016-01-01", "2016-01-01"
+	f := newCatalogFixture(t, CatalogOptions{MetadataIndex: sourceIndex(t, north, south, first, second)})
+	opens := func(revision string, want ...catalog.Record) {
+		t.Helper()
+		page := picksOf(t, f, f.account)
+		if page.Source != "index" || page.Revision != revision || len(page.Songs) != len(want) || len(page.IndexRefs) != len(want) {
+			t.Fatal("wrong picks for the saved imports", page)
+		}
+		for i, record := range want {
+			ref := page.IndexRefs[record.MBID]
+			if page.Songs[i].MBID != record.MBID || ref == "" {
+				t.Fatal("a suggestion has no exact recording", page)
+			}
+			f.request(f.account, "recordings/"+record.MBID+"/sources?indexRef="+ref, nil, 200, nil)
+		}
+	}
+	p := importsOf(t, f, f.account, replaceImport("none", "spotify", taste.Song{Artist: second.Artist, Title: "Seed", Weight: 84}))
+	opens(p.Revision, second)
+	p = importsOf(t, f, f.account, replaceImport(p.Revision, "youtube", taste.Song{Artist: first.Artist, Title: "Seed", Weight: 64}))
+	opens(p.Revision, second, first)
+	p = importsOf(t, f, f.account, removeImport(p.Revision, "spotify"))
+	opens(p.Revision, first)
+	f.count("user_library", 0)
+	f.count("download_jobs", 0)
 }
