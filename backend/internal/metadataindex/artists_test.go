@@ -22,22 +22,29 @@ func TestArtistPostings(t *testing.T) {
 	if r, ok, err := one.UniqueArtist(ctx, "HÉLICE"); err != nil || !ok || r.MBID != artist {
 		t.Fatal(r, ok, err)
 	}
+	selected := idx.Selections()
 	for _, step := range []struct {
 		id    string
 		limit int
 		want  string
 	}{{other, 1, live}, {artist, 2, song}} {
-		hits, err := idx.RecordingsByArtist(ctx, step.id, step.limit)
+		hits, err := selected.RecordingsByArtist(ctx, step.id, step.limit)
 		if err != nil || len(hits) != 1 || hits[0].MBID != step.want || hits[0].Kind != catalog.Song {
 			t.Fatal(hits, err)
 		}
-	}
-	for _, n := range []int{0, 501} {
-		if _, err := idx.RecordingsByArtist(ctx, artist, n); !errors.Is(err, catalog.ErrInvalid) {
+		if _, err := selected.Reference(step.want); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := idx.RecordingsByArtist(ctx, "not an ID", 1); !errors.Is(err, catalog.ErrInvalid) {
+	if _, err := idx.Selections().Reference(song); err == nil {
+		t.Fatal("another lookup inherited a previous selection")
+	}
+	for _, n := range []int{0, 501} {
+		if _, err := selected.RecordingsByArtist(ctx, artist, n); !errors.Is(err, catalog.ErrInvalid) {
+			t.Fatal(err)
+		}
+	}
+	if _, err := selected.RecordingsByArtist(ctx, "not an ID", 1); !errors.Is(err, catalog.ErrInvalid) {
 		t.Fatal(err)
 	}
 	stopped, cancel := context.WithCancel(ctx)

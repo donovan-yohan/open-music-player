@@ -1174,14 +1174,21 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	if offerErr != nil {
 		log.Warn(ctx, "Catalog release search disabled", map[string]interface{}{"reason": offerErr.Error()})
 	}
-	catalogHandlers := api.NewCatalogHandlers(api.CatalogOptions{
+	catalogOptions := api.CatalogOptions{
 		Repository: db.NewCatalogRepository(database), Objects: storageClient, Location: catalogZone,
+		MetadataIndex:          metadata,
 		TasteOnline:            discovery.NewTasteService(database, mbClient),
-		TasteIndex:             metadata,
 		SimilarArtistAlgorithm: listenbrainz.PinnedAlgorithm,
 		Lookup:                 catalogLookup(mbClient.GetRecordingSource, discoveryService.FindRecordingSources),
 		Offers:                 releaseOffers,
-	})
+	}
+	if peers, accounts, err := catalogPeers(os.Getenv); err != nil {
+		log.Warn(ctx, "Soulseek search disabled", map[string]interface{}{"reason": err.Error()})
+	} else if peers != nil {
+		catalogOptions.PeerAccounts = accounts
+		catalogOptions.PeerSearch = peers.Search
+	}
+	catalogHandlers := api.NewCatalogHandlers(catalogOptions)
 	router := api.NewRouterWithConfig(&api.RouterConfig{
 		Telemetry:               telemetry,
 		Logger:                  log,

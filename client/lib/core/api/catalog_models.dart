@@ -40,7 +40,8 @@ final class CatalogEntry {
       this.reason,
       this.trackId,
       this.sourceId,
-      this.canSave);
+      this.canSave,
+      this.indexRef);
 
   final CatalogApi catalog;
   final CatalogKind kind;
@@ -48,14 +49,15 @@ final class CatalogEntry {
   final String? artist, album, albumMbid, version, releaseDate, reason;
   final List<String> artistMbids;
   final int? durationMs, trackId;
-  final String? sourceId;
+  final String? sourceId, indexRef;
   final bool canSave;
   (CatalogKind, String) get identity => (kind, mbid);
   String get displayTitle => version == null ? title : '$title · $version';
   bool get playable => trackId != null || sourceId != null;
   String get mediaId => trackId?.toString() ?? 'catalog:$mbid';
 
-  factory CatalogEntry._parse(CatalogApi catalog, Map<String, dynamic> json) {
+  factory CatalogEntry._parse(CatalogApi catalog, Map<String, dynamic> json,
+      {bool snapshot = false}) {
     final kind = CatalogKind.values.byName(_text(json['kind']));
     String? optional(String key) =>
         json.containsKey(key) ? _text(json[key]) : null;
@@ -63,6 +65,15 @@ final class CatalogEntry {
     final source =
         json.containsKey('sourceId') ? _uuidOf(json['sourceId']) : null;
     final canSave = json['canSave'] as bool;
+    final ref = optional('indexRef');
+    if (snapshot != (ref != null) ||
+        (ref != null &&
+            (!RegExp(r'^[0-9a-f]{64}\.[0-9a-f]{16}$').hasMatch(ref) ||
+                source != null ||
+                canSave ||
+                kind == CatalogKind.artist))) {
+      _invalid();
+    }
     final duration = json['durationMs'] as int?;
     if ((kind != CatalogKind.song && (track != null || source != null)) ||
         (canSave && source == null) ||
@@ -85,14 +96,18 @@ final class CatalogEntry {
         optional('reason'),
         track,
         source,
-        canSave);
+        canSave,
+        ref);
   }
 
   /// Apply personal disposition without replacing this tab's public metadata,
   /// release context or recommendation reason with another row's fields.
   CatalogEntry withDisposition(CatalogChange change) {
     final next = change.entry;
-    if (!identical(catalog, next.catalog) || next.identity != identity) {
+    if (indexRef != null ||
+        next.indexRef != null ||
+        !identical(catalog, next.catalog) ||
+        next.identity != identity) {
       return this;
     }
     return _withCopy(
@@ -116,7 +131,8 @@ final class CatalogEntry {
           reason,
           trackId,
           sourceId,
-          canSave);
+          canSave,
+          indexRef);
 }
 
 final class CatalogPage {
@@ -161,8 +177,18 @@ final class CatalogSource {
     'popular-tracks'
   };
 
-  CatalogSource._(this.recording, this.id, this.provider, this.match, this.url,
-      this.selection, this.uploadTitle, this.uploader, this.durationMs);
+  CatalogSource._(
+      this.recording,
+      this.id,
+      this.provider,
+      this.match,
+      this.url,
+      this.selection,
+      this.uploadTitle,
+      this.uploader,
+      this.durationMs,
+      this.audio);
+  final CopyAudio? audio;
   final String? uploadTitle, uploader;
   final int? durationMs;
   final CatalogEntry recording;
@@ -191,7 +217,8 @@ final class CatalogSource {
         }
         selection = recording._withCopy(trackId: track);
       case CatalogProvider.catalog:
-        if (match != CatalogMatch.authorized ||
+        if (recording.indexRef != null ||
+            match != CatalogMatch.authorized ||
             track != null ||
             item.containsKey('url')) {
           _invalid();
@@ -230,8 +257,17 @@ final class CatalogSource {
     final duration =
         item.containsKey('durationMs') ? _id(item['durationMs']) : null;
     if (duration != null && (url == null || duration > 2147483647)) _invalid();
-    return CatalogSource._(recording, id, provider, match, url, selection,
-        label('uploadTitle'), label('uploader'), duration);
+    return CatalogSource._(
+        recording,
+        id,
+        provider,
+        match,
+        url,
+        selection,
+        label('uploadTitle'),
+        label('uploader'),
+        duration,
+        selection == null ? null : _audio(item['audio']));
   }
 }
 
@@ -242,12 +278,91 @@ final class HiddenCatalogSource {
   final String id, rejectionId, label;
 }
 
-typedef CatalogSources = ({
-  CatalogEntry recording,
-  List<CatalogSource> sources,
-  List<HiddenCatalogSource>? hidden,
-  bool partial
+final class CatalogSources {
+  CatalogSources._(
+      {required this.recording,
+      required this.sources,
+      required this.hidden,
+      required this.partial,
+      required this.soulseekSearchId});
+  final CatalogEntry recording;
+  final List<CatalogSource> sources;
+  final List<HiddenCatalogSource>? hidden;
+  final bool partial;
+  final String? soulseekSearchId;
+}
+
+typedef CopyAudio = ({
+  String? format,
+  String? origin,
+  int? sizeBytes,
+  int? durationMs,
+  int? bitrateKbps,
+  int? sampleRateHz
 });
+CopyAudio? _audio(Object? data) {
+  if (data is! Map) return null;
+  const formats = {
+    'mp3',
+    'flac',
+    'opus',
+    'vorbis',
+    'aac',
+    'alac',
+    'wav',
+    'aiff'
+  };
+  const origins = {'youtube', 'soundcloud', 'catalog'};
+  int? positive(Object? n) =>
+      n is int && n > 0 && n <= 9007199254740991 ? n : null;
+  return (
+    format: formats.lookup(data['format']),
+    origin: origins.lookup(data['origin']),
+    sizeBytes: positive(data['sizeBytes']),
+    durationMs: positive(data['durationMs']),
+    bitrateKbps: positive(data['bitrateKbps']),
+    sampleRateHz: positive(data['sampleRateHz'])
+  );
+}
+
+typedef PeerListing = ({
+  String format,
+  int sizeBytes,
+  int? durationMs,
+  int? bitrateKbps,
+  int? sampleRateHz,
+  int? bitDepth
+});
+typedef PeerResults = ({bool partial, List<PeerListing> listings});
+
+PeerListing _listing(Map<String, dynamic> data) {
+  const formats = {
+    'flac',
+    'mp3',
+    'opus',
+    'ogg',
+    'wav',
+    'm4a',
+    'aac',
+    'alac',
+    'aiff'
+  };
+  int? number(String key, int max) {
+    if (!data.containsKey(key)) return null;
+    final value = _id(data[key]);
+    return value <= max ? value : _invalid();
+  }
+
+  return (
+    format: formats.lookup(data['format']) ?? _invalid(),
+    sizeBytes: number('sizeBytes', 1099511627776) ?? _invalid(),
+    durationMs: number('durationMs', 86400000),
+    bitrateKbps: number('bitrateKbps', 20000),
+    sampleRateHz: number('sampleRateHz', 768000),
+    bitDepth: number('bitDepth', 64)
+  );
+}
+
 typedef CatalogOffer = ({String title, String indexer, int sizeBytes});
 typedef CatalogOffers = ({List<CatalogOffer> offers, bool partial});
 typedef CatalogSave = ({

@@ -37,8 +37,8 @@ func (h *CatalogHandlers) tastePicks(_ http.ResponseWriter, r *http.Request, use
 		if len(p.OnlineArtists) > 0 && h.TasteOnline != nil {
 			return h.TasteOnline.Picks(ctx, user, p, now)
 		}
-		if len(p.OnlineArtists) == 0 && h.TasteIndex != nil {
-			return discovery.IndexTastePicks(ctx, h.Repository, h.TasteIndex, user, p, now)
+		if len(p.OnlineArtists) == 0 && h.MetadataIndex != nil {
+			return discovery.IndexTastePicks(ctx, h.Repository, h.MetadataIndex, user, p, now)
 		}
 		return taste.Empty(p.Revision, "none", "no_catalog"), nil
 	}

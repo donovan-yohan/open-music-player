@@ -58,6 +58,7 @@ type Record struct {
 
 type Entry struct {
 	Identity
+	IndexRef string `json:"indexRef,omitempty"` // selected row in a sealed metadata snapshot, never a grant
 	TrackID  int64  `json:"trackId,omitempty"`  // present only in this account's Library
 	SourceID string `json:"sourceId,omitempty"` // an authorized full stream, never an upload match
 	CanSave  bool   `json:"canSave"`
@@ -91,16 +92,27 @@ type Recommendation struct {
 	Limit        int      `json:"limit,omitempty"`
 }
 
+// CopyAudio describes one stored copy, not the recording or a provider listing.
+type CopyAudio struct {
+	Format       string `json:"format,omitempty"`
+	Origin       string `json:"origin,omitempty"`
+	SizeBytes    int64  `json:"sizeBytes,omitempty"`
+	DurationMS   int    `json:"durationMs,omitempty"`
+	BitrateKbps  int    `json:"bitrateKbps,omitempty"`
+	SampleRateHz int    `json:"sampleRateHz,omitempty"`
+}
+
 type Source struct {
-	UploadTitle string `json:"uploadTitle,omitempty"`
-	Uploader    string `json:"uploader,omitempty"`
-	DurationMS  int    `json:"durationMs,omitempty"`
-	SourceID    string `json:"sourceId"`
-	Provider    string `json:"provider"`
-	Match       string `json:"match"`
-	URL         string `json:"url,omitempty"`
-	TrackID     int64  `json:"trackId,omitempty"`
-	CanSave     bool   `json:"canSave"`
+	Audio       *CopyAudio `json:"audio,omitempty"`
+	UploadTitle string     `json:"uploadTitle,omitempty"`
+	Uploader    string     `json:"uploader,omitempty"`
+	DurationMS  int        `json:"durationMs,omitempty"`
+	SourceID    string     `json:"sourceId"`
+	Provider    string     `json:"provider"`
+	Match       string     `json:"match"`
+	URL         string     `json:"url,omitempty"`
+	TrackID     int64      `json:"trackId,omitempty"`
+	CanSave     bool       `json:"canSave"`
 }
 
 // HiddenSource carries display and exact Undo identity, not a playable URL.
@@ -111,10 +123,11 @@ type HiddenSource struct {
 }
 
 type Sources struct {
-	HiddenSources []HiddenSource `json:"hiddenSources"`
-	Recording     Entry          `json:"recording"`
-	Sources       []Source       `json:"sources"`
-	Partial       bool           `json:"partial"`
+	SoulseekSearchID string         `json:"soulseekSearchId,omitempty"`
+	HiddenSources    []HiddenSource `json:"hiddenSources"`
+	Recording        Entry          `json:"recording"`
+	Sources          []Source       `json:"sources"`
+	Partial          bool           `json:"partial"`
 }
 
 type Save struct {

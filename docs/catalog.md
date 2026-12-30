@@ -10,7 +10,8 @@ The import supplies artists and songs for ranking. It does not add sources to th
 | Action | What changes |
 | --- | --- |
 | Search a published catalog, browse an album, see new releases | Reads the local publication and your own availability. No provider search. |
-| List sources | Shows saved copies, approved full streams and known links for this recording. |
+| [Compare sources](recording-sources.md) | Shows saved copies, approved full streams and known links for this recording. |
+| Search Soulseek | When enabled for you, sends the selected artist and title to peers. Only reported audio details come back. |
 | Find a release | Optionally asks [Prowlarr](catalog-offers.md) about one selected album. No request to acquire it. |
 | Find more sources | Requests provider metadata for the selected recording. A possible match is not a verified stream. |
 | Wrong version / Undo | Hides one copy for you or reverses that exact choice. Other listeners, saved songs and other copies are unaffected. |
@@ -74,6 +75,11 @@ with `pg_restore --clean`. Keep the current database intact until you have
 verified the recovery.
 
 ## Discover without a published catalog
+
+With a sealed [metadata index](metadata-index.md), enter a query and choose
+**Find recordings**. Open a song to see its copies. The separate **Albums**
+tab appears when release search is configured. You can also open a local
+recommendation directly. None of these actions automatically searches peers.
 
 Before the first publication, Android searches song sources, artists, and
 albums separately. A temporary failure of an existing local catalog does

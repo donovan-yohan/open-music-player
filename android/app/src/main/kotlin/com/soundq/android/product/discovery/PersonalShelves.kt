@@ -137,7 +137,11 @@ internal fun LazyListScope.personalShelves(shelves: PersonalShelves, rows: Catal
                     val edit = if (response.metadataOnly) null else rows.observed.value
                     Row(Modifier.fillMaxWidth().mediaRowBottomRule(), verticalAlignment = Alignment.CenterVertically) {
                         if (response.metadataOnly) {
-                            val search = { if (enabled()) find(song) }
+                            val search = {
+                                if (enabled()) {
+                                    if (song.indexRef != null) sources(song, owned) else find(song)
+                                }
+                            }
                             SoundQMediaRow(song.title, song.artist, false, search, null, Modifier.weight(1f),
                                 supporting = listOf(song.version, song.releaseDate, "Find sources").filter(String::isNotBlank).joinToString(" · "),
                                 activateLabel = "Find sources for ${song.title}")
