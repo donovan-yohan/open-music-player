@@ -38,19 +38,19 @@ internal class DiscoveryPreviewInput(private val createCall: () -> Call, private
     private fun execute(): Response {
         checkCurrent()
         val call=createCall()
-        // OkHttp's call timer runs until the body closes. Allow 20 s to open
-        // and the server's five-minute bound on sending a whole song.
-        call.timeout().timeout(320, TimeUnit.SECONDS)
+        // Discover streams a preview; Radio can wait to prepare a complete
+        // recording before the first byte. The call cap includes body reads.
+        val headerSeconds = if (expected == null) 20L else CATALOG_HEADER_SECONDS.toLong()
+        call.timeout().timeout(if (expected == null) 320L else CATALOG_CALL_SECONDS, TimeUnit.SECONDS)
         synchronized(ownership) {
             if(retired)throw SafeFailure(SafeFailure.Reason.Retired)
             check(activeCall==null)
             activeCall=call
         }
-        // Keep the original wall-clock deadline to headers, independently of
-        // the unchanged socket read timeout and the longer preview call cap.
+        // A trickling peer must not extend the header deadline.
         val headers = object : AsyncTimeout() {
             override fun timedOut() = call.cancel()
-        }.apply { timeout(20, TimeUnit.SECONDS) }
+        }.apply { timeout(headerSeconds, TimeUnit.SECONDS) }
         return headers.withTimeout { call.execute().also { response = it } }
     }
 

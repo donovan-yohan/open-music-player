@@ -54,15 +54,19 @@ Future<ResponseBody> fetchCatalog(
   if (abort.signal.aborted) {
     throw DioException(requestOptions: options, type: DioExceptionType.cancel);
   }
+  // Fetch resolves at response headers, not at socket connection. A recording
+  // can still be preparing after the connection has already succeeded.
+  final headerTimeout = (options.path.startsWith('/catalog/recordings/')
+          ? options.receiveTimeout
+          : options.connectTimeout) ??
+      const Duration(seconds: 10);
   final response = await web.window
       .fetch(options.uri.toString().toJS, init)
       .toDart
-      .timeout(options.connectTimeout ?? const Duration(seconds: 10),
-          onTimeout: () {
+      .timeout(headerTimeout, onTimeout: () {
     abort.abort();
-    throw DioException.connectionTimeout(
-        timeout: options.connectTimeout ?? Duration.zero,
-        requestOptions: options);
+    throw DioException.receiveTimeout(
+        timeout: headerTimeout, requestOptions: options);
   });
   final body = response.body;
   Stream<Uint8List> chunks() async* {

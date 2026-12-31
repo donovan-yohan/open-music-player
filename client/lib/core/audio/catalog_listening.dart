@@ -253,7 +253,10 @@ extension _CatalogListening on PlaybackState {
     final account = _accountGeneration;
     var request = _playRequestGeneration;
     var command = _transportCommandGeneration;
-    final deadline = DateTime.now().add(_continuationTimeout);
+    // Share one extra preparation window across all ranks and refills.
+    final deadline = DateTime.now().add(libraryOnly
+        ? _continuationTimeout
+        : _continuationTimeout + CatalogApi.preparationBudget);
     Duration remaining() => deadline.difference(DateTime.now());
     bool active() =>
         _isCurrentAccount(account) &&

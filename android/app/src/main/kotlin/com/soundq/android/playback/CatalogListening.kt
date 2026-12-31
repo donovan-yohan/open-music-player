@@ -7,6 +7,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import com.soundq.android.AppGraph
 import com.soundq.android.data.AccountScope
+import com.soundq.android.data.CATALOG_CALL_SECONDS
 import com.soundq.android.data.Track
 import com.soundq.android.data.ContextRadio
 import com.soundq.android.data.RadioPick
@@ -20,6 +21,9 @@ import com.soundq.android.data.preferences.EndOfQueue
 import com.soundq.android.playback.nativeengine.NativeCallbackPlayer
 import java.util.UUID
 import kotlinx.coroutines.*
+
+// One shared deadline for the page reads, a cold song and the final handoff.
+private const val RADIO_CONTINUATION_MS = 15_000L + CATALOG_CALL_SECONDS * 1_000L
 
 internal sealed interface CatalogPlay {
     class One(val song: CatalogEntry) : CatalogPlay
@@ -197,7 +201,7 @@ internal class CatalogListening(
             // or late automatic read leaves the queue at its end, without trying another mode.
             jobs.launch(Dispatchers.Main) {
                 try {
-                    withTimeoutOrNull(15_000) {
+                    withTimeoutOrNull(RADIO_CONTINUATION_MS) {
                         start(scope, CatalogPlay.Radio(CatalogSeed.Page(page)),
                             PreviewLifetime(::current, ::wire), autoCurrent = ::optedIn)
                     }
@@ -217,7 +221,7 @@ internal class CatalogListening(
         val previous = route.pending
         route.pending = jobs.launch(Dispatchers.Main) {
             try {
-                withTimeoutOrNull(15_000) {
+                withTimeoutOrNull(RADIO_CONTINUATION_MS) {
                     if (!current()) return@withTimeoutOrNull
                     val queue = player.parkedQueue?.items ?: (0 until player.mediaItemCount).map(player::getMediaItemAt)
                     val selected = player.parkedQueue?.index ?: player.currentMediaItemIndex
