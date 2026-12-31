@@ -124,8 +124,8 @@ class _CatalogSaveButtonState extends State<CatalogSaveButton> {
     try {
       final result = await catalog.save(entry,
           target: target, like: like, current: current);
-      if (catalog.isCurrent) {
-        likes?.seedValue(result.trackId, true, responseToSeedVersion: version);
+      if (catalog.isCurrent && likes != null && version != null) {
+        likes.confirmLike(result.trackId, startedAt: version);
       }
       // Determine feedback ownership before publishing the new membership:
       // the receipt itself retires the originating suggestion.

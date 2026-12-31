@@ -82,6 +82,20 @@ class LikedTracksState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// A verified Like and keep is a write, not a read. Even if the value is
+  /// already true, older Library snapshots must not undo the confirmation.
+  void confirmLike(int trackId, {required int startedAt}) {
+    if (startedAt < _minimumSeedVersion ||
+        _togglesInFlight.contains(trackId) ||
+        (_lastLocalWriteByTrackId[trackId] ?? -1) > startedAt) {
+      return;
+    }
+    _lastLocalWriteByTrackId[trackId] = ++_seedVersion;
+    if (_likedByTrackId[trackId] == true) return;
+    _likedByTrackId[trackId] = true;
+    notifyListeners();
+  }
+
   /// Seeds playback metadata only when it was resolved for this account.
   void seedPlaybackValue(
     int trackId,

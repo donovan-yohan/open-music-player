@@ -515,12 +515,16 @@ void main() {
         final item = f.player.currentItem;
         final plays = f.plays.length;
         expect(button('Keep in Library'), findsOneWidget);
+        final beforeLike = likes.seedVersion;
         await tester.ensureVisible(like);
         await tap(tester, like);
         final save =
             f.wire.requests.where((r) => r.path.endsWith('/save')).single;
         expect(save.path, '/catalog/recordings/$nextId/save');
         expect(save.data, {'sourceId': nextCopy, 'like': true});
+        expect(likes.isLiked(16), isTrue);
+        // An earlier read of a copy kept on another device arrives last.
+        likes.seedValue(16, false, responseToSeedVersion: beforeLike);
         expect(likes.isLiked(16), isTrue);
         expect(f.wire.requests.last.path, '/library');
         expect(f.player.currentItem, same(item));

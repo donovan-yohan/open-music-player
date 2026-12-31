@@ -7,6 +7,24 @@ import 'package:open_music_player/core/services/liked_tracks_state.dart';
 import 'package:open_music_player/shared/models/track.dart';
 
 void main() {
+  test('confirmed Like fences stale reads, not later toggles or accounts',
+      () async {
+    final state = LikedTracksState(_LibraryService())..seedValue(123, true);
+    final before = state.seedVersion;
+    state.confirmLike(123, startedAt: before);
+    state.seed([_track(isLiked: false)], responseToSeedVersion: before);
+    expect(state.isLiked(123), isTrue);
+
+    final again = state.seedVersion;
+    await state.toggle(123);
+    state.confirmLike(123, startedAt: again);
+    expect(state.isLiked(123), isFalse);
+    final previousAccount = state.seedVersion;
+    state.setAccountId('another');
+    state.confirmLike(123, startedAt: previousAccount);
+    expect(state.isLiked(123), isNull);
+  });
+
   test('toggle flips optimistically and settles through the matching write',
       () async {
     final service = _LibraryService();
@@ -195,4 +213,7 @@ class _LibraryService extends LibraryService {
     likedIds.add(trackId);
     return likeResult;
   }
+
+  @override
+  Future<void> unlike(int trackId) async {}
 }
