@@ -138,9 +138,11 @@ internal class RadioTailPolicy {
     }
 }
 
+internal const val RADIO_PAGE_LIMIT = 3
+
 /** The native owner is the only possible publisher of the resolved item. */
 internal class RadioStandby(val uri: String, val published: () -> Boolean,
-    val revoke: () -> Boolean = { false }, val release: () -> Unit)
+    val revoke: () -> Boolean = { false }, val unavailable: Deferred<Boolean>? = null, val release: () -> Unit)
 
 /** Main-confined driver. Only the lease predicate crosses to IO/native; it never reads the player. */
 internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
@@ -154,6 +156,7 @@ internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
     private val eligibleId: (Candidate) -> Long?,
     private val stage: (Scope, Owner, Candidate, () -> Boolean) -> RadioStandby?,
     private val sameAccount: (Scope, Scope) -> Boolean = { a, b -> a === b },
+    private val skip: (Candidate) -> Unit = {},
 ) {
     private data class Staged(val track: Long, val standby: RadioStandby)
     private class Attempt {
@@ -215,16 +218,35 @@ internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
         fun current() = active.live.get() && modeRevision() == mode && intentRevision() == intent && accountCurrent(scope)
         active.job = jobs.launch(start = CoroutineStart.LAZY) {
             try {
-                val ranked = withTimeoutOrNull(6_000L) {
-                    runInterruptible(Dispatchers.IO) { if (current()) read(scope, request, ::current) else emptyList() }
-                } ?: return@launch
-                if (!current() || capture() != owner) return@launch
-                val candidate = ranked.firstNotNullOfOrNull { row -> eligibleId(row)?.takeIf { it > 0 && it !in denied }?.let { row to it } }
-                    ?: return@launch
-                // Stage is synchronous on the same looper; the native owner rechecks the exact lease.
-                val standby = stage(scope, owner, candidate.first, ::current)
-                if (attempt === active) active.staged = standby?.let { Staged(candidate.second, it) }
-                else standby?.let { if (!it.revoke() && !it.published()) it.release() }
+                withTimeoutOrNull(6_000L) {
+                    val budget = currentCoroutineContext().job
+                    var expected = owner
+                    repeat(RADIO_PAGE_LIMIT) {
+                        if (!current() || capture() != expected) return@withTimeoutOrNull
+                        val ranked = runInterruptible(Dispatchers.IO) { read(scope, request) { budget.isActive && current() } }
+                        if (ranked.isEmpty()) return@withTimeoutOrNull
+                        for (row in ranked) {
+                            if (!current() || capture() != expected) return@withTimeoutOrNull
+                            val id = eligibleId(row)
+                            if (id != null && id > 0 && id !in denied) {
+                                val standby = stage(scope, expected, row, ::current) ?: return@withTimeoutOrNull
+                                if (attempt !== active) {
+                                    if (!standby.revoke() && !standby.published()) standby.release()
+                                    return@withTimeoutOrNull
+                                }
+                                active.staged = Staged(id, standby)
+                                // Only a confirmed failure and drain can renew the native queue revision.
+                                if (standby.unavailable?.await() != true || !current()) return@withTimeoutOrNull
+                                active.staged = null
+                                standby.release()
+                                expected = capture() ?: return@withTimeoutOrNull
+                            }
+                            skip(row)
+                        }
+                    }
+                } ?: run {
+                    if (attempt === active) retire()
+                }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

@@ -72,7 +72,9 @@ internal class CatalogRowActions(private val model: ProductViewModel, private va
                 else if (current()) error = message
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: NoCatalogSnapshot) { if (current()) radioUnavailable = true }
-            catch (_: Exception) { if (current()) error = "Could not load music" }
+            catch (_: Exception) {
+                if (current()) error = if (play is CatalogPlay.Radio) "Couldn’t start radio. Try again." else "Could not load music"
+            }
             finally { if (operation === token) { loading = null; operation = null } }
         }
     }
@@ -88,12 +90,13 @@ internal class CatalogRowActions(private val model: ProductViewModel, private va
 
 @Composable internal fun CatalogRow(song: CatalogEntry, play: CatalogRowActions, valid: () -> Boolean,
     open: (() -> Unit)? = null, more: (() -> Unit)? = null, reason: Boolean = false,
-    modifier: Modifier = Modifier, compactFacts: Boolean = false) {
+    modifier: Modifier = Modifier, compactFacts: Boolean = false, reasonLabel: String? = null,
+    admit: () -> Boolean = { true }) {
     val kind = song.kind
     val preparing = play.loading === song
     val action = play.action(song, play.observed.value)
     val subtitle = listOf(song.artist, song.album).filter(String::isNotBlank).joinToString(" · ").ifBlank { kind.label }
-    val why = when {
+    val why = reasonLabel ?: when {
         !reason -> kind.label.takeUnless { it == subtitle }
         song.reason == "More by ${song.artist}" -> "Same artist"
         song.reason == "Also on ${song.album}" -> "Same album"
@@ -104,7 +107,7 @@ internal class CatalogRowActions(private val model: ProductViewModel, private va
     val facts = (listOfNotNull(song.version.takeIf(String::isNotBlank), why) + details).joinToString(" · ")
     val playable = kind == DiscoveryResultType.Song && (action.copy != null || action.trackId != null)
     SoundQMediaRow(song.title, subtitle, false, modifier = modifier, onActivate = {
-        if (valid() && play.action(song) === action) {
+        if (valid() && play.action(song) === action && admit()) {
             if (playable) play.play(song, CatalogPlay.One(action), { valid() && play.action(song) === action })
             else open?.invoke()
         }

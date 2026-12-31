@@ -78,11 +78,9 @@ internal class CatalogSources(val recording: CatalogEntry, val sources: List<Cat
 internal class ReleaseOffer(val title: String, val indexer: String, val sizeBytes: Long)
 internal class ReleaseOffers(val offers: List<ReleaseOffer>, val partial: Boolean)
 internal sealed interface CatalogSeed {
-    class Playlist(val id: PlaylistId) : CatalogSeed
+    class Page(val cursor: com.soundq.android.data.ContextRadio) : CatalogSeed
     class Song(val id: RecordingMbid) : CatalogSeed { init { canonicalMembershipId(id.value) } }
-    class Library(tracks: List<TrackId>) : CatalogSeed {
-        val ids = tracks.distinct().take(8).also { require(it.isNotEmpty()) }
-    }
+    class Library(val track: TrackId, val mode: com.soundq.android.data.SongRadioMode) : CatalogSeed
 }
 internal class CatalogSave(val recording: RecordingMbid, val track: TrackId, val saved: Boolean, val added: Boolean)
 internal class NoCatalogSnapshot : Exception()
@@ -153,29 +151,6 @@ internal class MusicCatalog(private val api: SoundQApi) {
         val query = ref?.let { "?indexRef=${it.value}" }.orEmpty()
         return MusicCatalogJson.offers(api.indexExchange(scope, "/catalog/release-groups/${album.value}/offers$query",
             calls = calls, valid = valid))
-    }
-
-    fun recommendations(scope: AccountScope, seed: CatalogSeed, excluded: List<RecordingMbid>,
-        calls: DiscoveryCalls, valid: () -> Boolean): List<CatalogEntry> {
-        val omit = excluded.distinct().takeLast(100)
-        val limit = if (seed is CatalogSeed.Playlist) 8 else 4
-        val body = buildJsonObject {
-            put("mode", if (seed is CatalogSeed.Playlist) "playlist" else "radio")
-            when (seed) {
-                is CatalogSeed.Playlist -> put("playlistId", seed.id.value)
-                is CatalogSeed.Song -> put("seedMbid", seed.id.value)
-                is CatalogSeed.Library -> putJsonArray("seedTrackIds") { seed.ids.forEach { add(it.value) } }
-            }
-            if (omit.isNotEmpty()) putJsonArray("excludeMbids") { omit.forEach { canonicalMembershipId(it.value); add(it.value) } }
-            put("limit", limit)
-        }
-        val reply = api.indexExchange(scope, "/catalog/recommendations", body, calls, valid = valid)
-        return MusicCatalogJson.page(reply, DiscoveryResultType.Song, 0, limit).results.filter { song ->
-            song.recording !in excluded && when (seed) {
-                is CatalogSeed.Playlist -> song.trackId != null || song.copy != null && song.canSave
-                else -> song.trackId == null && song.copy != null && (seed !is CatalogSeed.Song || song.recording != seed.id)
-            }
-        }
     }
 
     fun reject(scope: AccountScope, source: CatalogSource, dispatch: () -> Boolean, valid: () -> Boolean) {

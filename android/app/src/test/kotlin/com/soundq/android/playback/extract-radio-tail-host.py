@@ -27,6 +27,7 @@ def facade(before, after):
 
 
 # Extend only fixture declarations; the original service callback bodies remain intact.
+facade('val autoArtwork=ArtworkNames()', 'val radios=ContextRadios(api);val autoArtwork=ArtworkNames()')
 facade('interface Listener {', 'interface Listener {fun onPlayWhenReadyChanged(playWhenReady:Boolean,reason:Int){};')
 facade('const val STATE_READY=3;', 'const val STATE_BUFFERING=2;const val STATE_READY=3;')
 facade('var currentPosition=0L;', 'var clockReads=0; var currentPosition=0L\n get(){clockReads++;return field};')
@@ -110,6 +111,22 @@ private class EndOfQueuePreferences {
 private enum class SongRadioMode {Playlist,Mix}
 private enum class RadioReason(val wire:String) {HarmonicTempo("harmonic_tempo"),SameArtist("same_artist")}
 private class RadioRecommendation(val track:Track,val reason:RadioReason)
+private class ContextRadios(private val api:SoundQApi) {
+    private val pages = mutableMapOf<String,ContextRadio>()
+    fun queue(scope:AccountScope, anchor:String, token:String?, seeds:List<TrackId>):ContextRadio? =
+        pages.getOrPut(anchor) { ContextRadio(api,scope) }
+}
+private class ContextRadio(private val api:SoundQApi,val scope:AccountScope) {
+    var withdrawStandby:(()->Unit)?=null
+    class Page(val rows:List<RadioRecommendation> = emptyList()) {val sources="library"}
+    val state=MutableStateFlow(Page())
+    val revision=0L
+    fun restrict(source:String) {check(source=="library")}
+    fun continuation() = state.value
+    fun acceptStandby(snapshot:Page, row:RadioRecommendation) {}
+    fun load(snapshot:Page, excluded:Set<TrackId>, heard:List<TrackId>, valid:()->Boolean):Page? =
+        Page(api.radioRecommendations(scope,heard,excluded.toList(),5,SongRadioMode.Playlist,valid))
+}
 private class SoundQApi {
     val shuffleReads=AtomicInteger()
     lateinit var radio: (AccountScope, RadioRequest, () -> Boolean) -> List<Track>
@@ -128,6 +145,7 @@ private class LibraryShuffleContinuationSource(val api:SoundQApi) {
 }
 private class NativeCallbackPlayer: Player() {
     fun takeClockAppendPublication():Any?=null
+    fun withdrawRecommendationFrame() {}
     data class NaturalSuccessorOwner(val occurrence:String,val topology:List<String>)
     data class AcceptedNaturalSuccessor(val outgoing:MediaItem,val incoming:MediaItem)
     var onNaturalSuccessorAccepted:((AcceptedNaturalSuccessor)->Unit)?=null
@@ -149,7 +167,8 @@ private class NativeCallbackPlayer: Player() {
     fun captureNaturalSuccessorOwner()=currentMediaItem?.takeIf {
         playbackState==STATE_READY && playWhenReady && isPlaying && !hasNextMediaItem() && repeatMode==REPEAT_MODE_OFF
     }?.let {NaturalSuccessorOwner(it.mediaId, items.map(MediaItem::mediaId))}
-    fun stageNaturalSuccessor(capture:NaturalSuccessorOwner,item:MediaItem,current:()->Boolean):Boolean {
+    fun stageNaturalSuccessor(capture:NaturalSuccessorOwner,item:MediaItem,unavailable:CompletableDeferred<Boolean>,current:()->Boolean):Boolean {
+        unavailable.complete(false)
         check(capture==captureNaturalSuccessorOwner() && current())
         stageCalls++
         if (takeStage) {
@@ -221,6 +240,21 @@ class RadioTailExtractedTest {
             withTimeout(4_000) {active.joinAll()}
         }
         override fun close() {runBlocking {owner.cancelAndJoin()}; main.close()}
+    }
+
+    @Test fun manualTailStillBindsTheSamePageAsQueue()=runBlocking {
+        Harness({_,_->listOf(Track(TrackId(500)))}).use {h->
+            val page=h.onMain {
+                h.player.items.forEach {it.mediaMetadata.extras!!.putString("origin", "Manual")}
+                val first=h.player.getMediaItemAt(0)
+                h.graph.radios.queue(h.graph.session.capture()!!,first.mediaId,null,listOf(TrackId(140L)))!!
+            }
+            h.tail();h.until {h.player.stageCalls==1}
+            h.onMain {
+                assertNotEquals(h.player.currentMediaItem!!.mediaId,h.player.getMediaItemAt(0).mediaId)
+                assertNotNull(page.withdrawStandby)
+            }
+        }
     }
 
     @Test fun stagesRankedEligibleResultWithoutPublishingAndNormalEofReleasesGrant()=runBlocking {

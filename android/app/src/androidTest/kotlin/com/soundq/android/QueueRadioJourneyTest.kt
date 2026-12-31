@@ -66,6 +66,8 @@ class QueueRadioJourneyTest {
                     }
                     "/api/v1/radio/recommendations" -> {
                         val body = JSONObject(request.body!!.utf8())
+                        if (body.getString("sources") == "catalog") catalog.set(true)
+                        check(body.getString("context") == "song" && body.getInt("limit") == 5)
                         val excluded = body.getJSONArray("excludeTrackIds")
                         val next = (4..6).firstOrNull { id -> (0 until excluded.length()).none { excluded.getInt(it) == id } }
                         if (body.getJSONArray("seedTrackIds").getLong(0) == 2L) browsing += body else ranks += body
@@ -73,11 +75,7 @@ class QueueRadioJourneyTest {
                             val reason = if (it == 4) "close_tempo" else "similar_vibe"
                             """{"track":${track(it)},"reason":"$reason"}"""
                         }.orEmpty()
-                        reply("""{"algorithmVersion":"owned-radio-playlist-v2","recommendations":[$row]}""")
-                    }
-                    "/api/v1/catalog/recommendations" -> {
-                        catalog.set(true)
-                        MockResponse.Builder().code(404).build()
+                        reply("""{"algorithmVersion":"context-radio-v3","recommendations":[$row]}""")
                     }
                     else -> fallback.dispatch(request)
                 }
@@ -89,18 +87,33 @@ class QueueRadioJourneyTest {
             compose.waitUntil(15000) { graph.library.state.value.rows.size == songs.size && graph.listeningPreferences.capture() != null }
             val model = compose.runOnIdle { ViewModelProvider(compose.activity)[ProductViewModel::class.java] }
             fun playing(id: Long, origin: QueueOrigin) {
-                compose.waitUntil(22000) {
-                    val state = model.playback.value
-                    val current = state.queue.singleOrNull { it.occurrenceId == state.selectedOccurrence }
-                    state.isPlaying && state.positionMs >= 600 && current?.trackId == id && current.origin == origin
-                }
-                compose.runOnIdle {
-                    val native = app.callbackPlayer as NativeCallbackPlayer
-                    assertEquals(model.playback.value.selectedOccurrence, native.currentMediaItem?.mediaId)
-                    assertTrue(native.isPlaying && native.currentPosition > 0)
-                    val diagnostics = JSONObject(native.nativeDiagnostics())
-                    assertEquals(0, diagnostics.getInt("error"))
-                    assertTrue(diagnostics.getLong("renderedFrames") > 0)
+                try {
+                    compose.waitUntil(22000) {
+                        val state = model.playback.value
+                        val current = state.queue.singleOrNull { it.occurrenceId == state.selectedOccurrence }
+                        if (!state.isPlaying || state.positionMs < 600 ||
+                            current?.trackId != id || current.origin != origin) return@waitUntil false
+                        compose.runOnIdle {
+                            val native = app.callbackPlayer as NativeCallbackPlayer
+                            if (native.currentMediaItem?.mediaId != current.occurrenceId ||
+                                !native.isPlaying || native.currentPosition <= 0) return@runOnIdle false
+                            assertEquals(model.playback.value.selectedOccurrence, native.currentMediaItem?.mediaId)
+                            val diagnostics = JSONObject(native.nativeDiagnostics())
+                            assertEquals(0, diagnostics.getInt("error"))
+                            assertTrue(diagnostics.getLong("renderedFrames") > 0)
+                            true
+                        }
+                    }
+                } catch (error: ComposeTimeoutException) {
+                    val observed = compose.runOnIdle {
+                        val native = app.callbackPlayer as NativeCallbackPlayer
+                        val state = model.playback.value
+                        val track = state.queue.singleOrNull { it.occurrenceId == state.selectedOccurrence }?.trackId
+                        val prepared = native.captureNaturalSuccessorOwner()?.let(native::preparedNaturalSuccessor)
+                        "controller=$track/${state.positionMs}/${state.isPlaying}, native=${native.currentMediaItemIndex}/" +
+                            "${native.currentPosition}/${native.isPlaying}, ready=${prepared != null}, requests=${ranks.size}"
+                    }
+                    throw AssertionError("Waiting for $origin track $id: $observed", error)
                 }
             }
             if (!wholeLibrary) {
@@ -139,7 +152,11 @@ class QueueRadioJourneyTest {
             }
             val radio = compose.onNode(hasText("Radio after queue") and isToggleable())
             radio.assertIsOff().performClick()
-            compose.waitUntil(10000) { graph.listeningPreferences.state.value.mode == EndOfQueue.SimilarTrackRadio }
+            compose.waitUntil(10000) { graph.listeningPreferences.state.value.mode == EndOfQueue.ContextRadio }
+            radio.assertIsOn()
+            // The earlier Library-only choice still owns the private, pre-EOF native standby.
+            val settings = graph.listeningPreferences
+            assertTrue(settings.setMode(settings.capture()!!, EndOfQueue.SimilarTrackRadio) { true })
             radio.assertIsOn()
             paused(original.size)
             assertEquals(original, model.playback.value.queue)
@@ -191,7 +208,7 @@ class QueueRadioJourneyTest {
             assertEquals(current.queue, model.playback.value.queue)
             assertEquals(current.selectedOccurrence, model.playback.value.selectedOccurrence)
             assertFalse(catalog.get())
-            assertTrue(ranks.all { it.optString("mode") == "playlist" })
+            assertTrue(ranks.all { it.optString("mode") == "playlist" && it.getString("sources") == "library" })
             assertEquals(listOf("[3,1,2]", "[4,3,1,2]", "[5,4,3,1,2]"), ranks.map { it.getJSONArray("seedTrackIds").toString() })
             capture("off")
         } catch (error: Throwable) {

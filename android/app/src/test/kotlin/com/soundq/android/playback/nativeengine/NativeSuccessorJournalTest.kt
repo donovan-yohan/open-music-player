@@ -852,6 +852,33 @@ class NativeSuccessorJournalTest {
             assertTrue(f.player.isPlaying)
         }
 
+    @Test fun radioWaitsForThePromotedSongsJournalBeforeSpendingItsTailAttempt() =
+        Fixture(authoredSuccessor = false, encoded = true).use { f ->
+            f.setEndOfQueue(EndOfQueue.SimilarTrackRadio)
+            f.armNatural()
+            val firstArm = f.hardware.naturalArm
+            f.holdJournal().use {
+                assertTrue(f.hardware.crossNatural())
+                f.drain("radio song playing and outgoing decoder drained") {
+                    f.accepted.size == 1 && f.player.isPlaying && f.hardware.assignment(0) == null &&
+                        field(f.player, "retiringSuccessors") == 0
+                }
+                f.hardware.advance(1, DURATION - 10_000)
+                f.drain("radio song advanced while history is pending") { f.player.currentPosition == DURATION - 10_000 }
+                assertEquals(-1L, f.journal.stamp(1))
+                assertNull(f.player.captureNaturalSuccessorOwner())
+            }
+            f.drain("history settled before the next attempt") { f.player.captureNaturalSuccessorOwner() != null }
+            val permit = f.captureNaturalOwner()
+            assertTrue(f.player.stageNaturalSuccessor(permit, f.items[2]) { true })
+            f.drain("second recommendation armed on the released decoder") {
+                f.hardware.naturalArm > firstArm && f.readyNatural(permit) != null
+            }
+            assertEquals(f.items.map { it.mediaId }, f.acquired)
+            assertEquals(2, f.player.mediaItemCount)
+            assertTrue(f.player.isPlaying)
+        }
+
     @Test fun ordinaryNextKeepsEnteredAcquisitionAcrossEof() = Fixture(encoded = true).use { f ->
         f.useDefaultAdvance()
         val entered = CountDownLatch(1)

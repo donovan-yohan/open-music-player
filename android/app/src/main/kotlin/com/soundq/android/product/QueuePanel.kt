@@ -9,6 +9,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
+import com.soundq.android.playback.CatalogNow
 import com.soundq.android.playback.PlaybackProjection
 import com.soundq.android.data.playlists.LibraryPlaylistActions
 import com.soundq.android.data.timeline.TimelineContext
@@ -33,19 +34,21 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
 
 /** Route and account incarnation are captured before gesture/animation work can delay a command. */
 @Composable internal fun QueuePanel(model:ProductViewModel,playback:PlaybackProjection,accountEpoch:Long,
-    libraryActions:LibraryPlaylistActions?,onDismiss:()->Unit,onPlayer:()->Unit,onSave:()->Unit) {
+    listening:CatalogNow?,libraryActions:LibraryPlaylistActions?,onDismiss:()->Unit,onPlayer:()->Unit,onSave:()->Unit) {
     val scope=remember(model,accountEpoch) {model.graph.session.capture()}
     val hasPhone=playback.queue.any {it.ref is com.soundq.android.playback.PlaybackRef.Device}
     val mixed=playback.source!=com.soundq.android.playback.PlaybackSource.Queue
+    val temporary=playback.source==com.soundq.android.playback.PlaybackSource.DiscoveryPreview
+    val automatic=listening?.automaticPage?.takeIf { it.scope.epoch==scope?.epoch }
     val route=remember(model,scope,playback.queueRevision,playback.connection,mixed) {
         if(mixed)null else model.controller.captureReorder {(scope?.let(model.graph.session::current)==true||model.graph.phoneAudio.current(accountEpoch))}
     }
     DisposableEffect(route) {onDispose {route?.close()}}
     var editorSelection by remember {mutableStateOf<String?>(null)}
     var showTimeline by remember {mutableStateOf(false)}
-    val timelineVisible=showTimeline&&!hasPhone
+    val timelineVisible=showTimeline&&!hasPhone&&!temporary
     // An arrangement draft can be in a different order from the actual listening queue.
-    var sourceContext by remember {mutableStateOf(!mixed)}
+    var sourceContext by remember {mutableStateOf(!mixed||temporary)}
     val timeline by model.timeline.collectAsState()
     val listeningList=!timelineVisible&&!mixed&&(sourceContext||hasPhone||timeline.context!=TimelineContext.Supported)
     var preview by remember(model,accountEpoch) {mutableStateOf<ChronologicalTimeline?>(null)}
@@ -129,7 +132,7 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
             }
         }
     }) {
-        Row(Modifier.fillMaxWidth()) {
+        if(!temporary)Row(Modifier.fillMaxWidth()) {
             listOf("List","Waveforms").forEachIndexed {index,label ->
                 Box(Modifier.weight(1f).heightIn(min=48.dp).semantics {selected=timelineVisible==(index==1)}
                     .clickable {gesture.cancel();preview=null;showTimeline=index==1},contentAlignment=Alignment.Center) {
@@ -141,7 +144,8 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
         if(listeningList)
             Text("Listening queue",Modifier.fillMaxWidth().padding(horizontal=20.dp,vertical=4.dp),style=SoundQ.typography.caption,color=SoundQ.colors.muted)
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            if(timelineVisible)com.soundq.android.product.timeline.TimelinePanel(model,editorSelection,{editorSelection=it},valid,onAdmission={timelineAdmission.set(it)},modifier=Modifier.fillMaxSize(),
+            if(temporary)RadioListeningList(model,playback,automatic,onPlayer)
+            else if(timelineVisible)com.soundq.android.product.timeline.TimelinePanel(model,editorSelection,{editorSelection=it},valid,onAdmission={timelineAdmission.set(it)},modifier=Modifier.fillMaxSize(),
                 presentation=presentation,viewport=timelineViewport,overview=timelineOverview,snapState=timelineSnap,listState=timelineList,expanded=expanded.toMap(),onExpanded={id,value->expanded[id]=value},onPreviewDocument={base,candidate,owner->
                     if(model.timeline.value.document===base) {
                         if(candidate!=null&&valid()) {previewOwner=owner;preview=chronologicalTimeline(base,candidate)}
@@ -161,7 +165,17 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
                         sourceOwner=listOf(playback.connection,playback.source,playback.accountEpoch,playback.sessionIdentity,playback.sourceQueueIncarnation,item))
                 })
         }
-        if(browseRadio!=null)QueueRadioSwitch(model.graph.listeningPreferences,valid)
+        if ((browseRadio != null || automatic != null) && scope != null) {
+            val current = { valid() && (listening == null || listening.matches(model.playback.value)) }
+            QueueRadioSwitch(model.graph.listeningPreferences, current)
+            val preference by model.graph.listeningPreferences.state.collectAsState()
+            if (preference.mode.radioSources != null) {
+                val page = automatic ?: remember(scope.epoch, playback.queueRevision, playback.selectedOccurrence) {
+                    queueRadioPage(model, playback, scope)
+                }
+                page?.let { RadioModes(it, current) }
+            }
+        }
         // The player draws its own top edge, so a rule belongs here only above a message.
         if(auditionMessage!=null||queueMessage!=null)SoundQDivider()
         auditionMessage?.let {Text(it,Modifier.padding(horizontal=20.dp),style=SoundQ.typography.caption,color=SoundQ.colors.error)}

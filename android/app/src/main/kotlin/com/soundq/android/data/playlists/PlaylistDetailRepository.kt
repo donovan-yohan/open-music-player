@@ -10,6 +10,7 @@ data class PlaylistDetailState(val id: PlaylistId? = null, val detail: PlaylistD
 class PlaylistDetailRequest internal constructor(internal val scope: AccountScope, internal val version: Long, val id: PlaylistId)
 class PlaylistPlaybackCapture internal constructor(internal val scope: AccountScope, internal val version: Long, internal val detail: PlaylistDetail, internal val playbackVersion:Long)
 class PlaylistDetailRepository(private val api: SoundQApi) {
+    internal var onAccepted: ((AccountScope, PlaylistId, PlaylistDetail?) -> Unit)? = null
     private val mutable = MutableStateFlow(PlaylistDetailState())
     val state: StateFlow<PlaylistDetailState> = mutable
     private var version = 0L
@@ -53,7 +54,10 @@ class PlaylistDetailRepository(private val api: SoundQApi) {
     @Synchronized internal fun ownsManagement(value: PlaylistDetail) = managementDetail() === value
     @Synchronized internal fun publishManagement(before: PlaylistDetail, after: PlaylistDetail?):Boolean {
         if (!ownsManagement(before)) return false
-        if (after == null) retire() else mutable.value = mutable.value.copy(detail = after, error = null, loading = false)
+        selected?.let { onAccepted?.invoke(it.scope, it.id, after) }
+        if (after == null) retire() else {
+            mutable.value = mutable.value.copy(detail = after, error = null, loading = false)
+        }
         return true
     }
     fun open(id: PlaylistId) { select(id)?.let(::load) }
@@ -61,7 +65,10 @@ class PlaylistDetailRepository(private val api: SoundQApi) {
         fun owns() = synchronized(this) { selected === request && version == request.version && api.session.current(request.scope) }
         try {
             val detail = api.playlistDetail(request.scope, request.id, ::owns)
-            synchronized(this) { if (owns()) mutable.value = PlaylistDetailState(id = request.id, detail = detail) }
+            synchronized(this) { if (owns()) {
+                onAccepted?.invoke(request.scope, request.id, detail)
+                mutable.value = PlaylistDetailState(id = request.id, detail = detail)
+            } }
         } catch (error: Exception) {
             synchronized(this) { if (owns()) mutable.value = PlaylistDetailState(id = request.id, error = (error as? SafeFailure)?.reason ?: SafeFailure.Reason.Network) }
         }

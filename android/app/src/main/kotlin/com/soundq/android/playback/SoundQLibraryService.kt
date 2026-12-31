@@ -287,7 +287,26 @@ class SoundQLibraryService : MediaLibraryService() {
         session=MediaLibrarySession.Builder(this,transport,Callback()).setBitmapLoader(artwork).setSessionActivity(activity).build()
         graph.contextStarts.discoveryPreview = previewHandoff
         (player as? NativeCallbackPlayer)?.let { native ->
-            catalogListening = CatalogListening(graph, native, jobs, ::mayPreview, { radio?.retire() }, ::playPreparedPreview)
+            catalogListening = CatalogListening(graph, native, jobs, ::mayPreview, { radio?.retire() }, ::playPreparedPreview) { page, row, wire, valid ->
+                val track = row.track
+                if (!valid() || !QueuePolicy.acceptsAppend(ordinaryItems().size, 1)) return@CatalogListening false
+                val item = resolve(listOf(MediaItem.Builder().setMediaId(track.id.value.toString()).build()), remoteTrack = track)
+                    .single()
+                val uri = item.localConfiguration!!.uri.toString()
+                var installed = false
+                try {
+                    val extras = Bundle(item.mediaMetadata.extras).apply {
+                        putString("origin", "Continuation")
+                        putString("radioReason", row.reason.wire)
+                        putString("radioToken", page.token)
+                    }
+                    val next = item.buildUpon().setMediaMetadata(item.mediaMetadata.buildUpon().setExtras(extras).build()).build()
+                    installed = native.continueContextRadio(next, wire, valid)
+                    installed
+                } finally {
+                    if (!installed) grants.remove(uri)
+                }
+            }
             graph.catalogListening = catalogListening
         }
         (player as? com.soundq.android.playback.nativeengine.NativeCallbackPlayer)?.onPerformanceChanged={validateLiveQualifications();publishSessionExtras()}
@@ -382,11 +401,14 @@ class SoundQLibraryService : MediaLibraryService() {
     private interface RadioRecommendations {
         // Nonblocking and thread-safe: null unless the accepted preference enables radio.
         fun modeRevision(): Long?
+        fun bind(scope: AccountScope, anchor: MediaItem, track: TrackId, withdraw: () -> Unit): Boolean
+        fun unbind()
+        fun onAccepted(row: RadioRecommendation): () -> Unit
         fun fetch(scope: AccountScope, request: RadioRequest, current: () -> Boolean): List<RadioRecommendation>
     }
 
     private data class RadioOccurrence(val id: String, val uri: String)
-    private class RadioGrant(val outgoing: RadioOccurrence, val incoming: RadioOccurrence, val grant: MediaGrant) {
+    private class RadioGrant(val outgoing: RadioOccurrence, val incoming: RadioOccurrence, val grant: MediaGrant, val consume: () -> Unit) {
         var accepted = false
     }
     private var radioGrant: RadioGrant? = null
@@ -405,12 +427,50 @@ class SoundQLibraryService : MediaLibraryService() {
     }
 
     private fun radioRecommendations() = object : RadioRecommendations {
+        @Volatile private var cursor: ContextRadio? = null
+        private var bound = -1L
         override fun modeRevision() = graph.listeningPreferences.state.value.let { state ->
             state.revision.takeIf { !graph.listeningPreferences.modeChangeInProgress && state.ready && !state.error && state.mode == EndOfQueue.SimilarTrackRadio }
+                ?.let { it + (cursor?.revision ?: 0L) }
         }
-        override fun fetch(scope: AccountScope, request: RadioRequest, current: () -> Boolean): List<RadioRecommendation> =
-            graph.api.radioRecommendations(scope, request.seedTrackIds.map(::TrackId),
-                request.excludeTrackIds.map(::TrackId), request.limit, SongRadioMode.Playlist, current)
+        override fun unbind() {
+            cursor?.withdrawStandby = null
+            cursor = null
+        }
+        override fun bind(scope: AccountScope, anchor: MediaItem, track: TrackId, withdraw: () -> Unit): Boolean {
+            if (modeRevision() == null) return false
+            val page = graph.radios.queue(scope, anchor.mediaId, anchor.mediaMetadata.extras?.getString("radioToken"), listOf(track))
+            if (page == null) {
+                val revoke = cursor != null
+                unbind()
+                return revoke
+            }
+            page.restrict("library")
+            val changed = cursor !== page || bound != page.revision
+            if (cursor !== page) {
+                unbind()
+                cursor = page
+                page.withdrawStandby = withdraw
+            }
+            bound = page.revision
+            return changed
+        }
+        override fun fetch(scope: AccountScope, request: RadioRequest, current: () -> Boolean): List<RadioRecommendation> {
+            val page = cursor ?: return emptyList()
+            if (!sameRadioAccount(scope, page.scope) || !current()) return emptyList()
+            val snapshot = page.continuation()
+            if (snapshot.sources != "library") return emptyList()
+            // Driver invokes this on interruptible IO. Browse and native preparation join the same read.
+            return runBlocking {
+                page.load(snapshot, request.excludeTrackIds.mapTo(linkedSetOf(), ::TrackId),
+                    heard = request.seedTrackIds.map(::TrackId), valid = current)?.rows.orEmpty().filterIsInstance<RadioRecommendation>()
+            }
+        }
+        override fun onAccepted(row: RadioRecommendation): () -> Unit {
+            val page = cursor ?: return {}
+            val snapshot = page.state.value
+            return { page.acceptStandby(snapshot, row) }
+        }
     }
 
     private fun sameRadioAccount(a: AccountScope, b: AccountScope) = a.epoch == b.epoch && a.accountId == b.accountId
@@ -449,8 +509,9 @@ class SoundQLibraryService : MediaLibraryService() {
             },
             read = recommendations::fetch,
             eligibleId = { row -> row.track.let { track -> track.id.value.takeIf { track.durationMs > 0 && track.title.isNotBlank() } } },
-            stage = { scope, owner, row, current -> stageRecommendation(native, scope, owner, row, current) },
+            stage = { scope, owner, row, current -> stageRecommendation(native, scope, owner, row, current, recommendations.onAccepted(row)) },
             sameAccount = ::sameRadioAccount,
+            skip = { recommendations.onAccepted(it).invoke() },
         )
         radio = driver
         continuation.onCommand = driver::retire
@@ -464,15 +525,18 @@ class SoundQLibraryService : MediaLibraryService() {
                 it.outgoing == radioOccurrence(result.outgoing) && it.incoming == radioOccurrence(result.incoming) }
                 ?.let { record ->
                     record.accepted = true
+                    record.consume()
                     retainedRadioGrant(native)
                 }
         }
         continuation.onClose = {
+            recommendations.unbind()
             if (graph.listeningPreferences.beforeModeChange === beforeModeChange) graph.listeningPreferences.beforeModeChange = null
             native.onNaturalSuccessorAccepted = null
             native.onNaturalGrantRetired = null
         }
         var clock: Job? = null
+        val withdraw = native::withdrawRecommendationFrame
         var ordinaryOrder = ordinaryItems().map { it.mediaId }
         var ordinaryShuffle = native.queueShuffleEnabled
         fun observeClock() {
@@ -485,6 +549,11 @@ class SoundQLibraryService : MediaLibraryService() {
                 acceptedArrangement != null || previewQueueTransient()) return
             // NativeCallbackPlayer publishes a fixed position from its accepted native deck
             // observation. Do not extrapolate from elapsed wall time or track metadata.
+            if (recommendations.modeRevision() != null) {
+                val anchor = (0 until native.mediaItemCount).asSequence().map(native::getMediaItemAt)
+                    .firstOrNull { it.mediaMetadata.extras?.getString("origin") == "Context" } ?: native.getMediaItemAt(0)
+                if (recommendations.bind(scope, anchor, grant.track, withdraw)) driver.retire()
+            }
             driver.observe(scope, item.mediaId, grant.track.value, native.currentPosition, native.duration)
         }
         fun updateClock() {
@@ -535,7 +604,7 @@ class SoundQLibraryService : MediaLibraryService() {
     }
 
     private fun stageRecommendation(native: NativeCallbackPlayer, scope: AccountScope,
-        owner: NativeCallbackPlayer.NaturalSuccessorOwner, recommendation: RadioRecommendation, current: () -> Boolean): RadioStandby? {
+        owner: NativeCallbackPlayer.NaturalSuccessorOwner, recommendation: RadioRecommendation, current: () -> Boolean, consume: () -> Unit): RadioStandby? {
         if (!current() || account?.let { sameRadioAccount(it, scope) } != true ||
             native.captureNaturalSuccessorOwner() != owner) return null
         if (retainedRadioGrant(native) != null) return null
@@ -551,7 +620,7 @@ class SoundQLibraryService : MediaLibraryService() {
         }.single()
         val uri = item.localConfiguration!!.uri.toString()
         val grant = grants[uri] ?: return null
-        val record = RadioGrant(outgoing, RadioOccurrence(item.mediaId, uri), grant)
+        val record = RadioGrant(outgoing, RadioOccurrence(item.mediaId, uri), grant, consume)
         var staged = false
         try {
             if (!current() || grant.device != null || grant.localOnly || grant.originalOnly ||
@@ -560,7 +629,8 @@ class SoundQLibraryService : MediaLibraryService() {
             if (rows.any { radioExclusion(it, owner.occurrence) == track.id.value }) return null
             validateSelection(rows + item, native.currentMediaItemIndex, native.currentPosition)
             // The URI is unique and never exposed by this service before publication by native.
-            val standby = RadioStandby(uri, published = {
+            val unavailable = CompletableDeferred<Boolean>()
+            val standby = RadioStandby(uri, unavailable = unavailable, published = {
                 (0 until native.mediaItemCount).any { index ->
                     val row = native.getMediaItemAt(index)
                     row.mediaId == item.mediaId && row.localConfiguration?.uri?.toString() == uri
@@ -571,7 +641,7 @@ class SoundQLibraryService : MediaLibraryService() {
                 native.revokeNaturalSuccessor() || grants[uri] === grant
             }, release = { retainedRadioGrant(native) })
             radioGrant = record
-            staged = native.stageNaturalSuccessor(owner, item, current)
+            staged = native.stageNaturalSuccessor(owner, item, unavailable, current)
             return standby.takeIf { staged }
         } finally {
             if (!staged) {
@@ -1057,6 +1127,8 @@ class SoundQLibraryService : MediaLibraryService() {
             val extra=Bundle().apply {putLong("trackId",id.value);putString("playbackRef",PlaybackRef.Server(graph.endpoint.identity,scope.accountId,id.value).wire());putString("occurrenceId",occurrence);putBoolean("playNext",item.requestMetadata.extras?.getBoolean("playNext")==true);putBoolean("manual",item.requestMetadata.extras?.getBoolean("manual")==true);putBoolean("localOnly",localOnly);putLong("durationMs",track.durationMs);putString("origin",if(item.requestMetadata.extras?.getBoolean("manual")==true)"Manual" else "Context")}
             if(!localOnly && !extra.getBoolean("manual") && item.requestMetadata.extras?.getBoolean("wholeLibrary")==true)
                 extra.putBoolean("wholeLibrary",true)
+            if(!localOnly && !extra.getBoolean("manual")) item.requestMetadata.extras?.getString("radioToken")
+                ?.takeIf { it.length == 36 }?.let { extra.putString("radioToken", it) }
             originalOperation?.let {extra.putString("originalImportOperation",it)}
 
             MediaItem.Builder().setMediaId(occurrence).setUri(uri).setMimeType("audio/*")
@@ -1210,7 +1282,11 @@ class SoundQLibraryService : MediaLibraryService() {
                 // No grants belong to this ticket during the suspended read. Begin rollback
                 // custody only at synchronous staging, after rechecking command ownership.
                 prior=grants.keys.toSet()
-                val items=savedItems(scope,saved).toMutableList().apply {addAll(saved.selected+1,manual)}
+                val items=savedItems(scope,saved).toMutableList()
+                graph.radios.find(scope,args.getString("radioToken"))?.let { page ->
+                    items.forEach { it.mediaMetadata.extras?.putString("radioToken", page.token) }
+                }
+                items.addAll(saved.selected+1,manual)
                 native.validateQueueMetadata(items)
                 require(current())
                 undo=old.takeIf {rows->rows.none {it.localConfiguration?.uri?.scheme in setOf("soundqmix","soundqarrangement")}}

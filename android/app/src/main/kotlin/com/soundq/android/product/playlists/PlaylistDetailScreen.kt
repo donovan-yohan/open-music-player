@@ -67,6 +67,7 @@ private fun transitionLabel(t:kotlinx.serialization.json.JsonObject):String {
     playback:PlaybackProjection=PlaybackProjection(),
     sourceSync:PlaylistSourceSyncUi?=null,
     songRadio:@Composable (()->Boolean)->Unit={},
+    recommendations:(@Composable (()->Boolean)->Unit)?=null,
     suggestions: (@Composable (PlaylistManagementTarget, () -> Boolean, () -> Unit) -> Unit)? = null,
 ) {
     // Member rows represent tracks, not the saved mix's global cursor or an editor selection.
@@ -191,6 +192,10 @@ private fun transitionLabel(t:kotlinx.serialization.json.JsonObject):String {
         }}
         val detail=state.detail
         val mixed=blend.enabled && blend.status==BlendStatus.Ready && plan!=null
+        val footer: (@Composable ()->Unit)? = if (recommendations != null && !mixed && detail != null &&
+            detail.canManage && !detail.playlist.draft.isPublic && detail.tracks.isNotEmpty()) {
+            { recommendations { revealOwner.close(); lifetime.current() && !gesture.cancel() } }
+        } else null
         val thumbnailList=rememberSoundQThumbnailListState()
         // Exactly one vertical scroll owner in the bounded space above the parent player.
         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -200,7 +205,7 @@ private fun transitionLabel(t:kotlinx.serialization.json.JsonObject):String {
                     onSelect={key->tracks[key]?.let {track->capture?.let {onPlay(it,track.id)}}},onMove={_,_->},
                     onRemove={key->tracks[key]?.let {track->target?.let {actions?.remove(it,track.id)}}},
                     onQueue={key->val index=detail.tracks.indexOfFirst {it.id.value.toString()==key};detail.tracks.getOrNull(index)?.let {track->if(lifetime.current())capture?.let {onQueue(it,index,track,lifetime::current)}}},
-                    queueEnabled=capture!=null,revealOwner=revealOwner,header=feedback,
+                    queueEnabled=capture!=null,revealOwner=revealOwner,header=feedback,footer=footer,
                     revision=detail,gestureState=gesture,onReorder={intent->
                         val moved=tracks[intent.occurrence]
                         moved!=null && orderTarget!=null && orderActions.move(orderTarget,moved.id,detail.tracks.map {it.id},intent.to)
@@ -241,6 +246,7 @@ private fun transitionLabel(t:kotlinx.serialization.json.JsonObject):String {
                         }
                     }
                 }
+                if(footer!=null)item {footer()}
             }
         }
     }

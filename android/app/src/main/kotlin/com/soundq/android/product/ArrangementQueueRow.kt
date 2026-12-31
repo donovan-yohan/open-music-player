@@ -19,6 +19,9 @@ internal val RadioReason.label: String get() = when (this) {
     RadioReason.SameArtist -> "Same artist"
     RadioReason.SimilarVibe -> "Similar vibe"
     RadioReason.CloseTempo -> "Close tempo"
+    RadioReason.YourTaste -> "Based on your listening"
+    RadioReason.NewRelease -> "New release"
+    RadioReason.RelatedSong -> "Related song"
 }
 
 internal fun QueueOccurrence.radioCaption(): String? {

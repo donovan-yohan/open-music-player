@@ -40,6 +40,12 @@ func (r Request) Matches(seeds []Seed, candidates []Candidate) []Match {
 	}
 	if r.context.Kind != "" {
 		matches = r.variety(matches)
+		// Advance across ranked candidates, not storage probes. A large window
+		// must cost no more object reads than the first page.
+		if skip := r.context.Offset; skip > 0 {
+			slices.SortFunc(matches, compareMatches)
+			matches = matches[min(skip, len(matches)):]
+		}
 	}
 	return r.probes(matches)
 }

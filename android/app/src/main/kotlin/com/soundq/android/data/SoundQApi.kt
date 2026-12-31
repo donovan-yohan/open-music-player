@@ -202,7 +202,7 @@ class SoundQApi internal constructor(
         val radio=method=="POST"&&path==RadioRecommendationsJson.PATH
         val playbackOpen = calls != null && method == "POST" && path == "/playback/urls"
         val personalReadOrWrite = pathOnly in tastePaths
-        val indexed = personalReadOrWrite || indexRead.matches(pathOnly) || indexWrite.matches(pathOnly) || pathOnly == "/catalog/recommendations" ||
+        val indexed = personalReadOrWrite || indexRead.matches(pathOnly) || indexWrite.matches(pathOnly) ||
             method == "GET" && pathOnly == "/discovery/podcasts"
         val presenceWrite = method == "POST" && path == "/me/devices" ||
             method == "PUT" && devicePath.matches(path)
@@ -316,7 +316,7 @@ class SoundQApi internal constructor(
                         (response.headers("Retry-After").isEmpty() || response.headers("Retry-After") == listOf("0")))
                         throw SafeFailure(SafeFailure.Reason.ServiceUnavailable)
                     val collection = method == "GET" && (pathOnly == "/catalog/search" || pathOnly == "/catalog/releases")
-                    val catalogRadio = method == "POST" && path == "/catalog/recommendations" && body?.get("mode") == JsonPrimitive("radio")
+                    val catalogRadio = radio && body?.get("sources") == JsonPrimitive("catalog")
                     if (response.code == 404 && (collection || catalogRadio)) {
                         val absent = indexAbsent(response, allowLegacyRoute = collection)
                         val available = collection && absent && response.body.contentType()?.type == "application" &&
@@ -444,7 +444,7 @@ class SoundQApi internal constructor(
             // Ordinary Add lookup and resolve POST do not borrow this custody.
             wire(path,access=bearer,calls=calls,dispatchValid={session.discoveryDispatchCurrent(scope,bearer)},
                 responseValid={valid()&&session.awaitDiscoveryRead(scope)&&valid()},valid=valid)
-        } else if (method == "POST" && (path in tasteWrites || path == "/catalog/recommendations" || indexWrite.matches(path))) {
+        } else if (method == "POST" && (path in tasteWrites || path == RadioRecommendationsJson.PATH || indexWrite.matches(path))) {
             wire(path, method, body, bearer, calls = calls,
                 dispatchValid = { session.discoveryDispatchCurrent(scope, bearer) && (admit?.invoke() ?: true) },
                 valid = { session.remoteCurrent(scope) && valid() })
@@ -516,9 +516,9 @@ class SoundQApi internal constructor(
 
     internal fun indexExchange(scope: AccountScope, path: String, body: JsonObject? = null, calls: DiscoveryCalls? = null,
         dispatch: (() -> Boolean)? = null, valid: () -> Boolean): JsonObject {
-        val read = path == "/catalog/recommendations" || body == null
+        val read = body == null
         require(if (body == null) indexRead.matches(path.substringBefore('?'))
-            else path == "/catalog/recommendations" || indexWrite.matches(path) && dispatch != null)
+            else indexWrite.matches(path) && dispatch != null)
         return authorized(scope, path, if (body == null) "GET" else "POST", body, readOnly = read, valid = valid,
             calls = calls, expectedStatus = 200, privateFeature = read || path.endsWith("/soulseek"), dispatchValid = dispatch)
     }
@@ -1239,30 +1239,18 @@ class SoundQApi internal constructor(
      * must re-check that queue and acquire ordinary source authority before preparing any candidate.
      * Empty means a valid no-match; unavailable, invalid and retired responses throw [SafeFailure].
      */
-    internal fun radioRecommendations(
-        scope: AccountScope,
-        seedTrackIds: List<TrackId>,
-        excludeTrackIds: List<TrackId>,
-        limit: Int = 5,
-        mode: SongRadioMode? = null,
-        valid: () -> Boolean,
-    ): List<RadioRecommendation> {
-        val seeds = seedTrackIds.toList()
-        val exclusions = excludeTrackIds.toList()
-        val request = RadioRecommendationsJson.request(seeds, exclusions, limit, mode)
-        // This speculative read makes one POST attempt; no credential rotation or replay on failure.
+    internal fun contextRadio(scope: AccountScope, key: RadioSourceKey, exclusions: List<TrackId>, mbids: List<String>,
+        mode: SongRadioMode, sources: String, limit: Int = 5, variation: Int = key.variation,
+        calls: DiscoveryCalls? = null, offset: Int = 0, valid: () -> Boolean): List<RadioPick> {
+        val request = RadioRecommendationsJson.request(key, exclusions, mbids, limit, mode, sources, variation, offset)
         val body = authorized(scope, RadioRecommendationsJson.PATH, "POST", request,
-            readOnly = false, valid = valid, expectedStatus = 200)
-        val ranked = RadioRecommendationsJson.parse(body, (seeds + exclusions).toSet(), limit, mode)
+            calls = calls, readOnly = false, valid = valid, expectedStatus = 200)
+        val ranked = RadioRecommendationsJson.parse(body, (key.seeds + exclusions).toSet(),
+            (mbids + listOfNotNull(key.seedMbid)).toSet(), limit, mode, sources)
         session.checkRemote(scope)
         if (!valid()) throw SafeFailure(SafeFailure.Reason.Retired)
         return ranked
     }
-
-    internal fun songRadio(scope: AccountScope, query: SongRadioQuery, mode: SongRadioMode,
-        valid: () -> Boolean): List<RadioRecommendation> =
-        radioRecommendations(scope, query.seeds, query.wireExclusions, mode = mode, valid = valid)
-            .filterNot { it.track.id in query.excluded }
 
     fun descriptor(scope: AccountScope, track: TrackId, valid: () -> Boolean = { true }): AudioDescriptor =
         descriptor(scope, track, null, valid)

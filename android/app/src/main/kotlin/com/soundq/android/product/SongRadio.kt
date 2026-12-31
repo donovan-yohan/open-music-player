@@ -2,6 +2,8 @@ package com.soundq.android.product
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -30,22 +32,83 @@ import kotlinx.coroutines.*
 import java.util.concurrent.atomic.AtomicBoolean
 
 private class RadioSource(val scope: AccountScope, val title: String, val query: SongRadioQuery,
-    val playlist: PlaylistDetail? = null, val playing: TrackId? = null, val current: () -> Boolean)
+    val page: ContextRadio, val playlist: PlaylistDetail? = null, val playing: TrackId? = null, val current: () -> Boolean)
 
 @Composable internal fun PlaylistRadioEntry(model: ProductViewModel, capture: PlaylistPlaybackCapture,
-    management: PlaylistManagementActions?, admit: () -> Boolean, visible: () -> Boolean) {
+    management: PlaylistManagementActions?, admit: () -> Boolean, inline: Boolean = false, visible: () -> Boolean) {
     val detail = capture.detail
     if (detail.tracks.isEmpty()) return
+    val page = remember(RowIdentity(detail), capture.scope.epoch) {
+        model.graph.radios.playlist(capture.scope, detail) ?: ContextRadio(capture.scope,
+            RadioSourceKey(seeds = detail.tracks.asReversed().map { it.id }.distinct().take(8)), model.graph.api)
+    }
     val source = remember(RowIdentity(detail), capture.version, capture.playbackVersion) {
         RadioSource(capture.scope, detail.tracks.last().title,
-            SongRadioQuery(detail.tracks.asReversed().map { it.id }), detail) {
+            SongRadioQuery(detail.tracks.asReversed().map { it.id }), page, detail) {
             visible() && model.graph.playlistDetail.ownsPlayback(capture)
         }
+    }
+    if (inline) {
+        val active = remember(source) { AtomicBoolean(true) }
+        DisposableEffect(active) { onDispose { active.set(false) } }
+        RadioContent(model, source, management, null, active, inline = true, admit = admit,
+            stationStarted = {}, close = {})
+        return
     }
     val open = key(detail.playlist.id) { rememberSongRadio(model, source, management, null, admit) }
     if (LocalDensity.current.fontScale >= 1.3f) SoundQIconButton(SoundQIcon.Note, "Song radio", open, outlined = false)
     else TextButton(open, Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Song radio" }) {
         Text("Radio", color = SoundQ.colors.primary, style = SoundQ.typography.body)
+    }
+}
+
+internal fun queueRadioPage(model: ProductViewModel, playback: PlaybackProjection, scope: AccountScope): ContextRadio? {
+    val queue = playback.queue
+    val anchor = queue.firstOrNull { it.origin == QueueOrigin.Context } ?: queue.firstOrNull() ?: return null
+    val selected = queue.indexOfFirst { it.occurrenceId == playback.selectedOccurrence }
+    if (selected < 0) return null
+    val seeds = queue.take(selected + 1).asReversed().mapNotNull { row ->
+        val server = row.ref as? PlaybackRef.Server ?: return@mapNotNull null
+        server.trackId.takeIf { (!row.wholeLibrary || row.occurrenceId == playback.selectedOccurrence) &&
+            server.account == scope.accountId && server.endpoint == model.graph.endpoint.identity }
+    }
+    return model.graph.radios.queue(scope, anchor.occurrenceId, anchor.radioToken, seeds)
+}
+
+@Composable internal fun RadioListeningList(model: ProductViewModel, playback: PlaybackProjection,
+    page: ContextRadio?, onPlayer: () -> Unit) {
+    val preference by model.graph.listeningPreferences.state.collectAsStateWithLifecycle()
+    val upcoming = if (page != null && preference.mode.radioSources != null) {
+        val state by page.state.collectAsStateWithLifecycle()
+        LaunchedEffect(page, state.request, preference.mode) {
+            val snapshot = page.restrict(preference.mode.radioSources ?: return@LaunchedEffect)
+            if (snapshot.ranked == null && !snapshot.failed) {
+                val job = currentCoroutineContext().job
+                page.load(snapshot, emptySet()) { job.isActive }
+            }
+        }
+        state.rows.orEmpty().takeIf { state.sources == preference.mode.radioSources }.orEmpty()
+    } else emptyList()
+    LazyColumn(Modifier.fillMaxSize()) {
+        item { SoundQMediaRow(playback.title.orEmpty(), playback.artist, true, onPlayer, null) }
+        if (upcoming.isNotEmpty()) {
+            item { Text("Up next from radio", Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                style = SoundQ.typography.caption, color = SoundQ.colors.muted) }
+            items(upcoming) { row ->
+                val (title, artist) = when (row) {
+                    is RadioRecommendation -> row.track.title to row.track.artist
+                    is RadioPick.Stream -> row.recording.title to row.recording.artist
+                }
+                SoundQMediaRow(title, artist, false, {}, null, enabled = false)
+            }
+        }
+    }
+}
+
+@Composable internal fun RadioModes(page: ContextRadio, valid: () -> Boolean) {
+    val state by page.state.collectAsStateWithLifecycle()
+    SoundQTabs(listOf("Song similarity", "Mix compatibility"), state.mode.ordinal) { index ->
+        if (state.mode.ordinal != index && page.current(state) && valid()) page.change(state, SongRadioMode.entries[index])
     }
 }
 
@@ -68,7 +131,8 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
         fun contextId(item: QueueOccurrence) = if (item.wholeLibrary && item.occurrenceId != row.occurrenceId) null else serverId(item)
         val history = playback.queue.take(index + 1).asReversed().mapNotNull(::contextId)
         val upcoming = playback.queue.drop(index + 1).mapNotNull(::contextId)
-        RadioSource(capture.scope, row.title, SongRadioQuery(history, upcoming), playing = capture.trackId) {
+        val page = queueRadioPage(model, playback, capture.scope) ?: return@remember null
+        RadioSource(capture.scope, row.title, SongRadioQuery(history, upcoming), page, playing = capture.trackId) {
             visible() && capture.valid() && model.playback.value.queueRevision == playback.queueRevision
         }
     } ?: return null
@@ -96,30 +160,49 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
     val active = visit ?: return open
     if (!available()) return open
     key(active) {
-        val openingAck = remember { model.playlistManagement.value.ack }
-        val catalogRows = rememberCatalogRows(model, source.scope)
-        var mode by remember { mutableStateOf(SongRadioMode.Playlist) }
-        var hidden by remember { mutableStateOf(listOf<TrackId>()) }
-        var retry by remember { mutableIntStateOf(0) }
-        val request = remember(source, mode, retry) { LibraryRowLifetime { active.get() && available() } }
-        DisposableEffect(request) { onDispose { request.close() } }
-        key(request) {
-            RadioPage(model, source, mode, request, management, libraryActions, hidden, openingAck, catalogRows,
-                onHidden = { hidden = it }, reload = { request.close(); mode = it; retry++ },
-                stationStarted = { if (active === visit) { close(); onStation() } },
-                close = { if (active === visit) close() })
-        }
+        RadioContent(model, source, management, libraryActions, active, false, admit,
+            stationStarted = { if (active === visit) { close(); onStation() } },
+            close = { if (active === visit) close() })
     }
     return open
 }
 
-@Composable private fun RadioPage(model: ProductViewModel, source: RadioSource, mode: SongRadioMode,
+@Composable private fun RadioContent(model: ProductViewModel, source: RadioSource, management: PlaylistManagementActions?,
+    libraryActions: LibraryPlaylistActions?, active: AtomicBoolean, inline: Boolean, admit: () -> Boolean,
+    stationStarted: () -> Unit, close: () -> Unit) {
+    val openingAck = remember { model.playlistManagement.value.ack }
+    val catalogRows = rememberCatalogRows(model, source.scope)
+    val page = source.page
+    val state by page.state.collectAsStateWithLifecycle()
+    val preference by model.graph.listeningPreferences.state.collectAsStateWithLifecycle()
+    val sources = preference.mode.radioSources ?: "all"
+    val snapshot = state
+    val request = remember(source, snapshot) { LibraryRowLifetime {
+        active.get() && page.current(snapshot) && source.current()
+    } }
+    DisposableEffect(request) { onDispose { request.close() } }
+    LaunchedEffect(page, snapshot, active, sources) {
+        if (page.restrict(sources) !== snapshot) return@LaunchedEffect
+        val job = currentCoroutineContext().job
+        val excluded = if (page.key.playlistId == null) source.query.excluded else emptySet()
+        page.load(snapshot, excluded) { job.isActive && active.get() }
+    }
+    key(request) {
+        RadioPage(model, source, snapshot, request, management, libraryActions, openingAck, catalogRows,
+            inline, admit, reload = { page.change(snapshot) },
+            stationStarted = stationStarted, close = close)
+    }
+}
+
+@Composable private fun RadioPage(model: ProductViewModel, source: RadioSource, snapshot: RadioPageState,
     request: LibraryRowLifetime, management: PlaylistManagementActions?, libraryActions: LibraryPlaylistActions?,
-    hidden: List<TrackId>, openingAck: PlaylistAddAck?, catalogRows: CatalogRowActions, onHidden: (List<TrackId>) -> Unit,
-    reload: (SongRadioMode) -> Unit, stationStarted: () -> Unit, close: () -> Unit) {
+    openingAck: PlaylistAddAck?, catalogRows: CatalogRowActions,
+    inline: Boolean, admit: () -> Boolean,
+    reload: () -> Unit, stationStarted: () -> Unit, close: () -> Unit) {
     val graph = model.graph
-    var results by remember { mutableStateOf<List<RadioRecommendation>?>(null) }
-    var failed by remember { mutableStateOf(false) }
+    val mode = snapshot.mode
+    val results = snapshot.rows?.filterNot { it is RadioRecommendation && source.playing != null && it.track.id in source.query.excluded }
+    val failed = snapshot.failed
     var selected by remember { mutableStateOf<RadioRecommendation?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
     var picker by remember { mutableStateOf<MembershipPickerActions?>(null) }
@@ -130,16 +213,6 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
     val downloads by model.downloads.collectAsStateWithLifecycle()
     val listScroll = rememberScrollState()
     val actionScroll = rememberScrollState()
-    LaunchedEffect(request) {
-        val job = currentCoroutineContext().job
-        try {
-            val rows = withContext(Dispatchers.IO) {
-                graph.api.songRadio(source.scope, source.query, mode) { job.isActive && request.current() }
-            }
-            if (request.current()) results = rows
-        } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { if (request.current()) failed = true }
-    }
     val pickerRoute = if (source.playlist != null) null else libraryActions ?: remember { model.libraryPlaylistActions() }
     DisposableEffect(pickerRoute) { onDispose { if (libraryActions == null) pickerRoute?.close() } }
     picker?.let { actions ->
@@ -150,27 +223,30 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
     }
     val selection = selected
     fun back() { if (selection == null) close() else selected = null }
-    SoundQSheet("Song radio", close, scrollState = if (selection == null) listScroll else actionScroll,
-        onEscape = ::back, presentation = SoundQSheetPresentation.Actions) {
-        BackHandler(onBack = ::back)
+    val content: @Composable ColumnScope.() -> Unit = {
+        if (!inline || selection != null) BackHandler(onBack = ::back)
         val inset = Modifier.padding(horizontal = SoundQ.spacing.gutter, vertical = SoundQ.spacing.small)
         if (selection == null) {
-            SoundQTabs(listOf("Playlist", "Mix"), mode.ordinal) { index ->
-                if (!pending && index != mode.ordinal && request.current()) reload(SongRadioMode.entries[index])
+            if (inline) {
+                SoundQDivider()
+                Text("Recommended songs", inset, style = SoundQ.typography.title)
             }
-            Text("Based on ${source.title}", inset, style = SoundQ.typography.body, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (mode == SongRadioMode.Mix) Text("Within 5% of the tempo. Similar energy and genre come before key.",
-                inset, style = SoundQ.typography.caption, color = SoundQ.colors.muted)
-            DisposableEffect(catalogRows) { onDispose { catalogRows.clear() } }
-            // The explicit catalog action means this song, not its queue history.
-            val seed = remember(request) {
-                com.soundq.android.data.discovery.CatalogSeed.Library(source.playing?.let(::listOf) ?: source.query.seeds)
+            RadioModes(source.page) { !pending && request.current() && admit() }
+            if (!inline) {
+                Text(if (source.page.key.playlistId == null) "Based on ${source.title}" else "Based on this playlist",
+                    inset, style = SoundQ.typography.body, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                DisposableEffect(catalogRows) { onDispose { catalogRows.clear() } }
+                // The explicit catalog action means this song, not its queue history.
+                val seed = remember(request) {
+                    if (source.playlist != null && source.page.key.playlistId != null) com.soundq.android.data.discovery.CatalogSeed.Page(source.page)
+                    else com.soundq.android.data.discovery.CatalogSeed.Library(source.playing ?: source.query.seeds.first(), snapshot.mode)
+                }
+                com.soundq.android.product.discovery.CatalogRadioAction(catalogRows, seed,
+                    { request.current() && selected == null && picker == null }, stationStarted)
             }
-            com.soundq.android.product.discovery.CatalogRadioAction(catalogRows, seed,
-                { request.current() && selected == null && picker == null }, stationStarted)
             catalogRows.error?.let { com.soundq.android.product.discovery.CatalogNotice(it) }
-            if (hidden.isNotEmpty()) SongActionRow("Undo dismissal", {
-                if (request.current()) onHidden(hidden.dropLast(1))
+            if (snapshot.hidden.isNotEmpty()) SongActionRow("Undo dismissal", {
+                if (!pending && request.current() && admit()) source.page.undo(snapshot)
             }, SoundQIcon.Retry, horizontalPadding = SoundQ.spacing.gutter)
             notice?.let { Text(it, inset.semantics { liveRegion = LiveRegionMode.Polite }, style = SoundQ.typography.caption) }
             if (management != null && managementState.kind == PlaylistManagementKind.Add &&
@@ -178,19 +254,44 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
                 (managementState.outcome != MutationOutcome.Confirmed || managementState.ack !== openingAck)) {
                 Column(inset) { PlaylistManagementFeedback(managementState, management) }
             }
-            val rows = results?.filterNot { it.track.id in hidden }
+            val rows = results
             when {
                 failed -> Column(inset) { SoundQFeedback("Could not load suggestions", FeedbackKind.Error,
-                    action = "Retry", onAction = { if (request.current()) reload(mode) }) }
+                    action = "Retry", onAction = { if (request.current()) reload() }) }
                 rows == null -> repeat(3) { SoundQMediaRowSkeleton() }
                 rows.isEmpty() -> Text(when {
-                    !results.isNullOrEmpty() -> "All suggestions dismissed."
+                    snapshot.unpublished -> "Radio beyond your Library isn’t available."
+                    snapshot.hidden.isNotEmpty() -> "All suggestions dismissed."
                     mode == SongRadioMode.Mix -> "No tempo matches for this song."
-                    else -> "No new matches in your Library."
+                    else -> "No new matches."
                 }, inset, style = SoundQ.typography.body)
             }
         } else SongActionRow("Back to suggestions", ::back, SoundQIcon.Back, horizontalPadding = SoundQ.spacing.gutter)
-        results.orEmpty().filter { it.track.id !in hidden && (selection == null || it === selection) }.forEach { row ->
+        results.orEmpty().filter { selection == null || it === selection }.forEach { row ->
+            if (row is RadioPick.Stream) {
+                val song = row.recording
+                val target = management?.capture()?.takeIf { it.detail === source.playlist && !it.playlist.draft.isPublic }
+                val candidate = catalogRows.action(song, catalogRows.observed.value)
+                Row(Modifier.fillMaxWidth().mediaRowBottomRule(), verticalAlignment = Alignment.CenterVertically) {
+                    com.soundq.android.product.discovery.CatalogRow(song, catalogRows, request::current,
+                        reason = true, modifier = Modifier.weight(1f), reasonLabel = row.reason.label,
+                        admit = { !pending && admit() })
+                    SoundQIconButton(SoundQIcon.Close, "Dismiss ${song.title}", {
+                        if (!pending && request.current() && admit()) source.page.dismiss(snapshot, row)
+                    }, enabled = !pending, outlined = false)
+                    if (target != null && candidate.canSave) {
+                        SoundQIconButton(SoundQIcon.Plus, "Save and add: ${song.title}", {
+                            if (!pending && request.current() && admit() && catalogRows.action(song) === candidate) {
+                                graph.playlistManagement.addCatalog(target, candidate, graph::refreshCatalogLibrary) {
+                                    request.current() && catalogRows.action(song) === candidate
+                                }?.let { work -> graph.io.launch { work() } }
+                            }
+                        }, enabled = !pending, outlined = false)
+                    }
+                }
+                return@forEach
+            }
+            if (row !is RadioRecommendation) return@forEach
             key(row.track.id) {
                 val track = row.track
                 val known = remember(library, track) { graph.track(track.id) }
@@ -201,7 +302,7 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
                 val artist = track.artist.ifBlank { "Unknown artist" }
                 val subtitle = if (selection == null && track.album.isNotBlank()) "$artist · ${track.album}" else artist
                 val facts = listOfNotNull(tempo, row.reason.label).joinToString(" · ")
-                fun select() { if (request.current() && !pending) { selected = if (selection == null) row else null; notice = null } }
+                fun select() { if (request.current() && !pending && admit()) { selected = if (selection == null) row else null; notice = null } }
                 val target = management?.capture()?.takeIf { it.detail === source.playlist && !it.playlist.draft.isPublic }
                 fun add(to: PlaylistManagementTarget) {
                     val work = graph.playlistManagement.addHarmonic(to, track.id,
@@ -216,7 +317,7 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
                         supporting = facts, supportingMaxLines = if (LocalDensity.current.fontScale >= 1.3f) 3 else 1)
                     if (selection == null && target != null) {
                         SoundQIconButton(SoundQIcon.Plus, "Add to this playlist: ${track.title}", {
-                            if (request.current() && selected == null && picker == null && !pending && track.id !in hidden) add(target)
+                            if (request.current() && selected == null && picker == null && !pending && admit()) add(target)
                         }, enabled = !pending, outlined = false)
                     }
                 }
@@ -275,12 +376,20 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
                         horizontalPadding = SoundQ.spacing.gutter)
                     SoundQDivider()
                     SongActionRow("Dismiss for this session", {
-                        if (active()) { onHidden(hidden + track.id); selected = null }
+                        if (active()) { source.page.dismiss(snapshot, row); selected = null }
                     }, SoundQIcon.Close, horizontalPadding = SoundQ.spacing.gutter)
                 }
             }
         }
+        if (selection == null && !failed && results != null) TextButton(
+            { if (request.current() && !pending && admit()) reload() },
+            Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !pending) {
+            Text("Refresh suggestions", color = SoundQ.colors.primary)
+        }
     }
+    if (inline) Column(Modifier.fillMaxWidth(), content = content)
+    else SoundQSheet("Song radio", close, scrollState = if (selection == null) listScroll else actionScroll,
+        onEscape = ::back, presentation = SoundQSheetPresentation.Actions, content = content)
 }
 
 private fun PlaybackProjection.allowsRadioNext(scope: AccountScope) =

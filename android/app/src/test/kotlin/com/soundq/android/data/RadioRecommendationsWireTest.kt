@@ -10,10 +10,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RadioRecommendationsWireTest {
+    private fun SoundQApi.radioRecommendations(
+        scope: AccountScope,
+        seedTrackIds: List<TrackId>,
+        excludeTrackIds: List<TrackId>,
+        limit: Int = 5,
+        mode: SongRadioMode? = null,
+        valid: () -> Boolean,
+    ): List<RadioRecommendation> {
+        return contextRadio(scope, RadioSourceKey(seeds = seedTrackIds.toList()), excludeTrackIds.toList(),
+            emptyList(), mode ?: SongRadioMode.Playlist, "library", limit, valid = valid).map { it as RadioRecommendation }
+    }
+
+    private fun SoundQApi.songRadio(scope: AccountScope, query: SongRadioQuery, mode: SongRadioMode,
+        valid: () -> Boolean) = contextRadio(scope, RadioSourceKey(seeds = query.seeds), query.excluded.take(128),
+            emptyList(), mode, "library", valid = valid).outside(query.excluded, emptySet())
+
     private val seeds = listOf(TrackId(1), TrackId(2), TrackId(12))
     private val exclusions = listOf(TrackId(7))
-    private val empty = """{"algorithmVersion":"owned-radio-v1","recommendations":[]}"""
-    private val capturedResponse get() = capture("response")
+    private val empty = """{"algorithmVersion":"context-radio-v3","recommendations":[]}"""
+    private val capturedResponse get() = capture("response").replace("owned-radio-v1", "context-radio-v3")
 
     private fun capture(part: String) = checkNotNull(javaClass.getResourceAsStream("/radio/backend-radio-wire-$part.json"))
         .use { it.readBytes().decodeToString(throwOnInvalidSequence = true) }
@@ -37,7 +53,7 @@ class RadioRecommendationsWireTest {
         assertEquals("/api/v1/radio/recommendations", request.target)
         assertEquals("Bearer radio-fixture", request.headers["Authorization"])
         // The retained capture file ends in LF; the client sends compact JSON without that whitespace.
-        assertEquals(capture("request").removeSuffix("\n"), request.body!!.utf8())
+        assertEquals("""{"context":"song","mode":"playlist","sources":"library",""" + capture("request").trim().drop(1), request.body!!.utf8())
         assertEquals(1, fixture.server.requestCount)
         assertEquals(listOf(
             RadioRecommendation(Track(TrackId(3), "Ranked close", "Other Artist", durationMs = 180001), RadioReason.HarmonicTempo),
@@ -81,7 +97,7 @@ class RadioRecommendationsWireTest {
         val invalidNumbers = listOf("0", "-1", "\"6\"", "6.0", "6e0", "9223372036854775808", "null", "true")
         val cases = invalidNumbers.map { raw.replace("\"id\":5", "\"id\":$it") } +
             invalidNumbers.map { raw.replace("\"durationMs\":180003", "\"durationMs\":$it") } + listOf(
-                raw.replace("owned-radio-v1", "owned-radio-v2"), raw.replace("same_artist", "shuffle"),
+                raw.replace("context-radio-v3", "owned-radio-v2"), raw.replace("same_artist", "shuffle"),
                 raw.replace("\"id\":5", "\"id\":3"), // duplicate result
                 raw.replace("\"id\":5", "\"id\":12"), // submitted seed
                 raw.replace("\"id\":5", "\"id\":7"), // submitted exclusion
@@ -122,7 +138,7 @@ class RadioRecommendationsWireTest {
         val session = account(fixture)
         val api = SoundQApi(session, fixture.client)
         val duration = Long.MAX_VALUE
-        fixture.server.enqueue(response("""{"algorithmVersion":"owned-radio-v1","recommendations":[{"track":{"id":${Long.MAX_VALUE},"title":"Integer exact","durationMs":$duration},"reason":"same_artist"}]}""").build())
+        fixture.server.enqueue(response("""{"algorithmVersion":"context-radio-v3","recommendations":[{"track":{"id":${Long.MAX_VALUE},"title":"Integer exact","durationMs":$duration},"reason":"same_artist"}]}""").build())
         val row = api.radioRecommendations(session.capture()!!, seeds, emptyList(), limit = 1) { true }.single()
         assertEquals(Track(TrackId(Long.MAX_VALUE), "Integer exact", durationMs = duration), row.track)
     }
@@ -151,7 +167,7 @@ class RadioRecommendationsWireTest {
         val query = SongRadioQuery(listOf(TrackId(1)) + (1L..129).map(::TrackId), listOf(TrackId(130)))
         val row = """{"track":{"id":131,"title":"Night","artist":"Bay","album":"Tide","durationMs":5000},"reason":"similar_vibe"}"""
         val hidden = row.replace("131", "130")
-        fixture.server.enqueue(response("""{"algorithmVersion":"owned-radio-playlist-v2","recommendations":[$hidden,$row]}""").build())
+        fixture.server.enqueue(response("""{"algorithmVersion":"context-radio-v3","recommendations":[$hidden,$row]}""").build())
         val suggestion = api.songRadio(scope, query, SongRadioMode.Playlist) { true }.single()
         assertEquals(RadioRecommendation(Track(TrackId(131), "Night", "Bay", "Tide", 5000), RadioReason.SimilarVibe), suggestion)
         val request = fixture.server.takeRequest(2, SECONDS)!!
@@ -159,10 +175,10 @@ class RadioRecommendationsWireTest {
         assertEquals("/api/v1/radio/recommendations", request.target)
         assertEquals("Bearer radio-fixture", request.headers["Authorization"])
         val ids = (1..128).joinToString(",")
-        assertEquals("""{"mode":"playlist","seedTrackIds":[1,2,3,4,5,6,7,8],"excludeTrackIds":[$ids],"limit":5}""", request.body!!.utf8())
+        assertEquals("""{"context":"song","mode":"playlist","sources":"library","seedTrackIds":[1,2,3,4,5,6,7,8],"excludeTrackIds":[$ids],"limit":5}""", request.body!!.utf8())
         val mix = row.replace("\"similar_vibe\"", "\"close_tempo\",\"bpm\":122.5")
-        fixture.server.enqueue(response("""{"algorithmVersion":"owned-radio-mix-v2","recommendations":[$mix]}""").build())
-        assertEquals(suggestion.copy(reason = RadioReason.CloseTempo, bpm = 122.5), api.songRadio(scope, query, SongRadioMode.Mix) { true }.single())
+        fixture.server.enqueue(response("""{"algorithmVersion":"context-radio-v3","recommendations":[$mix]}""").build())
+        assertEquals((suggestion as RadioRecommendation).copy(reason = RadioReason.CloseTempo, bpm = 122.5), api.songRadio(scope, query, SongRadioMode.Mix) { true }.single())
         assertTrue(fixture.server.takeRequest(2, SECONDS)!!.body!!.utf8().contains("\"mode\":\"mix\""))
     }
 
@@ -172,9 +188,9 @@ class RadioRecommendationsWireTest {
         val scope = session.capture()!!
         val query = SongRadioQuery(seeds)
         val row = """{"track":{"id":7,"title":"Song","durationMs":20000},"reason":"close_tempo","bpm":128}"""
-        fun body(row: String) = """{"algorithmVersion":"owned-radio-mix-v2","recommendations":[$row]}"""
-        val invalid = listOf(empty, body(row).replace("mix-v2", "playlist-v2"), body("$row,$row"),
-            body(row.replace("close_tempo", "same_artist")), body(row.replace("Song", " ")),
+        fun body(row: String) = """{"algorithmVersion":"context-radio-v3","recommendations":[$row]}"""
+        val invalid = listOf(empty.replace("context-radio-v3", "owned-radio-v1"), body(row).replace("context-radio-v3", "owned-radio-playlist-v2"), body("$row,$row"),
+            body(row.replace("close_tempo", "unknown_reason")), body(row.replace("Song", " ")),
             body(row.replace(",\"bpm\":128", "")), body(row.replace("7,", "1,"))) +
             listOf("29.99", "300.1", "null", "\"128\"", "1e999").map { body(row.replace("128", it)) }
         for (reply in invalid) {
@@ -183,7 +199,7 @@ class RadioRecommendationsWireTest {
                 api.songRadio(scope, query, SongRadioMode.Mix) { true }
             }.reason)
         }
-        fixture.server.enqueue(response(capturedResponse.replace("same_artist", "close_tempo")).build())
+        fixture.server.enqueue(response(capturedResponse.replace("same_artist", "unknown_reason")).build())
         assertEquals(SafeFailure.Reason.InvalidResponse, assertThrows(SafeFailure::class.java) {
             api.radioRecommendations(scope, seeds, exclusions) { true }
         }.reason)
@@ -203,7 +219,7 @@ class RadioRecommendationsWireTest {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         entered.countDown()
                         check(release.await(5, SECONDS))
-                        return response(if (songRadio) empty.replace("owned-radio-v1", "owned-radio-mix-v2") else capturedResponse).build()
+                        return response(if (songRadio) empty else capturedResponse).build()
                     }
                 }
                 val result = executor.submit<SafeFailure.Reason> {
