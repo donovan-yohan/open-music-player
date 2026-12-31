@@ -96,6 +96,7 @@ func (p *RadioPool) Start(parent context.Context) func() {
 type radioJob struct {
 	source, lease string
 	song          catalog.Record
+	priority      int
 }
 
 func (p *RadioPool) claim(ctx context.Context, minPriority int) (radioJob, error) {
@@ -108,7 +109,7 @@ func (p *RadioPool) claim(ctx context.Context, minPriority int) (radioJob, error
     AND EXISTS(SELECT 1 FROM radio_origins WHERE enabled AND provider<>'local' AND expires_at>now())
   ORDER BY priority DESC,requested_at,source_id FOR UPDATE SKIP LOCKED LIMIT 1)
  UPDATE radio_media m SET lease=gen_random_uuid(),lease_until=now()+interval '90 seconds',retry_at=NULL
- FROM choice c WHERE c.source_id=m.source_id RETURNING m.source_id,m.lease,m.record`, minPriority).Scan(&job.source, &job.lease, &data)
+ FROM choice c WHERE c.source_id=m.source_id RETURNING m.source_id,m.lease,m.record,m.priority`, minPriority).Scan(&job.source, &job.lease, &data, &job.priority)
 	if err == nil {
 		err = json.Unmarshal(data, &job.song)
 	}
@@ -124,9 +125,21 @@ func (p *RadioPool) prepare(parent context.Context, job radioJob) {
 	if parent.Err() != nil {
 		return
 	} // the next process can reclaim the lease
-	// A bad upload must not pin the first page or cause a busy retry loop.
-	_, err := p.db.ExecContext(parent, `UPDATE radio_media SET priority=0,retry_at=now()+interval '15 minutes',lease=NULL,lease_until=NULL
- WHERE source_id=$1 AND lease=$2 AND origin_id IS NULL`, job.source, job.lease)
+	// Replace a missed foreground or lookahead pick with one spare. Only
+	// inspect the next two positions. A failed spare cannot start a cascade.
+	_, err := p.db.ExecContext(parent, `WITH missed AS (
+ UPDATE radio_media SET priority=0,retry_at=now()+interval '15 minutes',lease=NULL,lease_until=NULL
+ WHERE source_id=$1 AND lease=$2 AND origin_id IS NULL RETURNING source_id
+), spare AS (
+ SELECT m.source_id FROM missed JOIN radio_offers a USING(source_id)
+ JOIN radio_offers b ON b.user_id=a.user_id AND b.source_id=a.successor AND b.expires_at>now()
+ CROSS JOIN LATERAL (VALUES(1,b.source_id),(2,b.successor)) n(depth,id)
+ JOIN radio_media m ON m.source_id=n.id
+ WHERE $3>=2 AND a.expires_at>now() AND m.priority=0 AND m.origin_id IS NULL AND m.lease IS NULL
+   AND (m.retry_at IS NULL OR m.retry_at<=now())
+   AND EXISTS(SELECT 1 FROM radio_offers o WHERE o.source_id=m.source_id AND o.user_id=a.user_id AND o.expires_at>now())
+ ORDER BY n.depth,m.requested_at LIMIT 1 FOR UPDATE OF m SKIP LOCKED)
+ UPDATE radio_media SET priority=1,requested_at=now() FROM spare WHERE radio_media.source_id=spare.source_id`, job.source, job.lease, job.priority)
 	if err != nil {
 		slog.Warn("Radio retry not recorded")
 	}
@@ -249,12 +262,16 @@ func (p *RadioPool) Await(ctx context.Context, user uuid.UUID, mbid, id string) 
 	}
 	var successor uuid.NullUUID
 	var ready, failed bool
-	err := p.db.QueryRowContext(ctx, `SELECT o.successor,m.origin_id IS NOT NULL,COALESCE(m.retry_at>now(),false)
+	const status = `SELECT o.successor,m.origin_id IS NOT NULL,COALESCE(m.retry_at>now(),false)
   FROM radio_media m JOIN radio_offers o USING(source_id) WHERE o.user_id=$1 AND m.recording_id=$2 AND m.source_id=$3 AND o.expires_at>now()
   AND ((m.origin_id IS NULL AND EXISTS(SELECT 1 FROM radio_origins WHERE provider<>'local' AND enabled AND expires_at>now()))
     OR EXISTS(SELECT 1 FROM radio_origins p JOIN catalog_grants g ON g.source_id=m.source_id
       WHERE p.id=m.origin_id AND p.enabled AND p.expires_at>now() AND g.ready_at IS NOT NULL AND g.revoked_at IS NULL AND g.expires_at>now()))
-  AND NOT EXISTS(SELECT 1 FROM catalog_source_rejections x WHERE x.user_id=$1 AND x.recording_id=$2 AND x.source_id IN (m.source_id,m.provider_source))`, user, mbid, id).Scan(&successor, &ready, &failed)
+  AND NOT EXISTS(SELECT 1 FROM catalog_source_rejections x WHERE x.user_id=$1 AND x.recording_id=$2 AND x.source_id IN (m.source_id,m.provider_source))`
+	check := func() error {
+		return p.db.QueryRowContext(ctx, status, user, mbid, id).Scan(&successor, &ready, &failed)
+	}
+	err := check()
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	} // ordinary catalog intake or an inaccessible offer
@@ -273,6 +290,8 @@ func (p *RadioPool) Await(ctx context.Context, user uuid.UUID, mbid, id string) 
 	if ready {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
 	tick := time.NewTicker(150 * time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -281,7 +300,7 @@ func (p *RadioPool) Await(ctx context.Context, user uuid.UUID, mbid, id string) 
 			return catalog.ErrUnavailable
 		case <-tick.C:
 		}
-		err = p.db.QueryRowContext(ctx, `SELECT origin_id IS NOT NULL,COALESCE(retry_at>now(),false) FROM radio_media WHERE source_id=$1`, id).Scan(&ready, &failed)
+		err = check()
 		if errors.Is(err, sql.ErrNoRows) || failed {
 			return catalog.ErrNotFound
 		}

@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -93,5 +96,46 @@ func TestCaptureSongAdmission(t *testing.T) {
 		if _, err := catalog.CaptureSong(ctx, songKey); err == nil {
 			t.Fatal("disabled or busy capture admitted")
 		}
+	}
+}
+
+func TestCaptureSongRequiresPublicDomainReceiptBeforeEncoder(t *testing.T) {
+	bin := t.TempDir()
+	audio := encodeSong(t, "31")
+	file := func(name string, data []byte) string {
+		t.Helper()
+		path := filepath.Join(bin, name)
+		if err := os.WriteFile(path, data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	audioPath := file("signal", audio)
+	for _, tc := range []struct {
+		license, availability string
+		allowed               bool
+	}{
+		{"", "public", false}, {"Standard YouTube License", "public", false},
+		{"Public Domain remix", "public", false}, {"cc-zero", "private", false},
+		{"cc0", "", false}, {"cc-zero", "public", true}, {"Public Domain", "public", true},
+	} {
+		t.Run(tc.license+"/"+tc.availability, func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "called")
+			body := fmt.Sprintf(`echo '{"extractor_key":"Youtube","id":"abcdefghijk","webpage_url":"x","duration":31,"url":"https://r1.googlevideo.com/a","protocol":"https","license":%q,"availability":%q}'`, tc.license, tc.availability)
+			adapter := ytdlpPreview{
+				executable: file("yt-dlp", []byte("#!/bin/sh\n"+body+"\n")),
+				ffmpeg:     file("ffmpeg", []byte("#!/bin/sh\ntouch '"+marker+"'\ncat '"+audioPath+"'\n")),
+			}
+			c := &Catalog{active: make(chan struct{}, 1), song: adapter.streamSong}
+			data, err := c.CaptureSong(t.Context(), songKey)
+			_, touched := os.Stat(marker)
+			if tc.allowed {
+				if err != nil || touched != nil || len(data) <= len(audio) {
+					t.Fatalf("capture: %v, %v, %d", err, touched, len(data))
+				}
+			} else if !errors.Is(err, errPreviewSource) || !os.IsNotExist(touched) || len(data) != 0 {
+				t.Fatalf("ineligible upload reached encoder: %v, %v, %d", err, touched, len(data))
+			}
+		})
 	}
 }

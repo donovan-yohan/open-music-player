@@ -59,18 +59,33 @@ func (p *RadioPool) AttachRadio(ctx context.Context, originID, recording, artist
 	if err != nil {
 		return "", err
 	}
-	err = p.db.QueryRowContext(ctx, `INSERT INTO radio_media(recording_id,record,lease,lease_until) VALUES ($1,$2,$3,now()+interval '90 seconds')
- ON CONFLICT (recording_id) DO NOTHING RETURNING source_id`, recording, string(raw), job.lease).Scan(&job.source)
+	// A manually supplied file can fill a pending or failed search, never
+	// replace a ready recording or take over an active upload. Preserve the
+	// original credits and duration so outstanding offers stay exact.
+	const matches = `m.record->>'title'=$4 AND m.record->>'artist'=$5 AND m.record->'artistMbids'->>0=$6
+ AND abs((m.record->>'durationMs')::bigint-$7)<=least((m.record->>'durationMs')::bigint/50,2000)`
+	err = p.db.QueryRowContext(ctx, `INSERT INTO radio_media AS m(recording_id,record,lease,lease_until) VALUES ($1,$2,$3,now()+interval '90 seconds')
+ ON CONFLICT (recording_id) DO UPDATE SET lease=excluded.lease,lease_until=excluded.lease_until
+ WHERE m.origin_id IS NULL AND (m.lease_until IS NULL OR m.lease_until<=now()) AND `+matches+`
+ RETURNING m.source_id,m.record`, recording, string(raw), job.lease, title, artist, artistID, job.song.DurationMS).Scan(&job.source, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = p.db.QueryRowContext(ctx, `SELECT m.source_id FROM radio_media m JOIN catalog_grants g USING(source_id)
-   WHERE m.recording_id=$1 AND m.origin_id=$2 AND m.record=$3 AND g.source_file_hash=$4 AND g.revoked_at IS NULL AND g.ready_at IS NOT NULL AND g.expires_at>now()`, recording, origin.id, string(raw), sha).Scan(&job.source)
+   WHERE m.recording_id=$1 AND m.origin_id=$2 AND g.source_file_hash=$3 AND g.revoked_at IS NULL AND g.ready_at IS NOT NULL AND g.expires_at>now()
+   AND `+matches, recording, origin.id, sha, title, artist, artistID, job.song.DurationMS).Scan(&job.source)
 		return job.source, err
 	}
 	if err != nil {
 		return "", err
 	}
-	if err = p.storeSong(ctx, job, origin, job.source, data); err != nil {
-		return "", err
+	if err = json.Unmarshal(raw, &job.song); err == nil {
+		err = p.storeSong(ctx, job, origin, job.source, data)
+	}
+	if err != nil {
+		release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		_, cleanupErr := p.db.ExecContext(release, `UPDATE radio_media SET lease=NULL,lease_until=NULL
+   WHERE source_id=$1 AND lease=$2 AND origin_id IS NULL`, job.source, job.lease)
+		return "", errors.Join(err, cleanupErr)
 	}
 	return job.source, nil
 }

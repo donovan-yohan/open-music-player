@@ -224,3 +224,92 @@ func TestHouseholdRadioLocalIntakeRejectionAndRetirement(t *testing.T) {
 		t.Fatalf("wrong cleanup: %d/%d", store.puts, store.deletes)
 	}
 }
+
+func TestHouseholdRadioLookaheadReplacesMissWithoutDrainingPage(t *testing.T) {
+	artist := uuid.NewString()
+	var songs []catalog.Record
+	for _, title := range []string{"one", "two", "three", "four", "five"} {
+		songs = append(songs, catalogSong(artist, title))
+	}
+	ready := make(chan struct{}, 1)
+	audio := catalogtest.Silence(36)
+	f, _, pool, _ := radioFixturePool(t, "soundcloud", func(_ context.Context, key string) ([]byte, error) {
+		if key == "https://soundcloud.com/fixture/three" {
+			ready <- struct{}{}
+			return audio, nil
+		}
+		return nil, catalog.ErrNotFound
+	})
+	ids := offerSongs(t, f, pool, f.account, songs...)
+	stop := pool.Start(t.Context())
+	defer stop()
+	select {
+	case <-ready:
+	case <-time.After(4 * time.Second):
+		t.Fatal("miss never started substitute before a listener requested it")
+	}
+	for _, i := range []int{0, 1} {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		err := pool.Await(ctx, f.account, songs[i].MBID, ids[i])
+		cancel()
+		if !errors.Is(err, catalog.ErrNotFound) {
+			t.Fatalf("miss %d: %v", i, err)
+		}
+	}
+	f.count("radio_media WHERE recording_id=$1 AND priority=0 AND lease IS NULL AND retry_at IS NULL", 1, songs[4].MBID)
+	f.request(f.account, "recordings/"+songs[2].MBID+"/stream?sourceId="+ids[2], nil, 200, nil)
+}
+
+func TestHouseholdRadioAttachCanCompleteMatchingPendingOffer(t *testing.T) {
+	f, _, pool, _ := radioFixturePool(t, "soundcloud", nil)
+	song := catalogSong(uuid.NewString(), "unavailable")
+	song.Album = "Original"
+	song.DurationMS += 250
+	id := offerSongs(t, f, pool, f.account, song)[0]
+	f.mustExec(`UPDATE radio_media SET priority=0,retry_at=now()+interval '1 hour'`)
+	origin, err := f.db.ConnectRadio(t.Context(), "local", "lab signal", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	attach := func(artist string, seconds int) (string, error) {
+		audio := catalogtest.Silence(seconds)
+		return pool.AttachRadio(t.Context(), origin, song.MBID, artist, song.Title, song.Artist, fmt.Sprintf("sha256:%x", sha256.Sum256(audio)), audio)
+	}
+	if _, err := attach(uuid.NewString(), 36); err == nil {
+		t.Fatal("mismatched credit replaced a pending song")
+	}
+	if _, err := attach(song.ArtistMBIDs[0], 15); err == nil {
+		t.Fatal("short signal replaced a pending song")
+	}
+	for range 2 {
+		if got, err := attach(song.ArtistMBIDs[0], 36); err != nil || got != id {
+			t.Fatalf("attach: got %q err %v", got, err)
+		}
+	}
+	f.count("radio_media WHERE record->>'album'='Original' AND retry_at IS NULL AND lease IS NULL", 1)
+	f.count("catalog_grants", 1)
+	f.request(f.account, "recordings/"+song.MBID+"/stream?sourceId="+id, nil, 200, nil)
+}
+
+func TestHouseholdRadioSkipRechecksOfferDuringWait(t *testing.T) {
+	f, _, pool, _ := radioFixturePool(t, "soundcloud", nil)
+	song := catalogSong(uuid.NewString(), "withheld")
+	id := offerSongs(t, f, pool, f.account, song)[0]
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- pool.Await(ctx, f.account, song.MBID, id) }()
+	var updated bool
+	for !updated && ctx.Err() == nil {
+		err := f.db.QueryRowContext(ctx, `WITH expired AS (UPDATE radio_offers o SET expires_at=now() FROM radio_media m WHERE o.source_id=m.source_id AND m.priority=3 RETURNING 1) SELECT EXISTS(SELECT 1 FROM expired)`).Scan(&updated)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !updated {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if err := <-done; !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("ended on deadline rather than offer loss: %v", err)
+	}
+}

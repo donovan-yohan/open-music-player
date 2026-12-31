@@ -277,6 +277,8 @@ func (db *DB) Migrate() error {
 					THEN EXISTS(SELECT 1 FROM %1$I.radio_media m JOIN %1$I.radio_offers o USING(source_id)
 						JOIN %1$I.radio_origins p ON p.id=m.origin_id WHERE m.source_id=g.source_id
 						AND m.recording_id=g.recording_id AND o.user_id=$3 AND o.expires_at>clock_timestamp()
+						AND NOT EXISTS(SELECT 1 FROM %1$I.catalog_source_rejections x WHERE x.user_id=$3
+							AND x.recording_id=m.recording_id AND x.source_id=m.provider_source)
 						AND p.expires_at>clock_timestamp() AND p.enabled)
 					ELSE EXISTS(SELECT 1 FROM %1$I.catalog_entries e WHERE e.kind=''song'' AND e.mbid=g.recording_id) END
 					AND g.revoked_at IS NULL AND g.expires_at>clock_timestamp() AND NOT EXISTS

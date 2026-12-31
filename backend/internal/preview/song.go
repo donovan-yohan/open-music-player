@@ -266,9 +266,24 @@ func (s *songWriter) finish() {
 }
 
 type songTarget struct {
-	Duration float64 `json:"duration"`
-	Media    string  `json:"url"`
-	Protocol string  `json:"protocol"`
+	Duration     float64 `json:"duration"`
+	Media        string  `json:"url"`
+	Protocol     string  `json:"protocol"`
+	License      string  `json:"license"`
+	Availability string  `json:"availability"`
+}
+
+// Only a declaration on the exact public upload counts. Search text, artist
+// names and even an exact recording link are not reuse permission.
+func (t songTarget) publicDomain() bool {
+	if t.Availability != "public" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(t.License)) {
+	case "public domain", "cc-zero", "cc0", "cc0 1.0", "https://creativecommons.org/publicdomain/zero/1.0/":
+		return true
+	}
+	return false
 }
 
 func (s ytdlpSelection) songTarget(data []byte, source validators.SourceType) (songTarget, error) {
@@ -324,7 +339,13 @@ func (p ytdlpPreview) streamSong(ctx context.Context, key string, out *songWrite
 // encodeSong reports whether the provider refused the link before any audio.
 func (p ytdlpPreview) encodeSong(ctx context.Context, cancel context.CancelFunc, dir string, u *url.URL, source validators.SourceType, key string, egress *previewEgress, proxy string, out *songWriter) (bool, error) {
 	selection := previewSelection(u, source)
-	args := append(p.selectionArgs(selection, source, proxy, "abr~128"), "--simulate", "--print", "%(.{extractor_key,id,webpage_url,duration,url,protocol})j", "--", key)
+	args := p.selectionArgs(selection, source, proxy, "abr~128")
+	fields := "extractor_key,id,webpage_url,duration,url,protocol"
+	if out.w == nil {
+		args = append(args, "--no-check-formats")
+		fields += ",license,availability"
+	}
+	args = append(args, "--simulate", "--print", "%(.{"+fields+"})j", "--", key)
 	receipt := songReceipt{cancel: cancel}
 	if !p.runSupervised(ctx, dir, ".song-probed", p.executable, args, &receipt, nil, "") || egress.refused.Load() {
 		return false, errPreviewAcquisition
@@ -332,6 +353,9 @@ func (p ytdlpPreview) encodeSong(ctx context.Context, cancel context.CancelFunc,
 	target, err := selection.songTarget(receipt.buf.Bytes(), source)
 	if err != nil {
 		return false, err
+	}
+	if out.w == nil && !target.publicDomain() {
+		return false, errPreviewSource
 	}
 	shape, ok := newSongShape(target.Duration)
 	if !ok {
