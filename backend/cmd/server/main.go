@@ -903,7 +903,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		enrichment = radioenrichment.New(database.DB, mbClient, pinned)
 		radioLibrary = libraryRepo.WithRadioCatalog(enrichment)
 	}
-	radioHandlers := api.NewRadioHandlers(radioLibrary, storageClient)
+	radioHandlers := api.NewRadioHandlers(radioLibrary.WithRadioArtistAlgorithm(listenbrainz.PinnedAlgorithm), storageClient)
 
 	// Initialize WebSocket hub and handler
 	wsHub := websocket.NewHub()

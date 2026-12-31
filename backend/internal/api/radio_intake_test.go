@@ -40,6 +40,10 @@ func (*radioIntakeReader) CurrentRadioCandidates(context.Context, uuid.UUID, []r
 	panic("no positive candidates in this fixture")
 }
 
+func (*radioIntakeReader) CurrentRadioRecordings(context.Context, uuid.UUID, []radio.Match) (map[string]bool, error) {
+	panic("no positive candidates in this fixture")
+}
+
 func radioIntakeRouter(h *RadioHandlers) *Router {
 	svc := auth.NewService(nil, nil, radioFixtureSecret)
 	return NewRouterWithConfig(&RouterConfig{AuthService: svc, AuthHandlers: auth.NewHandlers(svc), RadioHandlers: h, ResponseTransforms: true})

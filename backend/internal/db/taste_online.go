@@ -41,7 +41,7 @@ func (r *CatalogRepository) OnlinePicks(ctx context.Context, user uuid.UUID, rev
 	if err != nil {
 		return taste.Picks{}, err
 	}
-	if len(p.OnlineArtists) == 0 {
+	if len(p.OnlineArtists) == 0 || len(p.Imports.YouTube)+len(p.Imports.Spotify) == 0 {
 		return taste.Picks{}, catalog.ErrChanged
 	}
 	var seeds []catalog.Seed
@@ -59,10 +59,16 @@ func (r *CatalogRepository) EligibleTasteMetadata(ctx context.Context, user uuid
 		return taste.Profile{}, nil, err
 	}
 	defer tx.Rollback()
-	if err := checkUnpublishedTaste(ctx, tx, user, revision); err != nil {
+	// Local index picks need no import. Provider admission still requires
+	// checkUnpublishedTaste before dispatch and linked IDs in OnlinePicks.
+	var published bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_publication WHERE id=1)`).Scan(&published); err != nil {
 		return taste.Profile{}, nil, err
 	}
-	p, err := readTaste(ctx, tx, user)
+	if published {
+		return taste.Profile{}, nil, catalog.ErrChanged
+	}
+	p, err := readListeningTaste(ctx, tx, user)
 	if err != nil {
 		return taste.Profile{}, nil, err
 	}

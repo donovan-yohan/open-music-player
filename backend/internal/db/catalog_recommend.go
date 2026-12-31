@@ -25,7 +25,7 @@ func (r *CatalogRepository) Recommend(ctx context.Context, user uuid.UUID, in ca
 		if err != nil {
 			return err
 		}
-		profile, err := readTaste(ctx, tx, user)
+		profile, err := readListeningTaste(ctx, tx, user)
 		if err != nil {
 			return err
 		}
@@ -35,7 +35,7 @@ func (r *CatalogRepository) Recommend(ctx context.Context, user uuid.UUID, in ca
 			return err
 		}
 		if len(seeds) == 0 && in.Mode == "playlist" && len(index.Artists) > 0 {
-			// Only start from imported taste for a blank playlist. An existing
+			// Only start from account taste for a blank playlist. An existing
 			// playlist without verified recordings is not a request to change style.
 			var empty bool
 			if err = tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM playlist_tracks WHERE playlist_id=$1)`, in.PlaylistID).Scan(&empty); err != nil {
@@ -83,13 +83,23 @@ func catalogSeeds(ctx context.Context, tx *sql.Tx, user uuid.UUID, in catalog.Re
 			return nil, catalog.ErrNotFound
 		}
 	}
+	seeds, err := selectedCatalogSeeds(ctx, tx, user, in)
+	if err == nil && in.Mode == "radio" && (len(seeds) == 0 || len(in.SeedTrackIDs) > len(seeds)) {
+		return nil, catalog.ErrNotFound
+	}
+	return seeds, err
+}
+
+// A mixed playlist can contain both verified and private, unlinked recordings.
+// Only its verified public identities may participate in catalog expansion.
+func selectedCatalogSeeds(ctx context.Context, tx *sql.Tx, user uuid.UUID, in catalog.Recommendation) ([]catalog.Seed, error) {
 	var rows *sql.Rows
 	var err error
 	if in.SeedMBID != "" {
-		rows, err = tx.QueryContext(ctx, `SELECT e.record,COALESCE(a.bpm,0),COALESCE(a.camelot,'') FROM catalog_entries e
+		rows, err = tx.QueryContext(ctx, `SELECT 0,e.record,COALESCE(a.bpm,0),COALESCE(a.camelot,'') FROM catalog_entries e
   LEFT JOIN mb_acousticbrainz a ON a.recording_mbid=e.mbid WHERE e.kind='song' AND e.mbid=$1`, in.SeedMBID)
 	} else {
-		var input = `SELECT z.id,z.pos FROM unnest($2::bigint[]) WITH ORDINALITY z(id,pos)`
+		var input = `SELECT z.id,z.pos-1 AS pos FROM unnest($2::bigint[]) WITH ORDINALITY z(id,pos)`
 		var arg any = pq.Array(in.SeedTrackIDs)
 		if in.Mode == "playlist" {
 			input = `SELECT track_id AS id,position AS pos FROM playlist_tracks WHERE playlist_id=$2`
@@ -97,11 +107,11 @@ func catalogSeeds(ctx context.Context, tx *sql.Tx, user uuid.UUID, in catalog.Re
 		}
 		rows, err = tx.QueryContext(ctx, `WITH selected AS ( `+input+` ),
   ordered AS MATERIALIZED (
-    SELECT t.id,e.record,e.mbid,row_number() OVER(ORDER BY s.pos,t.id) AS n,count(*) OVER() AS total
+    SELECT t.id,s.pos,e.record,e.mbid,row_number() OVER(ORDER BY s.pos,t.id) AS n,count(*) OVER() AS total
     FROM selected s JOIN user_library l ON l.track_id=s.id AND l.user_id=$1 JOIN tracks t ON t.id=s.id
     JOIN catalog_entries e ON e.mbid=t.mb_recording_id AND e.kind='song'
-    WHERE t.private_owner_id IS NULL AND t.mb_verified
-  ) SELECT o.record,COALESCE(ta.effective_bpm,a.bpm,0),COALESCE(ta.effective_camelot,a.camelot,'') FROM ordered o
+    WHERE t.private_owner_id IS NULL AND t.mb_verified AND NOT t.metadata_user_edited
+  ) SELECT o.pos,o.record,COALESCE(ta.effective_bpm,a.bpm,0),COALESCE(ta.effective_camelot,a.camelot,'') FROM ordered o
     LEFT JOIN mb_acousticbrainz a ON a.recording_mbid=o.mbid
     LEFT JOIN track_analysis ta ON ta.track_id=o.id AND ta.status='analyzed'
     WHERE o.total<=8 OR o.n IN(SELECT 1+((o.total-1)*k)/7 FROM generate_series(0,7)k)
@@ -115,7 +125,7 @@ func catalogSeeds(ctx context.Context, tx *sql.Tx, user uuid.UUID, in catalog.Re
 	for rows.Next() {
 		var seed catalog.Seed
 		var raw []byte
-		if err = rows.Scan(&raw, &seed.BPM, &seed.Camelot); err != nil {
+		if err = rows.Scan(&seed.Position, &raw, &seed.BPM, &seed.Camelot); err != nil {
 			return nil, err
 		}
 		if err = json.Unmarshal(raw, &seed.Record); err != nil {
@@ -125,9 +135,6 @@ func catalogSeeds(ctx context.Context, tx *sql.Tx, user uuid.UUID, in catalog.Re
 	}
 	if err = rows.Err(); err != nil {
 		return nil, err
-	}
-	if in.Mode == "radio" && (len(seeds) == 0 || len(in.SeedTrackIDs) > len(seeds)) {
-		return nil, catalog.ErrNotFound
 	}
 	return seeds, nil
 }

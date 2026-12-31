@@ -227,7 +227,8 @@ The backend exposes the following API groups:
 | `GET /api/v1/discovery/podcasts/{episode}/artwork` | Fetch a configured episode's cover by ID |
 | `GET /api/v1/catalog/releases` | Browse released albums by date |
 | `GET /api/v1/catalog/recordings/{mbid}/sources` | List distinct sources for a recording |
-| `POST /api/v1/catalog/recommendations` | Discover unsaved radio tracks or suggestions for a playlist |
+| `POST /api/v1/radio/recommendations` | [Rank playable songs](backend/docs/radio-api.md) for playlists, Library, Queue and song radio |
+| `POST /api/v1/catalog/recommendations` | Catalog suggestions for older clients |
 | `GET /api/v1/catalog/recordings/{mbid}/stream` | Play an authorized full recording without adding it |
 | `POST /api/v1/catalog/recordings/{mbid}/save` | Explicitly keep or add the selected recording |
 | `GET /api/v1/search/recordings` | Search local tracks |

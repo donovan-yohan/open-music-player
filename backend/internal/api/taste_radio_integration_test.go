@@ -37,7 +37,8 @@ func TestTasteRadioUsesOnlyThisListenerAndMixUsesLocalAnalysis(t *testing.T) {
 	p := profileOf(t, f, f.account, `{"revision":"none","songs":[{"artist":"Rain","title":"North","weight":70},{"artist":"Glass Piers","title":"Station","weight":100}]}`)
 	check(f.account, "playlist", preferred)
 	check(f.other, "playlist", first)
-	check(f.account, "mix", first)
+	check(f.account, "mix", preferred)
+	check(f.other, "mix", first)
 	if _, err := f.db.ExecContext(ctx, `UPDATE tracks SET genre=CASE WHEN id=$1 THEN 'rock' ELSE 'Deep House' END`, first); err != nil {
 		t.Fatal(err)
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/openmusicplayer/backend/internal/auth"
+	"github.com/openmusicplayer/backend/internal/catalog"
 	"github.com/openmusicplayer/backend/internal/radio"
 	"github.com/openmusicplayer/backend/internal/storage"
 )
@@ -30,13 +31,14 @@ const radioRecommendationsPath = "/api/v1/radio/recommendations"
 type radioCandidateReader interface {
 	RadioCandidates(context.Context, uuid.UUID, radio.Request) ([]radio.Seed, []radio.Candidate, error)
 	CurrentRadioCandidates(context.Context, uuid.UUID, []radio.Match) (map[int64]bool, error)
+	CurrentRadioRecordings(context.Context, uuid.UUID, []radio.Match) (map[string]bool, error)
 }
 
 type radioObjectReader interface {
 	StatObject(context.Context, string) (*storage.ObjectInfo, error)
 }
 
-// RadioHandlers recommends ordinary owned tracks without granting media access.
+// RadioHandlers recommends playable choices without granting media access.
 type RadioHandlers struct {
 	library radioCandidateReader
 	objects radioObjectReader
@@ -48,9 +50,10 @@ func NewRadioHandlers(library radioCandidateReader, objects radioObjectReader) *
 }
 
 type radioRecommendation struct {
-	Track  TrackResponse `json:"track"`
-	Reason radio.Reason  `json:"reason"`
-	BPM    float64       `json:"bpm,omitempty"`
+	Track     *TrackResponse `json:"track,omitempty"`
+	Recording *catalog.Entry `json:"recording,omitempty"`
+	Reason    radio.Reason   `json:"reason"`
+	BPM       float64        `json:"bpm,omitempty"`
 }
 
 type radioResponse struct {
@@ -134,6 +137,10 @@ func (h *RadioHandlers) recommend(w http.ResponseWriter, r *http.Request, finish
 	ctx, cancel := context.WithTimeout(r.Context(), radioRequestTimeout)
 	defer cancel()
 	matches, err := h.readMatches(ctx, user.UserID, request)
+	if request.Context().Sources == "catalog" && errors.Is(err, catalog.ErrUnpublished) {
+		catalogError(w, err)
+		return
+	}
 	if err != nil {
 		writeRadioUnavailable(w)
 		return
@@ -141,9 +148,10 @@ func (h *RadioHandlers) recommend(w http.ResponseWriter, r *http.Request, finish
 	out := radioResponse{AlgorithmVersion: request.Version(), Recommendations: make([]radioRecommendation, 0, len(matches))}
 	for _, match := range matches {
 		c := match.Candidate
-		row := radioRecommendation{Reason: match.Reason, Track: TrackResponse{
-			ID: c.ID, Title: c.Title, Artist: c.Artist, Album: c.Album, DurationMs: c.DurationMs,
-		}}
+		row := radioRecommendation{Reason: match.Reason, Recording: c.Recording}
+		if c.Recording == nil {
+			row.Track = &TrackResponse{ID: c.ID, Title: c.Title, Artist: c.Artist, Album: c.Album, DurationMs: c.DurationMs}
+		}
 		if request.Mode() == radio.Mix {
 			row.BPM = c.Features.BPM
 		}
@@ -174,11 +182,31 @@ func (h *RadioHandlers) currentMatches(ctx context.Context, user uuid.UUID, matc
 	if err != nil || len(checked) == 0 {
 		return checked, err
 	}
-	current, err := h.library.CurrentRadioCandidates(ctx, user, checked)
+	var owned, streams []radio.Match
+	for _, m := range checked {
+		if m.Candidate.Recording != nil {
+			streams = append(streams, m)
+		} else {
+			owned = append(owned, m)
+		}
+	}
+	current, err := h.library.CurrentRadioCandidates(ctx, user, owned)
 	if err != nil {
 		return nil, err
 	}
-	checked = slices.DeleteFunc(checked, func(m radio.Match) bool { return !current[m.Candidate.ID] })
+	var active map[string]bool
+	if len(streams) != 0 {
+		active, err = h.library.CurrentRadioRecordings(ctx, user, streams)
+		if err != nil {
+			return nil, err
+		}
+	}
+	checked = slices.DeleteFunc(checked, func(m radio.Match) bool {
+		if recording := m.Candidate.Recording; recording != nil {
+			return !active[recording.SourceID]
+		}
+		return !current[m.Candidate.ID]
+	})
 	return radio.Rank(checked, limit), ctx.Err()
 }
 
@@ -188,6 +216,10 @@ func (h *RadioHandlers) checkAudio(ctx context.Context, matches []radio.Match) (
 	work, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	present := make([]bool, len(matches))
+	// Independent catalog objects can disappear while Library audio remains
+	// available. Keep successful probes, but surface a real producer outage.
+	partial := slices.ContainsFunc(matches, func(m radio.Match) bool { return m.Candidate.Recording != nil })
+	failures := make([]error, len(matches))
 	var workers sync.WaitGroup
 	n := min(radioProbeWorkers, len(matches))
 	for worker := range n {
@@ -197,8 +229,11 @@ func (h *RadioHandlers) checkAudio(ctx context.Context, matches []radio.Match) (
 				switch {
 				case storage.IsObjectNotFound(err):
 				case err != nil:
-					cancel(err)
-				case info != nil && info.Size > 0:
+					if !partial {
+						cancel(err)
+					}
+					failures[i] = err
+				case info != nil && info.Size > 0 && (matches[i].Candidate.Recording == nil || info.Size == matches[i].Candidate.StreamSize):
 					present[i] = true
 				}
 			}
@@ -214,6 +249,9 @@ func (h *RadioHandlers) checkAudio(ctx context.Context, matches []radio.Match) (
 			confirmed = append(confirmed, match)
 		}
 	}
+	if len(confirmed) == 0 {
+		return nil, errors.Join(failures...)
+	}
 	return confirmed, nil
 }
 
@@ -226,6 +264,7 @@ func decodeRadioRequest(body io.Reader) (radio.Request, error) {
 	}
 	var seeds, excludes []int64
 	limit := radio.DefaultLimit
+	var selection radio.Context
 	var mode radio.Mode
 	var mixBPM float64
 	seen := make(map[string]bool, 5)
@@ -237,6 +276,31 @@ func decodeRadioRequest(body io.Reader) (radio.Request, error) {
 		}
 		seen[name] = true
 		switch name {
+		case "context":
+			if err := d.Decode(&selection.Kind); err != nil || selection.Kind == "" {
+				return radio.Request{}, radio.ErrInvalidRequest
+			}
+		case "playlistId":
+			if err := d.Decode(&selection.PlaylistID); err != nil || selection.PlaylistID <= 0 {
+				return radio.Request{}, radio.ErrInvalidRequest
+			}
+		case "sources":
+			if err := d.Decode(&selection.Sources); err != nil || selection.Sources == "" {
+				return radio.Request{}, radio.ErrInvalidRequest
+			}
+		case "variation":
+			selection.Variation = -1
+			if err := d.Decode(&selection.Variation); err != nil {
+				return radio.Request{}, radio.ErrInvalidRequest
+			}
+		case "seedMbid":
+			if err := d.Decode(&selection.SeedMBID); err != nil || selection.SeedMBID == "" {
+				return radio.Request{}, radio.ErrInvalidRequest
+			}
+		case "excludeMbids":
+			if err := d.Decode(&selection.ExcludeMBIDs); err != nil || selection.ExcludeMBIDs == nil {
+				return radio.Request{}, radio.ErrInvalidRequest
+			}
 		case "mixBpm":
 			if err := d.Decode(&mixBPM); err != nil {
 				return radio.Request{}, radio.ErrInvalidRequest
@@ -268,15 +332,23 @@ func decodeRadioRequest(body io.Reader) (radio.Request, error) {
 	if _, err := d.Token(); !errors.Is(err, io.EOF) {
 		return radio.Request{}, radio.ErrInvalidRequest
 	}
-	if seen["mode"] {
-		r, err := radio.NewModeRequest(seeds, excludes, limit, mode)
-		if err == nil && seen["mixBpm"] {
-			return r.WithMixBPM(mixBPM)
+	var r radio.Request
+	var err error
+	switch {
+	case seen["context"]:
+		if seen["seedTrackIds"] && (seen["playlistId"] || seen["seedMbid"]) {
+			return radio.Request{}, radio.ErrInvalidRequest
 		}
-		return r, err
-	}
-	if seen["mixBpm"] {
+		r, err = radio.NewContextRequest(seeds, excludes, limit, mode, selection)
+	case seen["playlistId"] || seen["sources"] || seen["variation"] || seen["seedMbid"] || seen["excludeMbids"]:
 		return radio.Request{}, radio.ErrInvalidRequest
+	case seen["mode"]:
+		r, err = radio.NewModeRequest(seeds, excludes, limit, mode)
+	default:
+		r, err = radio.NewRequest(seeds, excludes, limit)
 	}
-	return radio.NewRequest(seeds, excludes, limit)
+	if err == nil && seen["mixBpm"] {
+		return r.WithMixBPM(mixBPM)
+	}
+	return r, err
 }

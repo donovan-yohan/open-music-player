@@ -26,19 +26,32 @@ func (h *CatalogHandlers) tastePicks(_ http.ResponseWriter, r *http.Request, use
 	if err != nil {
 		return nil, err
 	}
-	if len(p.Songs) == 0 {
-		return taste.Empty(p.Revision, "none", "no_profile"), nil
-	}
 	now := time.Now().In(h.Location)
 	page, err := h.Repository.TastePicks(ctx, user, p.Revision, h.SimilarArtistAlgorithm, now)
 	if errors.Is(err, catalog.ErrUnpublished) {
 		if len(p.OnlineArtists) > 0 && h.TasteOnline != nil {
 			return h.TasteOnline.Picks(ctx, user, p, now)
 		}
-		if len(p.OnlineArtists) == 0 && h.MetadataIndex != nil {
-			return discovery.IndexTastePicks(ctx, h.Repository, h.MetadataIndex, user, p, now)
+		local, readErr := h.Repository.ListeningTaste(ctx, user)
+		if readErr != nil {
+			return nil, readErr
 		}
-		return taste.Empty(p.Revision, "none", "no_catalog"), nil
+		if local.Revision != p.Revision {
+			return nil, catalog.ErrChanged
+		}
+		if len(local.Songs) == 0 {
+			return taste.Empty(p.Revision, "none", "no_profile"), nil
+		}
+		if len(p.OnlineArtists) == 0 && h.MetadataIndex != nil {
+			page, err = discovery.IndexTastePicks(ctx, h.Repository, h.MetadataIndex, user, local, now)
+		} else {
+			page, err = taste.Empty(p.Revision, "none", "no_catalog"), nil
+		}
+	}
+	// Older clients accept "none" only for no_profile. Issue a page-only ID
+	// for local results before the first import, never an import write token.
+	if page.Revision == taste.NoRevision && page.Status != "no_profile" {
+		page.Revision = uuid.NewString()
 	}
 	return page, err
 }

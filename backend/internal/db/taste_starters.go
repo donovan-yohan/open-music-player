@@ -24,7 +24,7 @@ func (r *CatalogRepository) LibraryStarters(ctx context.Context, user uuid.UUID)
 		return nil, "", fmt.Errorf("begin library starter snapshot: %w", err)
 	}
 	defer tx.Rollback()
-	p, err := readTaste(ctx, tx, user)
+	p, err := readListeningTaste(ctx, tx, user)
 	if err != nil || len(p.Songs) == 0 {
 		return nil, "", err
 	}
@@ -74,11 +74,19 @@ func starterLabel(s string) bool {
 	return len(s) <= 2000 && strings.TrimSpace(s) != "" && !strings.ContainsFunc(s, unicode.IsControl) && !strings.Contains(s, "://")
 }
 
-func (r *CatalogRepository) CurrentTaste(ctx context.Context, user uuid.UUID, revision string) (bool, error) {
-	var current bool
-	err := r.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM taste_profiles WHERE user_id=$1 AND revision=$2 AND (songs IS NOT NULL OR spotify_songs IS NOT NULL))`, user, revision).Scan(&current)
-	if err != nil {
-		return false, fmt.Errorf("recheck taste revision: %w", err)
+func (r *CatalogRepository) CurrentTaste(ctx context.Context, user uuid.UUID, revision string, matches ...radio.Match) (bool, error) {
+	p, err := r.ListeningTaste(ctx, user)
+	if err != nil || p.Revision != revision || len(p.Songs) == 0 {
+		return false, err
 	}
-	return current, nil
+	// Local evidence can disappear during a storage probe without changing
+	// the import revision or removing the suggested track itself.
+	index := p.Index()
+	for _, m := range matches {
+		c := m.Candidate
+		if index.Affinity(c.Artist, c.Title) != c.Features.Preference {
+			return false, nil
+		}
+	}
+	return true, nil
 }

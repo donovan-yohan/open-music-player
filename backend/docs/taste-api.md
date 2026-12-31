@@ -48,9 +48,15 @@ Disabling advances the revision even if the first search has not saved a link ye
 
 The daily store uses a separate `taste-musicbrainz-v1` source per account. A durable claim precedes network access. Failed attempts, cache loss, replacement, unlinking and concurrent clients do not grant another fetch within 24 hours. Explicit artist matching is a separate reviewed action, not a daily fetch. A published catalog always takes precedence. A failed catalog read is not permission to contact a provider.
 
+## One listening profile
+
+For local ranking, SoundQ combines the reviewed imports with the account's most recent 512 play events and 256 favorites. Only currently accessible Library tracks with usable credits, duration and storage information contribute. A favorite or play can introduce an artist. Repeated skips reduce the local signal without adding an artist, deleting an import or treating one skip as a dislike.
+
+For you, Release radar, playlist starters and [contextual radio](radio-api.md) all read this profile. The combined result is never written back to the imports or sent to an artist matcher. Only the reviewed imports supply samples for matching. Withdrawing one service leaves the other and genuine listening intact.
+
 ## Reading picks
 
-`GET /picks` returns `revision`, `source`, `status`, `songs` and `releases`. Both arrays are present even when empty.
+`GET /picks` returns `revision`, `source`, `status`, `songs` and `releases`. Both arrays are present even when empty. Before the first import, local listening can produce a page with a response-only UUID for older clients. Always read the write revision from `/taste/imports`, never from a picks page.
 
 | `source` | `status` | Client behavior |
 | --- | --- | --- |
@@ -74,17 +80,19 @@ Only `index` responses carry `indexAsOf`, the snapshot's original UTC timestamp 
 
 An index page can include `indexRefs`, a map keyed by every recording MBID visible in `songs` and `releases` and no others. The values are opaque [snapshot references](../../docs/recording-sources.md#discover-and-sources). The separate map preserves the strict entry shape on older clients. Pass the matching value as `indexRef` only when the listener opens Sources. Reject an incomplete or malformed map. Without the map, retain the older explicit text search. Do not send either the profile or this map to a provider.
 
-The same preference index breaks ties in catalog recommendations and can seed an empty private playlist. It cannot make a nonmatching track eligible for [Library radio](radio-api.md). The independent [weekly discovery](weekly-api.md) and play-history release policies retain their own inputs and permissions. Their resets do not erase this import.
+The same preference index can suggest a first track for an empty private playlist and fill gaps after stronger playlist or song matches. The independent [weekly discovery](weekly-api.md) and play-history release policies retain their own inputs and permissions. Their resets do not erase this import.
 
 ## Starting a private playlist from the Library
 
-When an empty playlist has no eligible catalog suggestions or the catalog is unpublished, either client can request `GET /starters` without a body or query parameters. This read does not require a catalog, online matching, a playlist ID or previous plays. It returns up to ten owned songs, for example:
+Android and Flutter request the same [playlist recommendations](radio-api.md#context-requests) for empty and populated private playlists. The server uses the listening profile when there are no playlist tracks to match.
+
+Older clients can still request `GET /starters` without a body or query parameters. This read does not require a catalog, online matching, a playlist ID or previous plays. It returns up to ten owned songs, for example:
 
 ```json
 {"tracks":[{"id":12,"title":"Saved Harbor","artist":"Ária"}]}
 ```
 
-No profile or no match returns `{"tracks":[]}`. SoundQ considers up to 256 eligible tracks from the caller's 1,024 highest track IDs. It respects display overrides, blocked artists and negative recording feedback. It ranks by imported preference before checking storage for up to 32 candidates. It rechecks membership, source and profile revisions before returning results. The handler shares Library radio’s four execution slots. Only an explicit **Add** submits a track ID to the existing private-playlist writer.
+No profile or no match returns `{"tracks":[]}`. SoundQ considers up to 256 eligible tracks from the caller's 1,024 highest track IDs. It respects display overrides, blocked artists and negative recording feedback. It ranks by listening preference before checking storage for up to 32 candidates. It rechecks membership, source and profile revisions before returning results. The handler shares Library radio’s four execution slots. Only an explicit **Add** submits a track ID to the existing private-playlist writer.
 
 ## Errors and retry
 

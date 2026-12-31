@@ -31,7 +31,13 @@ func (i Imports) Combined() []Song {
 	if len(i.YouTube) == 0 {
 		return i.Spotify
 	}
-	songs := slices.Concat(i.YouTube, i.Spotify)
+	return MergeSongs(i.YouTube, i.Spotify)
+}
+
+// MergeSongs keeps the strongest evidence per exact credit without changing
+// either input. A local play of a reviewed song is not a second artist sample.
+func MergeSongs(a, b []Song) []Song {
+	songs := slices.Concat(a, b)
 	slices.SortFunc(songs, CompareSongs)
 	seen := make(map[[2]string]bool, len(songs))
 	return slices.DeleteFunc(songs, func(song Song) bool {

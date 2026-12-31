@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -50,7 +51,7 @@ func IndexTastePicks(ctx context.Context, repo *db.CatalogRepository, idx *metad
 	if err != nil {
 		return taste.Picks{}, err
 	}
-	if len(current.OnlineArtists) != 0 {
+	if len(current.OnlineArtists) != 0 || !slices.Equal(p.Songs, current.Songs) {
 		return taste.Picks{}, catalog.ErrChanged
 	}
 	page := current.Index().Rank(current.Revision, "index", now, seeds, hits)
