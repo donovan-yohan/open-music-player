@@ -41,6 +41,7 @@ func (in Recommendation) Valid() bool {
 
 type Seed struct {
 	Record
+	Position  int // original zero-based position, before filtering unlinked tracks
 	BPM       float64
 	Camelot   string
 	Neighbors []string
@@ -74,6 +75,27 @@ type rankedSuggestion struct {
 	artist                                            string
 }
 
+// Connection describes a verified recording relationship. Personal taste,
+// playback permission and UI labels are separate decisions.
+func (s Seed) Connection(row Record) (rank int, affinity int, reason string) {
+	switch index := slices.Index(s.RelatedMBIDs, row.MBID); {
+	case index >= 0:
+		return 5, index + 1, label("Similar to ", s.Title, "Related recording")
+	case intersects(s.Groups(), row.Groups()):
+		reason = "From the same album"
+		if s.AlbumMBID != "" && slices.Contains(row.Groups(), s.AlbumMBID) {
+			reason = label("Also on ", s.Album, reason)
+		}
+		return 4, 0, reason
+	case intersects(row.ArtistMBIDs, s.ArtistMBIDs):
+		return 3, 0, label("More by ", row.Artist, "Same artist")
+	case intersects(row.ArtistMBIDs, s.Neighbors):
+		return 2, 0, label("Related to ", s.Artist, "Related artist")
+	default:
+		return 0, 0, ""
+	}
+}
+
 // Evidence is combined across representative seeds. Distinct recordings may
 // share a work or title. Neither text matching nor a provider name is a vote.
 func rankSuggestions(seeds []Seed, hits []Suggestion) []rankedSuggestion {
@@ -85,32 +107,12 @@ func rankSuggestions(seeds []Seed, hits []Suggestion) []rankedSuggestion {
 			c.artist = row.ArtistMBIDs[0]
 		}
 		for _, s := range seeds {
-			var rank int
-			var reason string
-			index := slices.Index(s.RelatedMBIDs, row.MBID)
-			switch {
-			case index >= 0:
-				// For equally well-covered direct matches, favor upstream
-				// similarity over popularity, even across different artists.
-				if c.affinity == 0 || index+1 < c.affinity {
-					c.affinity = index + 1
-				}
-				rank = 5
-				reason = label("Similar to ", s.Title, "Related recording")
-			case intersects(s.Groups(), row.Groups()):
-				rank = 4
-				reason = "From the same album"
-				if s.AlbumMBID != "" && slices.Contains(row.Groups(), s.AlbumMBID) {
-					reason = label("Also on ", s.Album, reason)
-				}
-			case intersects(row.ArtistMBIDs, s.ArtistMBIDs):
-				rank = 3
-				reason = label("More by ", row.Artist, "Same artist")
-			case intersects(row.ArtistMBIDs, s.Neighbors):
-				rank = 2
-				reason = label("Related to ", s.Artist, "Related artist")
-			default:
+			rank, affinity, reason := s.Connection(row)
+			if rank == 0 {
 				continue
+			}
+			if affinity > 0 && (c.affinity == 0 || affinity < c.affinity) {
+				c.affinity = affinity
 			}
 			c.coverage++
 			if rank > c.strongest {

@@ -47,7 +47,7 @@ func (r *Router) libraryStarters(_ http.ResponseWriter, req *http.Request, user 
 	if len(matches) == 0 {
 		return out, nil
 	}
-	current, err := repo.CurrentTaste(ctx, user, revision)
+	current, err := repo.CurrentTaste(ctx, user, revision, matches...)
 	if err != nil || !current {
 		return out, err
 	}

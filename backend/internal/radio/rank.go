@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+
+	"github.com/openmusicplayer/backend/internal/catalog"
 )
 
 const (
@@ -27,6 +29,9 @@ const (
 	SameArtist    Reason = "same_artist"
 	SimilarVibe   Reason = "similar_vibe"
 	CloseTempo    Reason = "close_tempo"
+	YourTaste     Reason = "your_taste"
+	RelatedSong   Reason = "related_song"
+	NewRelease    Reason = "new_release"
 )
 
 // Vibe contains five unit-interval measurements. A nil *Vibe means unknown.
@@ -37,8 +42,10 @@ type Vibe struct {
 type Features struct {
 	Artist           string
 	Genre            string
-	LocalEnergy      *float64 // analyzed RMS energy, not on the catalog Vibe scale
-	Preference       int      // imported affinity; cannot qualify a seeded radio match
+	LocalEnergy      *float64      // analyzed RMS energy, not on the catalog Vibe scale
+	Preference       int           // listener affinity, never an audio entitlement
+	Connections      [MaxSeeds]int // verified relationships by original seed position
+	RecentRelease    bool
 	VerifiedArtistID uuid.UUID
 	BPM              float64
 	Camelot          string
@@ -48,6 +55,27 @@ type Features struct {
 	Plays            int // non-skipped plays by this listener
 	Skips            int
 	InPlaylist       bool
+	artistSongs      int
+	genreSongs       int
+}
+
+// PlaylistGroup includes songs outside the eight full analysis samples.
+type PlaylistGroup struct {
+	Features Features
+	Songs    int
+}
+
+func (f *Features) ConsiderPlaylist(groups []PlaylistGroup) {
+	f.artistSongs, f.genreSongs = 0, 0
+	genre := mixGenre(f.Genre)
+	for _, group := range groups {
+		if sameArtist(*f, group.Features) {
+			f.artistSongs += group.Songs
+		}
+		if genre != "" && genre == mixGenre(group.Features.Genre) {
+			f.genreSongs += group.Songs
+		}
+	}
 }
 
 type Seed struct {
@@ -60,6 +88,9 @@ type Candidate struct {
 	Title, Artist, Album string
 	DurationMs           int
 	StorageKey           string
+	Recording            *catalog.Entry // only for authorized, unsaved recordings
+	StreamSize           int64
+	RecordingMBID        string // verified identity, also for owned copies
 	MembershipRevision   string
 	SourceRevision       string
 	Features             Features
@@ -68,6 +99,7 @@ type Candidate struct {
 type Match struct {
 	Candidate     Candidate
 	Reason        Reason
+	tier, round   int
 	strength      float64
 	position      int
 	tempoDistance float64
@@ -104,11 +136,23 @@ func MatchCandidates(seeds []Seed, candidates []Candidate) []Match {
 // Rank orders only candidates whose stored audio has been confirmed by the caller.
 func Rank(matches []Match, limit int) []Match {
 	slices.SortFunc(matches, compareMatches)
+	// Only collapse alternate owned copies after storage and membership
+	// checks. A missing preferred object must not hide a playable recording.
+	seen := make(map[string]bool)
+	matches = slices.DeleteFunc(matches, func(m Match) bool {
+		id := m.Candidate.recordingID()
+		if id == "" {
+			return false
+		}
+		duplicate := seen[id]
+		seen[id] = true
+		return duplicate
+	})
 	return matches[:min(len(matches), max(0, min(limit, MaxLimit)))]
 }
 
 func compareMatches(a, b Match) int {
-	if x := cmp.Compare(b.strength, a.strength); x != 0 {
+	if x := cmp.Or(cmp.Compare(b.tier, a.tier), cmp.Compare(a.round, b.round), cmp.Compare(b.strength, a.strength)); x != 0 {
 		return x
 	}
 	if x := cmp.Compare(a.position, b.position); x != 0 {
@@ -117,7 +161,19 @@ func compareMatches(a, b Match) int {
 	if x := cmp.Compare(a.tempoDistance, b.tempoDistance); x != 0 {
 		return x
 	}
-	return cmp.Compare(a.Candidate.ID, b.Candidate.ID)
+	return cmp.Or(cmp.Compare(a.Candidate.ID, b.Candidate.ID), strings.Compare(a.Candidate.recordingID(), b.Candidate.recordingID()))
+}
+
+func (c Candidate) recordingID() string {
+	if c.Recording != nil {
+		return c.Recording.MBID
+	}
+	return c.RecordingMBID
+}
+
+// ArtistPlaceholders is shared by candidate retrieval and the final score.
+func ArtistPlaceholders() []string {
+	return []string{"", "unknown", "unknown artist", "various artists", "[unknown]"}
 }
 
 func sameArtist(a, b Features) bool {
@@ -125,8 +181,7 @@ func sameArtist(a, b Features) bool {
 		return a.VerifiedArtistID == b.VerifiedArtistID
 	}
 	name := strings.TrimSpace(a.Artist)
-	switch strings.ToLower(name) {
-	case "", "unknown", "unknown artist", "various artists", "[unknown]":
+	if slices.Contains(ArtistPlaceholders(), strings.ToLower(name)) {
 		return false
 	}
 	return strings.EqualFold(name, strings.TrimSpace(b.Artist))

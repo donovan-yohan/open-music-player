@@ -377,11 +377,54 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
+  /radio/recommendations:
+    post:
+      tags: [Browse]
+      operationId: recommendRadioSongs
+      summary: Rank playable songs for a playlist, a song or Library listening
+      description: |
+        Returns the ordered page shared by suggestions and autoplay. A playlist
+        takes precedence over personal taste. Mix adds transition compatibility
+        to the same ranking. This read neither grants playback nor saves music.
+        Send a single JSON object of at most 4096 bytes. This schema describes
+        context-radio-v3. See backend/docs/radio-api.md for older clients that
+        omit context and receive only Library tracks.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RadioContext' }
+            examples:
+              playlist:
+                value: { context: playlist, playlistId: 27, mode: playlist, sources: all }
+              personal:
+                value: { context: library, mode: playlist, sources: all, variation: 1 }
+              transition:
+                value: { context: song, seedTrackIds: [42], mode: mix, mixBpm: 125, sources: library }
+      responses:
+        '200':
+          description: Playable choices in order, or an empty list if none qualify.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [algorithmVersion, recommendations]
+                properties:
+                  algorithmVersion: { type: string, enum: [context-radio-v3] }
+                  recommendations:
+                    type: array
+                    maxItems: 10
+                    items: { $ref: '#/components/schemas/RadioChoice' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: 'CATALOG_NOT_PUBLISHED for a catalog-only request without a published catalog.' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
   /catalog/recommendations:
     post:
       tags: [Browse]
       operationId: recommendCatalogSongs
-      summary: Recommend songs for a private playlist or unsaved listening
+      summary: Catalog recommendations for older clients
       description: |
         Read only. Use a playlist ID, one catalog song MBID, or one to eight owned
         track IDs. To refresh, exclude songs already shown. Radio returns only full,
@@ -2332,6 +2375,59 @@ components:
         bitrateKbps: { type: integer, minimum: 1, maximum: 20000 }
         sampleRateHz: { type: integer, minimum: 1, maximum: 768000 }
         bitDepth: { type: integer, minimum: 1, maximum: 64 }
+    RadioContext:
+      type: object
+      additionalProperties: false
+      required: [context, mode, sources]
+      properties:
+        context: { type: string, enum: [playlist, song, library] }
+        mode: { type: string, enum: [playlist, mix], description: 'Song similarity or Mix compatibility, respectively.' }
+        sources: { type: string, enum: [all, library, catalog], description: 'Both, saved tracks only, or authorized unsaved recordings only.' }
+        playlistId: { type: integer, format: int64, minimum: 1 }
+        seedTrackIds: { type: array, maxItems: 8, items: { type: integer, format: int64, minimum: 1 } }
+        seedMbid: { $ref: '#/components/schemas/CatalogId' }
+        mixBpm: { type: number, minimum: 30, maximum: 300 }
+        excludeTrackIds: { type: array, maxItems: 128, items: { type: integer, format: int64, minimum: 1 } }
+        excludeMbids: { type: array, maxItems: 32, items: { $ref: '#/components/schemas/CatalogId' } }
+        limit: { type: integer, minimum: 1, maximum: 10, default: 5 }
+        variation: { type: integer, minimum: 0, maximum: 2147483647, default: 0 }
+      not:
+        required: [mixBpm]
+        properties: { mode: { type: string, enum: [playlist] } }
+      oneOf:
+        - properties: { context: { type: string, enum: [playlist] } }
+          required: [playlistId]
+          not: { anyOf: [{ required: [seedTrackIds] }, { required: [seedMbid] }] }
+        - properties: { context: { type: string, enum: [library] } }
+          not: { anyOf: [{ required: [playlistId] }, { required: [seedMbid] }] }
+        - properties:
+            context: { type: string, enum: [song] }
+            seedTrackIds: { type: array, minItems: 1, items: { type: integer } }
+          not: { required: [playlistId] }
+          oneOf: [{ required: [seedTrackIds] }, { required: [seedMbid] }]
+    RadioChoice:
+      type: object
+      required: [reason]
+      oneOf: [{ required: [track] }, { required: [recording] }]
+      properties:
+        reason: { type: string, enum: [same_artist, related_song, similar_vibe, harmonic_tempo, close_tempo, new_release, your_taste] }
+        bpm: { type: number, minimum: 30, maximum: 300, description: 'Returned for Mix only.' }
+        track:
+          type: object
+          required: [id, title, durationMs]
+          properties:
+            id: { type: integer, format: int64, minimum: 1 }
+            title: { type: string }
+            artist: { type: string }
+            album: { type: string }
+            durationMs: { type: integer, minimum: 1 }
+        recording:
+          allOf:
+            - $ref: '#/components/schemas/CatalogEntry'
+            - type: object
+              required: [sourceId]
+              properties: { kind: { type: string, enum: [song] } }
+              not: { required: [trackId] }
     CatalogEntry:
       type: object
       required: [kind, mbid, title, canSave]

@@ -118,12 +118,16 @@ func artistOnlySeed(id, name string) catalog.Seed {
 func (r *CatalogRepository) TastePicks(ctx context.Context, user uuid.UUID, revision, algorithm string, now time.Time) (taste.Picks, error) {
 	picks := taste.Empty(revision, "catalog", "empty")
 	_, err := r.read(ctx, func(tx *sql.Tx) error {
-		p, err := readTaste(ctx, tx, user)
+		p, err := readListeningTaste(ctx, tx, user)
 		if err != nil {
 			return err
 		}
 		if p.Revision != revision {
 			return catalog.ErrChanged
+		}
+		if len(p.Songs) == 0 {
+			picks = taste.Empty(revision, "none", "no_profile")
+			return nil
 		}
 		index := p.Index()
 		excluded, blocked, err := recommendationFilters(ctx, tx, user)
