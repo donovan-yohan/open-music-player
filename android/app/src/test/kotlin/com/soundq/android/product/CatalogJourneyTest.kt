@@ -951,7 +951,7 @@ class CatalogJourneyTest {
         icon("Song radio"); tap("Play beyond Library")
         see("No full songs available for radio")
         assertEquals("radio", ranks.single().getString("mode"))
-        assertTrue(routes.none { it.endsWith("/stream") })
+        assertTrue(routes.none { it.substringBefore('?').endsWith("/stream") })
         assertTrue(writes.isEmpty()); assertTrue(model.playback.value.queue.isEmpty())
         noPlayableRadio = false
         tap("Play beyond Library")

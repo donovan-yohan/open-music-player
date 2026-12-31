@@ -47,6 +47,8 @@ import soundq.design.generated.SoundQComposeTokens as T
     metadata:(@Composable (QueueRowVisual)->Unit)?=null,
     artwork:@Composable (String)->Unit={SoundQArtworkSlot()},
 ) {
+    // A connecting controller has no selection to anchor yet.
+    if(rows.isEmpty()){Box(modifier);return}
     val order=rows.map {it.occurrence}
     val initialIndex=remember {rows.indexOfFirst {it.current}.coerceAtLeast(0)}
     val list=rememberSoundQThumbnailListState(initialIndex)

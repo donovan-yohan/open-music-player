@@ -35,6 +35,17 @@ class QueueViewportJourneyTest {
         assertEquals(origin,earlier.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top,1f)
     }
 
+    @Test fun anchorsWhenTheFirstQueueArrivesAfterConnection() {
+        var rows by mutableStateOf(emptyList<QueueRowVisual>())
+        compose.setContent {SoundQTheme {
+            Box(Modifier.width(360.dp).height(320.dp)) {
+                SoundQOccurrenceQueue(rows,{}, {_,_->}, {},bounded=true)
+            }
+        }}
+        compose.runOnIdle {rows=List(32){QueueRowVisual("occ-$it","Entry $it","Artist",it==24)}}
+        compose.onNodeWithContentDescription("Reorder Entry 24").assertIsDisplayed()
+    }
+
     @Test fun followsANewlyPlayingTailOnlyWhileWatchingTheEnd() {
         var count by mutableIntStateOf(16)
         compose.setContent {SoundQTheme {
