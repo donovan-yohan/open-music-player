@@ -168,6 +168,10 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
     return _recommendations?.current == true ? _recommendations : null;
   }
 
+  bool _radioExpanded(Playlist playlist) => _hasPlayableTracks
+      ? !identical(_collapsed, playlist)
+      : identical(_radioVisit?.playlist, playlist);
+
   void _showRadio(Playlist playlist, {bool toggle = false}) {
     if (!mounted ||
         _addingRadioTrack != null ||
@@ -175,7 +179,7 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
         !_detailScope.isCurrent) {
       return;
     }
-    if (toggle && _hasPlayableTracks && !identical(_collapsed, playlist)) {
+    if (toggle && _radioExpanded(playlist)) {
       setState(() {
         _collapsed = playlist;
         _radioVisit = null;
@@ -221,9 +225,7 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
     bool open() =>
         mounted &&
         identical(_playlist, playlist) &&
-        (_hasPlayableTracks
-            ? !identical(_collapsed, playlist)
-            : identical(visit?.playlist, playlist)) &&
+        _radioExpanded(playlist) &&
         _radioVisit == visit &&
         page.current &&
         !_isLoading;
@@ -1606,8 +1608,9 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
           playlist.canManage &&
           !playlist.isPublic)
         TextButton.icon(
-            onPressed:
-                _addingRadioTrack == null ? () => _showRadio(playlist) : null,
+            onPressed: _addingRadioTrack == null
+                ? () => _showRadio(playlist, toggle: true)
+                : null,
             icon: Icon(radioOpen() ? Icons.close : Icons.playlist_add),
             label: const Text('Recommended songs')),
     ];

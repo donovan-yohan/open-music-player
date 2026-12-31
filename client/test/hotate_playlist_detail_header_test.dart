@@ -96,6 +96,72 @@ void main() {
     expect(playback.inserts, isEmpty);
   }, variant: _macOS);
 
+  testWidgets('empty playlist recommendations close back to Library Add',
+      (tester) async {
+    final http = await _pump(tester);
+    final button = find.text('Recommended songs');
+    final add = find.byKey(const ValueKey('playlist_empty_add_tracks'));
+    expect(add.hitTestable(), findsOneWidget);
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    expect(add, findsNothing);
+    expect(find.text('Night crossing'), findsOneWidget);
+    expect(http.requests.last.uri.path, '/api/v1/radio/recommendations');
+    final calls = http.requests.length;
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    expect(add.hitTestable(), findsOneWidget);
+    expect(find.text('Night crossing'), findsNothing);
+    expect(http.requests, hasLength(calls));
+  }, variant: _macOS);
+
+  test('a playlist copy cannot carry permission to a different owner or list',
+      () {
+    final detail = Playlist.fromJson({
+      'id': 7,
+      'userId': 2,
+      'name': 'Harbour',
+      'isPublic': false,
+      'canManage': true,
+      'created_at': '2026-01-01T00:00:00Z',
+      'updated_at': '2026-01-01T00:00:00Z',
+    });
+    expect(detail.copyWith(tracks: const []).canManage, isTrue);
+    expect(detail.copyWith(id: 8).canManage, isFalse);
+    expect(detail.copyWith(userId: 3).canManage, isFalse);
+    expect(detail.copyWith(isPublic: true).copyWith(isPublic: false).canManage,
+        isFalse);
+  });
+
+  testWidgets('manual reorder retains the page shared with Queue',
+      (tester) async {
+    final http = await _pump(tester, empty: false);
+    final playback = tester
+        .element(find.byType(PlaylistDetailScreen))
+        .read<PlaybackState>() as _Playback;
+    final play = find.widgetWithText(FilledButton, 'Play');
+    await tester.tap(play);
+    await tester.pumpAndSettle();
+    final page = playback.contexts.single!.recommendations!;
+    final revision = page.revision;
+    await tester.tap(find.byTooltip('Edit mode'));
+    await tester.pumpAndSettle();
+    tester
+        .widget<SliverReorderableList>(find.byType(SliverReorderableList))
+        .onReorderItem!(0, 1);
+    await tester.pumpAndSettle();
+    expect(http.ids, [102, 101]);
+    expect(page.current, isTrue);
+    expect(page.revision, isNot(same(revision)));
+    await tester.tap(find.byTooltip('Done editing'));
+    await tester.pumpAndSettle();
+    expect(find.text('Recommended songs'), findsOneWidget);
+    await tester.tap(play);
+    await tester.pumpAndSettle();
+    expect(playback.contexts.last!.recommendations, same(page));
+    expect(playback.requests.last, ['102', '101']);
+  }, variant: _macOS);
+
   testWidgets('Hiding a suggestion is reversible and confined to this browse',
       (tester) async {
     final http = await _pump(tester, width: 1200, empty: false);
@@ -276,7 +342,7 @@ void main() {
     final http = await _pump(tester, empty: false);
     http.holdMix = Completer<void>();
     await tester.tap(find.byKey(const ValueKey('mix_toggle')));
-    await _waitForPost(tester, http, 3, '/api/v1/playlists/7/auto-mix');
+    await _waitForWrite(tester, http, 3, '/api/v1/playlists/7/auto-mix');
     await replacePlaylist(tester);
     http.holdMix!.complete();
     await tester.pumpAndSettle();
@@ -323,7 +389,7 @@ void main() {
     await tester.pumpAndSettle();
     http.failSmartReorder = Completer<void>();
     await tester.tap(find.byKey(const ValueKey('mix_reorder_button')));
-    await _waitForPost(tester, http, 4, '/api/v1/playlists/7/smart-reorder');
+    await _waitForWrite(tester, http, 4, '/api/v1/playlists/7/smart-reorder');
     await tester.tap(find.byType(PopupMenuButton<String>));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
@@ -355,17 +421,20 @@ void main() {
       tester
           .widget<SliverReorderableList>(find.byType(SliverReorderableList))
           .onReorderItem!(0, 1);
-      await tester.pumpAndSettle();
-      expect(http.requests.last.uri.path, '/api/v1/playlists/7/tracks/reorder');
+      // The invalidated footer animates until both edits settle. Waiting for
+      // all animations here would time out the intentionally held request.
+      await _waitForWrite(tester, http, 4, '/api/v1/playlists/7/tracks/reorder',
+          method: 'PUT');
       if (reorderFirst) expect(http.ids, [102, 101, 104]);
       http.holdAdd!.complete();
-      await tester.pumpAndSettle();
       if (!reorderFirst) {
+        await _pumpUntil(tester,
+            () => find.text('Harbour recording 104').evaluate().isNotEmpty);
         expect(http.ids, [101, 102, 104]);
         expect(find.text('Harbour recording 104'), findsOneWidget);
         http.deferReorder!.complete();
-        await tester.pumpAndSettle();
       }
+      await tester.pumpAndSettle();
       expect(http.ids, [102, 101, 104]);
       expect(http.requests.reversed.elementAt(1).method, 'GET');
       expect(
@@ -432,7 +501,7 @@ void main() {
     final http = await startRadioAdd(tester);
     http.rejectRefresh = Completer<void>();
     http.holdAdd!.complete();
-    await _waitForPost(tester, http, 5, '/api/v1/auth/refresh');
+    await _waitForWrite(tester, http, 5, '/api/v1/auth/refresh');
     expect(http.requests[3].method, 'GET');
     expect(http.requests[3].uri.path, '/api/v1/playlists/7');
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
@@ -797,8 +866,12 @@ void main() {
     expect(tester.getRect(_surface(reorder)).height, greaterThanOrEqualTo(40));
     await tester.tap(reorder);
     await tester.pumpAndSettle();
-    expect(http.requests.last.uri.path, '/api/v1/playlists/7/smart-reorder');
-    expect(jsonDecode(http.requests.last.body), {'regeneratePlan': true});
+    final reorderPost = http.requests.reversed.elementAt(1);
+    expect(reorderPost.uri.path, '/api/v1/playlists/7/smart-reorder');
+    expect(jsonDecode(reorderPost.body), {'regeneratePlan': true});
+    expect(http.requests.last.uri.path, '/api/v1/radio/recommendations');
+    expect(jsonDecode(http.requests.last.body)['playlistId'], 7);
+    expect(playback.contexts.first!.recommendations!.current, isTrue);
     // An order-only response retires the held blended plan, as before.
     expect(find.byKey(const ValueKey('mix_reorder_button')), findsNothing);
     expect(
@@ -829,9 +902,8 @@ void main() {
         findsOneWidget);
     expect(
         tester.widget<SliverAppBar>(find.byType(SliverAppBar)).pinned, isTrue);
-    expect(http.requests, hasLength(4),
-        reason:
-            'only load, recommendations, blend and smart reorder dispatch HTTP');
+    expect(http.requests, hasLength(5),
+        reason: 'smart reorder refreshes recommendations once');
     expect(tester.takeException(), isNull);
   }, variant: _macOS);
 
@@ -1153,18 +1225,25 @@ class _PlaylistDownloads implements LocalAudioArtifactResolver {
 
 Future<void> _waitForRadio(
         WidgetTester tester, PlaylistFixtureHttp http, int count) =>
-    _waitForPost(tester, http, count, '/api/v1/radio/recommendations');
+    _waitForWrite(tester, http, count, '/api/v1/radio/recommendations');
 
-Future<void> _waitForPost(WidgetTester tester, PlaylistFixtureHttp http,
-    int count, String path) async {
+Future<void> _pumpUntil(WidgetTester tester, bool Function() ready) async {
   for (var i = 0; i < 20; i++) {
     await tester.pump(const Duration(milliseconds: 16));
-    if (http.requests.length == count && http.requests.last.body.isNotEmpty) {
-      break;
-    }
+    if (ready()) return;
   }
+  fail('Expected playlist update did not arrive');
+}
+
+Future<void> _waitForWrite(
+    WidgetTester tester, PlaylistFixtureHttp http, int count, String path,
+    {String method = 'POST'}) async {
+  await _pumpUntil(
+      tester,
+      () =>
+          http.requests.length == count && http.requests.last.body.isNotEmpty);
   expect(http.requests, hasLength(count));
-  expect(http.requests.last.method, 'POST');
+  expect(http.requests.last.method, method);
   expect(http.requests.last.uri.path, path);
   expect(http.requests.last.body, isNotEmpty);
 }
