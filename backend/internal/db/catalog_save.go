@@ -19,6 +19,7 @@ func (r *CatalogRepository) Save(ctx context.Context, user uuid.UUID, mbid strin
 	var zero catalog.Receipt
 	owned := choice.SourceID == ""
 	if user == uuid.Nil || !catalog.ValidID(mbid) || choice.PlaylistID < 0 ||
+		(choice.Like && (owned || choice.PlaylistID != 0)) ||
 		(owned && (choice.TrackID <= 0 || choice.PlaylistID == 0)) || (!owned && (choice.TrackID != 0 || !catalog.ValidID(choice.SourceID) || !checked.CanSave || checked.RecordingID != mbid || checked.SourceID != choice.SourceID)) {
 		return zero, catalog.ErrInvalid
 	}
@@ -101,6 +102,16 @@ func (r *CatalogRepository) Save(ctx context.Context, user uuid.UUID, mbid strin
 				return zero, err
 			}
 		}
+	}
+	// Like promotes and marks only this listener's copy. A plain Keep must
+	// never overwrite an existing favorite or change another listener's view.
+	if choice.Like {
+		_, err = tx.ExecContext(ctx, `INSERT INTO track_favorites(user_id,track_id,created_at)
+ VALUES ($1,$2,now()) ON CONFLICT (user_id,track_id) DO NOTHING`, user, receipt.TrackID)
+		if err != nil {
+			return zero, err
+		}
+		receipt.Liked = true
 	}
 	if receipt.PlaylistID != 0 {
 		var existing int64

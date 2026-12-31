@@ -218,10 +218,23 @@ func TestHouseholdRadioFromUnpublishedIndex(t *testing.T) {
 	if len(get(f.account, "catalog")) != 0 {
 		t.Fatal("saved song still offered as unsaved")
 	}
-	f.request(f.other, prefix+"/save", choice, 200, &second)
+	like := map[string]any{"sourceId": id, "like": true}
+	for _, invalid := range []any{false, nil, "true", 1} {
+		f.request(f.other, prefix+"/save", map[string]any{"sourceId": id, "like": invalid}, 400, nil)
+	}
+	f.request(f.other, prefix+"/save", map[string]any{"sourceId": id, "like": true, "playlistId": 1}, 400, nil)
+	f.count(`track_favorites`, 0)
+	f.request(f.other, prefix+"/save", like, 200, &second)
 	if !second.Saved || second.TrackID != first.TrackID {
 		t.Fatalf("second Keep: %+v", second)
 	}
+	var repeat map[string]any
+	f.request(f.other, prefix+"/save", like, 200, &repeat)
+	if repeat["liked"] != true || repeat["saved"] != false {
+		t.Fatalf("idempotent Like: %+v", repeat)
+	}
+	f.count(`track_favorites WHERE user_id=$1 AND track_id=$2`, 1, f.other, first.TrackID)
+	f.count(`track_favorites WHERE user_id=$1`, 0, f.account)
 	f.count(`tracks`, 2)
 	f.count(`user_library`, 4)
 	f.mustExec(`UPDATE radio_media SET touched_at=now()-interval '10 days'`)

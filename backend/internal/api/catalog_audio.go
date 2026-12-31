@@ -71,7 +71,10 @@ func (h *CatalogHandlers) stream(w http.ResponseWriter, r *http.Request, user uu
 
 func (h *CatalogHandlers) save(w http.ResponseWriter, r *http.Request, user uuid.UUID) (any, error) {
 	var in catalog.Save
-	seen, err := catalogBody(w, r, map[string]any{"trackId": &in.TrackID, "sourceId": &in.SourceID, "playlistId": &in.PlaylistID})
+	seen, err := catalogBody(w, r, map[string]any{"trackId": &in.TrackID, "sourceId": &in.SourceID, "playlistId": &in.PlaylistID, "like": &in.Like})
+	if seen["like"] && (!in.Like || !seen["sourceId"] || seen["playlistId"]) {
+		return nil, catalog.ErrInvalid
+	}
 	if err != nil || seen["trackId"] == seen["sourceId"] || (seen["trackId"] && (in.TrackID <= 0 || !seen["playlistId"])) || (seen["playlistId"] && in.PlaylistID <= 0) || (seen["sourceId"] && !catalog.ValidID(in.SourceID)) {
 		return nil, catalog.ErrInvalid
 	}
