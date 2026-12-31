@@ -78,8 +78,14 @@ class RecommendationPage extends ChangeNotifier {
     }
   }
 
+  // Ranking changes do not supersede a pending playlist snapshot.
+  Object _membershipRevision = Object();
+  Object get membershipRevision => _membershipRevision;
+
   void added(Iterable<int> ids) {
     if (!current || playlistId == null) return;
+    // A re-add can supersede a pending removal even if the ID is still here.
+    _membershipRevision = Object();
     final updates = ids.toSet().difference(_members.toSet());
     if (updates.isEmpty) return;
     _members = [..._members, ...updates];
@@ -113,7 +119,7 @@ class RecommendationPage extends ChangeNotifier {
       // Change the epoch, not the handle retained by ordinary playback.
       old._members = ids;
       old._recordings = recordings;
-      old._invalidate();
+      old.playlistChanged();
     }
     recent.add(page);
     if (recent.length > 12) recent.removeAt(0);
@@ -128,8 +134,10 @@ class RecommendationPage extends ChangeNotifier {
     _invalidate();
   }
 
-  void orderChanged() {
-    if (current && playlistId != null) _invalidate();
+  void playlistChanged() {
+    if (!current || playlistId == null) return;
+    _membershipRevision = Object();
+    _invalidate();
   }
 
   void _invalidate() {

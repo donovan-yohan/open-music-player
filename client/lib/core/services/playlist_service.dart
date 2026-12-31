@@ -232,7 +232,7 @@ class PlaylistService {
     }
     // A repeated request can report one occurrence added and another skipped.
     for (final id in added.followedBy(skipped)) {
-      if (id is! int || (requested[id] ?? 0) == 0) {
+      if (id is! int || id <= 0 || (requested[id] ?? 0) == 0) {
         throw const FormatException('Unexpected playlist track');
       }
       requested[id] = requested[id]! - 1;
@@ -240,7 +240,8 @@ class PlaylistService {
     if (result.playlist?.isPublic == true) {
       page?.retirePlaylist();
     } else {
-      page?.added(result.added);
+      // Skips are existing members or repeated IDs in this same Add.
+      page?.added(result.added.followedBy(result.skipped));
     }
     return result;
   }
@@ -256,7 +257,7 @@ class PlaylistService {
     List<int> trackIds,
   ) async {
     final page = _page(playlistId);
-    final revision = page?.revision;
+    final revision = page?.membershipRevision;
     final response = await _api.post<Map<String, dynamic>>(
       '/playlists/$playlistId/tracks/batch-remove',
       data: {'trackIds': trackIds},
@@ -264,7 +265,7 @@ class PlaylistService {
     final updated = Playlist.fromJson(response.data!);
     if (page != null &&
         page.current &&
-        page.revision == revision &&
+        page.membershipRevision == revision &&
         updated.id == playlistId) {
       RecommendationPage.playlist(page.api, updated);
     }
@@ -306,7 +307,7 @@ class PlaylistService {
         },
       ),
     );
-    page?.orderChanged();
+    page?.playlistChanged();
     return SmartReorderResult.fromJson(response.data ?? const {});
   }
 
@@ -323,6 +324,6 @@ class PlaylistService {
         'newPosition': newPosition,
       },
     );
-    page?.orderChanged();
+    page?.playlistChanged();
   }
 }
