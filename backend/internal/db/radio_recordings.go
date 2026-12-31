@@ -23,13 +23,15 @@ const radioUnowned = `e.kind='song' AND mine.id IS NULL AND (e.released_on IS NU
 
 func (r *LibraryRepository) radioRecordings(ctx context.Context, tx *sql.Tx, user uuid.UUID, w radioWindow) ([]radio.Candidate, error) {
 	c := w.request.Context()
-	direct, artists, albums := []string{}, w.hints().artistIDs, []string{}
+	// A nil slice binds SQL NULL, which sorts ahead of TRUE in a DESC
+	// overlap test and crowds album matches out of the limited window.
+	direct, albums, personal := []string{}, []string{}, []string{}
+	artists := append([]string{}, w.hints().artistIDs...)
 	for _, seed := range w.selected {
 		direct = append(direct, seed.RelatedMBIDs...)
 		artists = append(artists, seed.Neighbors...)
 		albums = append(albums, seed.Groups()...)
 	}
-	var personal []string
 	for _, seed := range w.personal {
 		personal = append(personal, seed.ArtistMBIDs...)
 		personal = append(personal, seed.Neighbors...)

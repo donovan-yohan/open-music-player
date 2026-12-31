@@ -84,7 +84,7 @@ The same preference index can suggest a first track for an empty private playlis
 
 ## Starting a private playlist from the Library
 
-Android and Flutter request the same [playlist recommendations](radio-api.md#context-requests) for empty and populated private playlists. The server uses the listening profile when there are no playlist tracks to match.
+Android and Flutter clients that support `context-radio-v3` request the same [playlist recommendations](radio-api.md#context-requests) for empty and populated private playlists. The server uses the listening profile when there are no playlist tracks to match.
 
 Older clients can still request `GET /starters` without a body or query parameters. This read does not require a catalog, online matching, a playlist ID or previous plays. It returns up to ten owned songs, for example:
 

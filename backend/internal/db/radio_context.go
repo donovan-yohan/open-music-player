@@ -77,6 +77,13 @@ func (r *LibraryRepository) RadioCandidates(ctx context.Context, user uuid.UUID,
 	return seeds, candidates, nil
 }
 
+// Removing a song from the Library can leave its playlist position intact.
+// Count and sample the same accessible members used for artist/genre evidence.
+const radioPlaylistMembers = `
+	FROM playlist_tracks p JOIN user_library l ON l.track_id=p.track_id AND l.user_id=$1
+	JOIN tracks t ON t.id=l.track_id AND (t.private_owner_id IS NULL OR t.private_owner_id=$1)
+	WHERE p.playlist_id=$2`
+
 func (w *radioWindow) load(ctx context.Context, tx *sql.Tx, user uuid.UUID, algorithm string) error {
 	if w.request.Mode() == "" {
 		return nil
@@ -87,11 +94,11 @@ func (w *radioWindow) load(ctx context.Context, tx *sql.Tx, user uuid.UUID, algo
 		// A private empty playlist is distinct from a missing/inaccessible one.
 		err := tx.QueryRowContext(ctx, `SELECT ARRAY(
           SELECT track_id FROM (
-            SELECT track_id,row_number() OVER(ORDER BY position DESC,track_id) n, count(*) OVER() total
-            FROM playlist_tracks WHERE playlist_id=$1
+            SELECT p.track_id,row_number() OVER(ORDER BY p.position DESC,p.track_id) n, count(*) OVER() total
+            `+radioPlaylistMembers+`
           ) ordered WHERE total<=$3 OR n IN (SELECT 1+((total-1)*k)/($3-1) FROM generate_series(0,$3-1)k)
           ORDER BY n
-        ) FROM playlists WHERE id=$1 AND user_id=$2 AND NOT is_public`, c.PlaylistID, user, radio.MaxSeeds).Scan(pq.Array(&w.seedIDs))
+        ) FROM playlists WHERE id=$2 AND user_id=$1 AND NOT is_public`, user, c.PlaylistID, radio.MaxSeeds).Scan(pq.Array(&w.seedIDs))
 		if errors.Is(err, sql.ErrNoRows) {
 			return catalog.ErrNotFound
 		}
@@ -164,9 +171,7 @@ func playlistGroups(ctx context.Context, tx *sql.Tx, user uuid.UUID, id int64) (
 	rows, err := tx.QueryContext(ctx, `
 		SELECT COALESCE(t.artist,''), CASE WHEN t.mb_verified THEN t.mb_artist_id END,
 		       COALESCE(t.genre,''), count(*)
-		FROM playlist_tracks p JOIN user_library l ON l.track_id=p.track_id AND l.user_id=$1
-		JOIN tracks t ON t.id=l.track_id AND (t.private_owner_id IS NULL OR t.private_owner_id=$1)
-		WHERE p.playlist_id=$2
+		`+radioPlaylistMembers+`
 		GROUP BY 1,2,3 ORDER BY count(*) DESC,1,2,3 LIMIT $3`, user, id, radio.CandidateLimit)
 	if err != nil {
 		return nil, fmt.Errorf("read playlist groups: %w", err)

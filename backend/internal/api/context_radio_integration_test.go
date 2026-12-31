@@ -103,6 +103,28 @@ func TestContextRadioPlaylistThenProfileWithoutCatalog(t *testing.T) {
 	f.count("play_events", 0)
 }
 
+func TestContextRadioSamplesOnlyCurrentPlaylistMembers(t *testing.T) {
+	f := newCatalogFixture(t, CatalogOptions{})
+	seed := newRadioSeed(t, f.db, t.Context())
+	kept := seed(f.account, "Opening", "Ensemble", "radio/kept", 180000, 0)
+	gone := seed(f.account, "Removed", "Other band", "radio/gone", 180000, 0)
+	playlist := f.playlist(kept, gone)
+	match := seed(f.account, "Second movement", "Ensemble", "radio/match", 180000, 0)
+	seed(f.account, "Wrong album", "Other band", "radio/other", 180000, 0)
+	if err := db.NewLibraryRepository(f.db).RemoveTrackFromLibrary(t.Context(), f.account, gone); err != nil {
+		t.Fatal(err)
+	}
+	f.count("playlist_tracks WHERE playlist_id=$1", 2, playlist)
+	get := contextRadio(t, f, radioPresentAudio{})
+	got := get(f.account, fmt.Sprintf(`{"context":"playlist","playlistId":%d,"mode":"playlist","sources":"library"}`, playlist))
+	if len(got) != 1 || got[0].Track == nil || got[0].Track.ID != match {
+		t.Fatalf("removed member changed playlist recommendations: %+v", got)
+	}
+	if got := get(f.account, fmt.Sprintf(`{"context":"song","seedTrackIds":[%d,%d],"mode":"playlist","sources":"library"}`, kept, gone)); len(got) != 0 {
+		t.Fatalf("explicit inaccessible seed was silently dropped: %+v", got)
+	}
+}
+
 func TestContextRadioPlaylistUsesArtistsOutsideTheAnalysisSample(t *testing.T) {
 	f := newCatalogFixture(t, CatalogOptions{})
 	seed := newRadioSeed(t, f.db, t.Context())
@@ -342,22 +364,43 @@ func TestContextRadioRefreshReachesAnOlderWindow(t *testing.T) {
 	}
 }
 
-func TestContextRadioPlaylistBeatsCatalogPopularityBeforeScoring(t *testing.T) {
-	f := newCatalogFixture(t, CatalogOptions{})
-	artist := uuid.NewString()
-	match := catalogSong(artist, "Deep cut")
-	anchor := f.owned(catalogSong(artist, "In the playlist"))
-	f.mustExec(`UPDATE tracks SET mb_artist_id=$1,artist='Alternate spelling' WHERE id=$2`, artist, anchor)
+func (f *catalogFixture) grantCrowdedRadioWindow(match catalog.Record, metadata ...catalog.Record) {
+	f.t.Helper()
 	rows := []catalog.Record{match}
 	for i := range radio.CandidateLimit {
 		other := catalogSong(uuid.NewString(), fmt.Sprintf("Popular %d", i))
 		other.Artist, other.DurationMS, other.Weight = "Other artist", 2000, 50
 		rows = append(rows, other)
 	}
-	f.importRows(0, 1, rows...)
+	f.importRows(0, 1, append(rows, metadata...)...)
 	for _, rec := range rows {
 		f.grant(rec, false)
 	}
+}
+
+func TestContextRadioAlbumSurvivesMissingArtistIDs(t *testing.T) {
+	f := newCatalogFixture(t, CatalogOptions{})
+	seed := catalogSong(uuid.NewString(), "Overture")
+	seed.ArtistMBIDs, seed.AlbumMBID = nil, uuid.NewString()
+	match := catalogSong(uuid.NewString(), "Interlude")
+	match.Artist, match.AlbumMBID = "Guest", seed.AlbumMBID
+	f.grantCrowdedRadioWindow(match, seed)
+	get := contextRadio(t, f, starterProbe(func(key string) (*storage.ObjectInfo, error) {
+		return &storage.ObjectInfo{Size: int64(len(f.objects.data[key]))}, nil
+	}))
+	got := get(f.account, fmt.Sprintf(`{"context":"playlist","playlistId":%d,"mode":"playlist","sources":"catalog"}`, f.playlist(f.owned(seed))))
+	if len(got) != 1 || got[0].Recording == nil || got[0].Recording.MBID != match.MBID {
+		t.Fatalf("album missing from granted recordings without artist IDs: %+v", got)
+	}
+}
+
+func TestContextRadioPlaylistBeatsCatalogPopularityBeforeScoring(t *testing.T) {
+	f := newCatalogFixture(t, CatalogOptions{})
+	artist := uuid.NewString()
+	match := catalogSong(artist, "Deep cut")
+	anchor := f.owned(catalogSong(artist, "In the playlist"))
+	f.mustExec(`UPDATE tracks SET mb_artist_id=$1,artist='Alternate spelling' WHERE id=$2`, artist, anchor)
+	f.grantCrowdedRadioWindow(match)
 	get := contextRadio(t, f, starterProbe(func(key string) (*storage.ObjectInfo, error) {
 		return &storage.ObjectInfo{Size: int64(len(f.objects.data[key]))}, nil
 	}))
