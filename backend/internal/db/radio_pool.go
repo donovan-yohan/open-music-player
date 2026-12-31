@@ -272,7 +272,7 @@ func (p *RadioPool) storeSong(ctx context.Context, job radioJob, origin radioOri
 }
 
 // Wait for an existing offer, never create work for a caller-chosen MBID.
-// The worker owns its own lifetime: cancelling a skip only cancels this wait.
+// Canceling a skip ends this wait, not the shared preparation.
 func (p *RadioPool) Await(ctx context.Context, user uuid.UUID, mbid, id string) error {
 	if p == nil {
 		return nil

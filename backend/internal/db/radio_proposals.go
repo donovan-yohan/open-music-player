@@ -71,6 +71,7 @@ func (r *LibraryRepository) proposals(ctx context.Context, tx *sql.Tx, user uuid
 		if err != nil {
 			return nil, err
 		}
+		defer rows.Close()
 		var connected []catalog.Record
 		for rows.Next() {
 			var raw []byte
@@ -79,7 +80,6 @@ func (r *LibraryRepository) proposals(ctx context.Context, tx *sql.Tx, user uuid
 				err = json.Unmarshal(raw, &rec)
 			}
 			if err != nil {
-				rows.Close()
 				return nil, err
 			}
 			connected = append(connected, rec)
