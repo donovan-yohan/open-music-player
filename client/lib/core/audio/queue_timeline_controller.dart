@@ -226,12 +226,34 @@ class QueueTimelineController {
       !_engine.hasSignedQueueLease &&
       !_engine.usesNativeBackend;
 
-  /// Transfer a natural stream end only to the exact paused, exhausted Queue
-  /// that lent it the renderer. A plain Exit can never mint this callback.
+  /// Next can return an active radio loan without fabricating a stream end.
+  Object? Function()? captureRadioSkip(
+      MediaItem? item, BorrowedMixPreviewQueue borrowed) {
+    final audio = catalogAudioForItem(item);
+    if (_disposed ||
+        item?.extras?['discoveryRadio'] != true ||
+        audio == null ||
+        !audio.available ||
+        !identical(audio, _currentClip()?.catalogAudio) ||
+        _loopMode != LoopMode.off ||
+        _signedStaging != null ||
+        _engine.hasSignedQueueLease ||
+        _engine.usesNativeBackend) {
+      return null;
+    }
+    return _captureRadioReturn(borrowed);
+  }
+
   Object? Function() captureRadioReturn(
       Object event, BorrowedMixPreviewQueue borrowed) {
-    if (!isCurrentDiscoveryExhaustion(event) ||
-        !_isMixPreviewQueue ||
+    if (!isCurrentDiscoveryExhaustion(event)) return () => null;
+    return _captureRadioReturn(borrowed);
+  }
+
+  /// Transfer only to the exact paused, exhausted Queue that lent the renderer.
+  /// A plain Exit can never mint this callback.
+  Object? Function() _captureRadioReturn(BorrowedMixPreviewQueue borrowed) {
+    if (!_isMixPreviewQueue ||
         !borrowed._replayAtEnd ||
         borrowed._wasPreviewQueue ||
         borrowed._owner != this) {

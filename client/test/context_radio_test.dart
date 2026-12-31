@@ -155,8 +155,49 @@ void main() {
             .map((r) => r.data['mode']),
         ['playlist', 'playlist', 'mix', 'mix']);
   });
-  for (final command in ['pause', 'stop', 'exit', 'replace']) {
-    test('$command during mixed stream return supersedes autoplay', () async {
+  for (final saved in [true, false]) {
+    test('mixed radio skips once to the next rank, saved=$saved', () async {
+      final f = CatalogPlaybackFixture(
+          override: (o) => o.path == '/radio/recommendations'
+              ? jsonReply(ranked([
+                  stream(),
+                  if (saved)
+                    owned(12)
+                  else
+                    {
+                      'reason': 'new_release',
+                      'recording': song(id: nextId, source: nextCopy)
+                    }
+                ]))
+              : null)
+        ..accountId = 'A';
+      addTearDown(f.dispose);
+      final p = f.player
+        ..setDiscoveryRadioSource(f.catalog)
+        ..setEndOfQueueMode(EndOfQueueMode.contextRadio);
+      await p.playQueue([local(7)]);
+      f.advance(60001);
+      await pumpEventQueue();
+      expect(p.currentItem?.id, 'catalog:$songId');
+      final audio = catalogAudioForItem(p.currentItem)!;
+      expect(p.currentItem?.extras?['discoveryRadio'], isTrue);
+      expect(p.canSkipNext, isTrue);
+      await Future.wait([p.skipToNext(), p.skipToNext()]);
+      await pumpEventQueue();
+      expect(audio.available, isFalse);
+      expect(p.currentItem?.id, saved ? '12' : 'catalog:$nextId');
+      expect(p.isPlaying, isTrue);
+      expect(f.streamed, [copyId, if (!saved) nextCopy]);
+      if (!saved) await p.leaveCatalog();
+      expect(p.queue.map((item) => item.id), ['7', if (saved) '12']);
+    });
+  }
+  for (final (command, skip) in [
+    for (final command in ['pause', 'stop', 'exit', 'replace'])
+      for (final skip in [false, true]) (command, skip),
+  ]) {
+    test('$command during mixed stream return supersedes autoplay, skip=$skip',
+        () async {
       final f = CatalogPlaybackFixture(
           override: (o) => o.path == '/radio/recommendations'
               ? jsonReply(ranked([stream(), owned(12)]))
@@ -177,7 +218,8 @@ void main() {
       // The queue publishes its restored row before the catalog loan settles.
       final restored =
           p.currentMediaItemStream.firstWhere((item) => item?.id == '7');
-      f.advance(60001);
+      final advancing = skip ? p.skipToNext() : null;
+      if (!skip) f.advance(60001);
       await restored.timeout(const Duration(seconds: 2));
       expect(audio.available, isTrue);
       await switch (command) {
@@ -186,6 +228,7 @@ void main() {
         'exit' => p.leaveCatalog(),
         _ => p.playTrack(local(21)),
       };
+      await advancing;
       await pumpEventQueue();
       expect(audio.available, isFalse);
       final replaced = command == 'replace';

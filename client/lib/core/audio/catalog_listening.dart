@@ -34,6 +34,10 @@ final class _CatalogBuffer {
   // Only a station started by Queue exhaustion follows the opt-in lifetime.
   final String? queueOwner;
   bool get radio => direct == null;
+  // Mixed pages yield one stream at a time; only streams-only radio owns a spare.
+  bool get mixed => direct != null && page != null && queueOwner != null;
+  bool get stationSong => radio || mixed;
+  bool get canSkip => radio || (mixed && !exhausted && returning == null);
   final _remaining = <CatalogEntry>[];
   final _played = <String>[];
   final _window = RadioWindow();
@@ -202,10 +206,13 @@ extension _CatalogListening on PlaybackState {
     unawaited(returning.catchError((Object _) {}));
   }
 
-  Future<void> _resumeAfterStream(Object event, _CatalogBuffer buffer) async {
+  Future<void> _resumeAfterStream(_CatalogBuffer buffer, {Object? end}) async {
     final loan = _mixPreview;
-    if (loan == null) return;
-    final transfer = _queueController.captureRadioReturn(event, loan.queue);
+    if (loan == null || !loan.ownsIncumbent(_queueController)) return;
+    final transfer = end == null
+        ? _queueController.captureRadioSkip(currentItem, loan.queue)
+        : _queueController.captureRadioReturn(end, loan.queue);
+    if (transfer == null) return;
     final page = buffer.page!;
     final revision = page.revision;
     final result = leaveCatalog();
@@ -578,7 +585,7 @@ extension _CatalogListening on PlaybackState {
               canPark() && loan.ownsIncumbent(_queueController);
           if (!canInstall()) return false;
           if (_persistenceTimer != null) _flushPersistence();
-          final item = catalogMediaItem(audio, radio: buffer.radio);
+          final item = catalogMediaItem(audio, radio: buffer.stationSong);
           final accepted = await _queueController.installCatalogSong(item,
               guard: canInstall, onInstall: (incarnation) {
             intent.opening = null;
@@ -597,7 +604,7 @@ extension _CatalogListening on PlaybackState {
             _mixPreview = loan;
             _playbackContext = PlaybackContext(
                 kind: PlaybackContextKind.search,
-                label: buffer.radio ? 'Discovery radio' : 'Discover');
+                label: buffer.stationSong ? 'Discovery radio' : 'Discover');
             _playbackError = null;
           });
           bool canPlay() =>

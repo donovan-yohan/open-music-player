@@ -1819,6 +1819,73 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(listOf(0, 1, 1), station.streamed.toList())
     }
 
+    private enum class DuringSkip { End, Pause, Seek, Disable }
+    @Test fun contextualSkipJoinsNaturalEnd() = duringSkip(DuringSkip.End)
+    @Test fun contextualSkipYieldsToPause() = duringSkip(DuringSkip.Pause)
+    @Test fun contextualSkipYieldsToSeek() = duringSkip(DuringSkip.Seek)
+    @Test fun contextualSkipYieldsToOptOut() = duringSkip(DuringSkip.Disable)
+
+    private fun duringSkip(action: DuringSkip) = Fixture().use { f ->
+        val station = Station(f)
+        f.app.radioReply = { contextReply("""{"reason":"new_release","recording":${station.entry(0)}},{"reason":"new_release","recording":${station.entry(1)}}""") }
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        val queue = f.libraryQueue()
+        f.finishSong()
+        f.drain("first stream before $action") { f.hw.isPlaying(2) && f.player.isPlaying }
+        val first = requireNotNull(f.graph.catalogNow.value)
+        val release = CountDownLatch(1)
+        station.beforeCheck = { check(release.await(10, TimeUnit.SECONDS)) }
+        try {
+            f.graph.catalogListening!!.skip(first)
+            f.drain("next stream held") { 1 in station.checked }
+            when (action) {
+                DuringSkip.End -> { f.hw.eof(2); f.drain("end joins skip") { f.player.awaitingCatalog } }
+                DuringSkip.Pause -> { f.controller.pause(); f.drain("paused") { !f.player.playWhenReady } }
+                DuringSkip.Seek -> f.player.seekTo(500L)
+                DuringSkip.Disable -> f.chooseEnd(EndOfQueue.Off)
+            }
+        } finally { release.countDown() }
+        if (action == DuringSkip.End) {
+            f.drain("one successor") { f.hw.isPlaying(3) && !f.player.awaitingCatalog }
+        } else {
+            f.drain("$action cancels Next") { f.pendingPreview() == null && f.graph.catalogNow.value?.advancing == false }
+            f.settled()
+            assertEquals(first.occurrence, f.graph.catalogNow.value?.occurrence)
+            assertFalse(f.hw.isPlaying(3))
+        }
+        assertEquals(listOf(0, 1), station.streamed.toList())
+        assertEquals(queue.size, f.player.parkedQueue!!.items.size)
+    }
+
+    @Test fun contextualSkipToStreamFollowsTheSameRankOnce() = Fixture().use { f ->
+        val station = Station(f)
+        f.app.radioReply = { contextReply("""{"reason":"new_release","recording":${station.entry(0)}},{"reason":"new_release","recording":${station.entry(1)}},${ownedRank(17)}""") }
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        val queue = f.libraryQueue()
+        f.finishSong()
+        f.drain("first stream") { f.hw.isPlaying(2) && f.player.isPlaying }
+        val first = requireNotNull(f.graph.catalogNow.value)
+        assertTrue(first.radio)
+        val service = requireNotNull(f.graph.catalogListening)
+        service.skip(first); service.skip(first)
+        f.drain("next stream") { f.hw.isPlaying(3) && f.player.isPlaying }
+        f.settled()
+        val second = requireNotNull(f.graph.catalogNow.value)
+        assertTrue(second.radio)
+        assertSame(first.automaticPage, second.automaticPage)
+        assertEquals(listOf(0, 1), station.streamed.toList())
+        assertEquals(queue.size, f.player.parkedQueue!!.items.size)
+        service.skip(first)
+        assertSame(second, f.graph.catalogNow.value)
+        service.skip(second)
+        f.drain("back to the saved rank") {
+            f.player.isPlaying && f.player.currentMediaItem?.mediaMetadata?.extras?.getLong("trackId") == 17L && f.hw.isPlaying(f.ordinarySlot())
+        }
+        assertEquals(queue.size + 1, f.player.mediaItemCount)
+        assertNull(f.graph.catalogNow.value)
+        assertTrue(f.app.wirePaths.none { it.endsWith("/save") })
+    }
+
     @Test fun contextualNewSelectionBeforeStreamEndPreemptsAutomaticOwnedRank() = Fixture().use { f ->
         val station = Station(f)
         f.app.radioReply = { contextReply("""{"reason":"new_release","recording":${station.entry(0)}},${ownedRank(17)}""") }
