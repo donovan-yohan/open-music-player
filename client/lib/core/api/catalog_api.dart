@@ -590,12 +590,15 @@ final class CatalogApi {
   /// The view and playlist visit admit the tap. Dispatch and readback belong
   /// to this account, the selected copy and the original playlist ID.
   Future<CatalogSave> save(CatalogEntry song,
-      {CatalogPlaylist? target, required bool Function() current}) async {
+      {CatalogPlaylist? target,
+      bool like = false,
+      required bool Function() current}) async {
     bool active() => allows(song);
     final playlistId = target?.playlist.id;
     _check(song.indexRef == null);
     final owned = song.trackId;
     _check(current() &&
+        (!like || (owned == null && target == null)) &&
         (target == null ||
             (identical(target._catalog, this) && target.isCurrent)) &&
         active() &&
@@ -614,6 +617,7 @@ final class CatalogApi {
                 'trackId': owned
               else
                 'sourceId': song.sourceId,
+              if (like) 'like': true,
               if (playlistId != null) 'playlistId': playlistId,
             },
             current: active);
@@ -633,6 +637,7 @@ final class CatalogApi {
       if (receipt case final data?) {
         final actual = _id(data['trackId']);
         if (data['mbid'] != song.mbid ||
+            (like && data['liked'] != true) ||
             data['playlistId'] != playlistId ||
             (playlistId != null && data['playlistId'] is! int) ||
             (owned != null && (actual != owned || data['saved'] != false)) ||
@@ -645,7 +650,9 @@ final class CatalogApi {
       }
       if (id == null) _invalid();
       final saved = song._withCopy(trackId: id);
-      await ownedTrack(saved, current: active);
+      final track = await ownedTrack(saved, current: active);
+      // Membership alone cannot reconcile a lost Like response.
+      if (like && track.isLiked != true) _invalid();
       Playlist? playlist;
       if (playlistId != null) {
         final detail = await _json('/playlists/$playlistId', current: active);

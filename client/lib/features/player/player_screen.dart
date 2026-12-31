@@ -572,7 +572,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
             iconSize: 40,
             onPressed: playback.togglePlayPause,
             icon: Icon(playback.isPlaying ? Icons.pause : Icons.play_arrow)),
-        CatalogTransportActions(item: item, showNext: true),
+        CatalogTransportActions(item: item, showNext: true, showLike: true),
       ]);
     }
     return PlaybackControls(

@@ -434,6 +434,50 @@ void main() {
       expect(wire.requests, hasLength(2));
     });
   }
+  for (final scenario in [
+    'missing',
+    'false',
+    'unliked',
+    'lost',
+    'lost-unliked'
+  ]) {
+    test('Like needs a confirmed favorite without replay: $scenario', () async {
+      final wire = CatalogWire((o) => switch (o.path) {
+            '/catalog/search' => page([song()]),
+            '/catalog/recordings/$songId/save' => scenario.startsWith('lost')
+                ? jsonReply({}, 502)
+                : jsonReply({
+                    'mbid': songId,
+                    'trackId': 16,
+                    'saved': true,
+                    'added': false,
+                    if (scenario != 'missing') 'liked': scenario != 'false',
+                  }),
+            '/catalog/recordings/$songId/sources' =>
+              copies(song(trackId: 16, source: null), []),
+            '/library' =>
+              libraryTrack(16, liked: !scenario.endsWith('unliked')),
+            _ => jsonReply({}, 404)
+          });
+      final api = CatalogApi(wire.api);
+      final entry = (await api.browse(query: 'signal')).results.single;
+      final target = api.privatePlaylist(
+          Playlist.fromJson(playlistDetail()), api.scope, () => true)!;
+      await expectLater(
+          api.save(entry, target: target, like: true, current: () => true),
+          throwsStateError);
+      final result = api.save(entry, like: true, current: () => true);
+      if (scenario == 'lost') {
+        expect((await result).trackId, 16);
+        expect(api.changes.value?.entry.trackId, 16);
+      } else {
+        await expectLater(result, throwsFormatException);
+        expect(api.changes.value, isNull);
+      }
+      expect(wire.requests.where((r) => r.method == 'POST').single.data,
+          {'sourceId': copyId, 'like': true});
+    });
+  }
   test(
       'lost save receipt reconciles exact Library and private playlist, never replays',
       () async {

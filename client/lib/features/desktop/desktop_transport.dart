@@ -183,7 +183,9 @@ class DesktopTransport extends StatelessWidget {
                             child:
                                 Row(mainAxisSize: MainAxisSize.min, children: [
                               if (temporary)
-                                CatalogTransportActions(item: item!)
+                                CatalogTransportActions(
+                                    item: item!,
+                                    showLike: constraints.maxWidth >= 960)
                               else ...[
                                 if (item != null)
                                   SavedSongDiscoveryRadio(
