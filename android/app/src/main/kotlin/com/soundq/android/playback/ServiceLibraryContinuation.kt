@@ -168,10 +168,7 @@ internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
     private var attemptedMode: Long? = null
     private val attemptedOccurrences = mutableSetOf<String>()
     private val withdrawnStandbys = ArrayDeque<Long>()
-    private var promoted = false
     val privateGrantUri: String? get() = attempt?.staged?.standby?.uri
-
-    fun nativePromotionAccepted() { promoted = true }
 
     fun retire() {
         policy.rebase()
@@ -182,14 +179,12 @@ internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
         val kept = staged?.standby?.let { it.revoke() || it.published() } == true
         old.live.set(false)
         old.job?.cancel()
-        if (staged != null) {
-            if (kept) promoted = true else {
-                // A retained queue may gain a new tail, but must not re-offer its withdrawn standby.
-                withdrawnStandbys.remove(staged.track)
-                withdrawnStandbys.addFirst(staged.track)
-                if (withdrawnStandbys.size > 20) withdrawnStandbys.removeLast()
-                staged.standby.release()
-            }
+        if (staged != null && !kept) {
+            // A retained queue may gain a new tail, but must not re-offer its withdrawn standby.
+            withdrawnStandbys.remove(staged.track)
+            withdrawnStandbys.addFirst(staged.track)
+            if (withdrawnStandbys.size > 20) withdrawnStandbys.removeLast()
+            staged.standby.release()
         }
     }
 
@@ -197,7 +192,6 @@ internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
         retire()
         attemptedOccurrences.clear()
         if (!retainsQueue) {
-            promoted = false
             withdrawnStandbys.clear()
             policy.replaceQueue()
         }
@@ -206,7 +200,7 @@ internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
     fun observe(scope: Scope, occurrence: String, track: Long, position: Long, duration: Long) {
         if (!accountCurrent(scope)) { retire(); return }
         if (account?.let { sameAccount(it, scope) } != true) { topologyChanged(false); account = scope }
-        if (!policy.hear(occurrence, track, position, duration) || promoted || attempt != null) return
+        if (!policy.hear(occurrence, track, position, duration) || attempt != null) return
         val mode = modeRevision() ?: return
         if (attemptedMode != mode) { attemptedMode = mode; attemptedOccurrences.clear() }
         if (occurrence in attemptedOccurrences) return

@@ -21,6 +21,8 @@ import com.soundq.android.data.playlists.*
 import com.soundq.android.data.trackdetails.PlayerDetailsCapture
 import com.soundq.android.playback.*
 import com.soundq.android.product.artwork.TrackArtwork
+import com.soundq.android.product.discovery.CatalogRowActions
+import com.soundq.android.product.discovery.rememberCatalogRows
 import com.soundq.android.product.playlists.PlaylistManagementFeedback
 import com.soundq.android.product.playlists.PlaylistMembershipSheet
 import com.soundq.designsystem.*
@@ -40,11 +42,16 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
             visible() && model.graph.playlistDetail.ownsPlayback(capture)
         }
     }
-    key(detail.playlist.id) { SongRadioEntry(model, source, management, null, admit) }
+    val open = key(detail.playlist.id) { rememberSongRadio(model, source, management, null, admit) }
+    if (LocalDensity.current.fontScale >= 1.3f) SoundQIconButton(SoundQIcon.Note, "Song radio", open, outlined = false)
+    else TextButton(open, Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Song radio" }) {
+        Text("Radio", color = SoundQ.colors.primary, style = SoundQ.typography.body)
+    }
 }
 
-@Composable internal fun PlayerRadioEntry(model: ProductViewModel, playback: PlaybackProjection,
-    capture: PlayerDetailsCapture, libraryActions: LibraryPlaylistActions?, visible: () -> Boolean) {
+@Composable internal fun rememberQueueRadio(model: ProductViewModel, playback: PlaybackProjection,
+    capture: PlayerDetailsCapture, libraryActions: LibraryPlaylistActions?, visible: () -> Boolean,
+    onStation: () -> Unit): (() -> Unit)? {
     // Reuse the player's accepted server occurrence, not its ticking clock or a cached Library row.
     val source = remember(capture.scope.epoch, playback.sessionIdentity, playback.sourceQueueIncarnation,
         playback.selectionIncarnation, playback.selectedOccurrence, playback.queueRevision) {
@@ -56,17 +63,21 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
                 ref.account == capture.scope.accountId && ref.id == item.trackId }
         }
         if (serverId(row) != capture.trackId) return@remember null
-        val history = playback.queue.take(index + 1).asReversed().mapNotNull(::serverId)
-        val upcoming = playback.queue.drop(index + 1).mapNotNull(::serverId)
+        // Starting in the full Library doesn't mean the listener picked every song in it.
+        // Keep the playing song, explicit requests and other listening contexts.
+        fun contextId(item: QueueOccurrence) = if (item.wholeLibrary && item.occurrenceId != row.occurrenceId) null else serverId(item)
+        val history = playback.queue.take(index + 1).asReversed().mapNotNull(::contextId)
+        val upcoming = playback.queue.drop(index + 1).mapNotNull(::contextId)
         RadioSource(capture.scope, row.title, SongRadioQuery(history, upcoming), playing = capture.trackId) {
             visible() && capture.valid() && model.playback.value.queueRevision == playback.queueRevision
         }
-    } ?: return
-    SongRadioEntry(model, source, null, libraryActions) { true }
+    } ?: return null
+    return rememberSongRadio(model, source, null, libraryActions, { true }, onStation)
 }
 
-@Composable private fun SongRadioEntry(model: ProductViewModel, source: RadioSource,
-    management: PlaylistManagementActions?, libraryActions: LibraryPlaylistActions?, admit: () -> Boolean) {
+@Composable private fun rememberSongRadio(model: ProductViewModel, source: RadioSource,
+    management: PlaylistManagementActions?, libraryActions: LibraryPlaylistActions?, admit: () -> Boolean,
+    onStation: () -> Unit = {}): () -> Unit {
     val session = model.graph.session
     val revision by session.scopeRevision.collectAsStateWithLifecycle()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -78,35 +89,34 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
         onDispose { lifecycle.removeObserver(observer); close() }
     }
     fun available() = session.remoteCurrent(source.scope) && source.current()
-    val open = {
+    val open: () -> Unit = {
         if (visit == null && available() && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && admit())
             visit = AtomicBoolean(true)
     }
-    if (LocalDensity.current.fontScale >= 1.3f) SoundQIconButton(SoundQIcon.Note, "Song radio", open, outlined = false)
-    else TextButton(open, Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Song radio" }) {
-        Text("Radio", color = SoundQ.colors.primary, style = SoundQ.typography.body)
-    }
-    val active = visit ?: return
-    if (!available()) return
+    val active = visit ?: return open
+    if (!available()) return open
     key(active) {
         val openingAck = remember { model.playlistManagement.value.ack }
-        var mode by remember { mutableStateOf(if (source.playlist == null) SongRadioMode.Mix else SongRadioMode.Playlist) }
+        val catalogRows = rememberCatalogRows(model, source.scope)
+        var mode by remember { mutableStateOf(SongRadioMode.Playlist) }
         var hidden by remember { mutableStateOf(listOf<TrackId>()) }
         var retry by remember { mutableIntStateOf(0) }
         val request = remember(source, mode, retry) { LibraryRowLifetime { active.get() && available() } }
         DisposableEffect(request) { onDispose { request.close() } }
         key(request) {
-            RadioPage(model, source, mode, request, management, libraryActions, hidden, openingAck,
+            RadioPage(model, source, mode, request, management, libraryActions, hidden, openingAck, catalogRows,
                 onHidden = { hidden = it }, reload = { request.close(); mode = it; retry++ },
+                stationStarted = { if (active === visit) { close(); onStation() } },
                 close = { if (active === visit) close() })
         }
     }
+    return open
 }
 
 @Composable private fun RadioPage(model: ProductViewModel, source: RadioSource, mode: SongRadioMode,
     request: LibraryRowLifetime, management: PlaylistManagementActions?, libraryActions: LibraryPlaylistActions?,
-    hidden: List<TrackId>, openingAck: PlaylistAddAck?, onHidden: (List<TrackId>) -> Unit,
-    reload: (SongRadioMode) -> Unit, close: () -> Unit) {
+    hidden: List<TrackId>, openingAck: PlaylistAddAck?, catalogRows: CatalogRowActions, onHidden: (List<TrackId>) -> Unit,
+    reload: (SongRadioMode) -> Unit, stationStarted: () -> Unit, close: () -> Unit) {
     val graph = model.graph
     var results by remember { mutableStateOf<List<RadioRecommendation>?>(null) }
     var failed by remember { mutableStateOf(false) }
@@ -151,14 +161,13 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
             Text("Based on ${source.title}", inset, style = SoundQ.typography.body, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (mode == SongRadioMode.Mix) Text("Within 5% of the tempo. Similar energy and genre come before key.",
                 inset, style = SoundQ.typography.caption, color = SoundQ.colors.muted)
-            val catalogRows = com.soundq.android.product.discovery.rememberCatalogRows(model, source.scope)
-            // The explicit Player action means this song, not its queue history. Owned Mix and
-            // Playlist suggestions retain their existing seed and exclusion policy.
+            DisposableEffect(catalogRows) { onDispose { catalogRows.clear() } }
+            // The explicit catalog action means this song, not its queue history.
             val seed = remember(request) {
                 com.soundq.android.data.discovery.CatalogSeed.Library(source.playing?.let(::listOf) ?: source.query.seeds)
             }
             com.soundq.android.product.discovery.CatalogRadioAction(catalogRows, seed,
-                { request.current() && selected == null && picker == null }, close)
+                { request.current() && selected == null && picker == null }, stationStarted)
             catalogRows.error?.let { com.soundq.android.product.discovery.CatalogNotice(it) }
             if (hidden.isNotEmpty()) SongActionRow("Undo dismissal", {
                 if (request.current()) onHidden(hidden.dropLast(1))
@@ -189,15 +198,9 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
                     graph.library.projectionScope(library)?.epoch == source.scope.epoch && it.isFinite() && it > 0
                 }
                 val tempo = bpm?.let { "${java.math.BigDecimal.valueOf(it).setScale(1, java.math.RoundingMode.HALF_UP).stripTrailingZeros().toPlainString()} BPM" }
-                val reason = when (row.reason) {
-                    RadioReason.SimilarVibe -> "Similar vibe"
-                    RadioReason.HarmonicTempo -> "Similar tempo and key"
-                    RadioReason.SameArtist -> "Same artist"
-                    RadioReason.CloseTempo -> "Close tempo"
-                }
                 val artist = track.artist.ifBlank { "Unknown artist" }
                 val subtitle = if (selection == null && track.album.isNotBlank()) "$artist · ${track.album}" else artist
-                val facts = listOfNotNull(tempo, reason).joinToString(" · ")
+                val facts = listOfNotNull(tempo, row.reason.label).joinToString(" · ")
                 fun select() { if (request.current() && !pending) { selected = if (selection == null) row else null; notice = null } }
                 val target = management?.capture()?.takeIf { it.detail === source.playlist && !it.playlist.draft.isPublic }
                 fun add(to: PlaylistManagementTarget) {

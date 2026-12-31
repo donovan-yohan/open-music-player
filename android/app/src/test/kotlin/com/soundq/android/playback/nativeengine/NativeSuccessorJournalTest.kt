@@ -366,6 +366,51 @@ class NativeSuccessorJournalTest {
         assertTrue(f.grants.containsKey(admitted.localConfiguration!!.uri.toString()))
     }
 
+    @Test fun enablingShuffleKeepsThePendingManualPrefixBeforeContext() =
+        Fixture(authoredSuccessor = false, encoded = true).use { f ->
+            val (a, b, manual) = f.items
+            val rows = listOf(a, manual, b)
+            f.player.setMediaItems(rows)
+            f.player.shuffleModeEnabled = true
+            assertEquals(rows, f.queue())
+            assertEquals(a, f.player.currentMediaItem)
+            assertEquals(manual, f.player.getMediaItemAt(f.player.nextMediaItemIndex))
+            assertEquals(listOf(0, 1, 2), f.player.nativeTraversalForTest())
+        }
+
+    @Test fun restoringShuffleKeepsManualRequestsInOrderFromTheSavedCursor() {
+        for (alreadyEnabled in listOf(false, true))
+            Fixture(authoredSuccessor = false, encoded = true, includePlayNextRow = true).use { f ->
+                val (prior, current, first, second) = f.items
+                val rows = listOf(prior, current, first, second)
+                f.player.shuffleModeEnabled = alreadyEnabled
+                f.player.restoringShuffle(true) { f.player.setMediaItems(rows, 1, 1700L) }
+                f.player.shuffleModeEnabled = true
+                assertEquals(rows, f.queue())
+                assertEquals(current, f.player.currentMediaItem)
+                assertEquals(1700L, f.player.currentPosition)
+                assertEquals(listOf(1, 2, 3, 0), f.player.nativeTraversalForTest())
+            }
+    }
+
+    @Test fun committedAddQueuesBehindThePromotedSongNotBehindTheOldCursor() =
+        Fixture(authoredSuccessor = false, includePlayNextRow = true).use { f ->
+            f.armNatural(); f.hardware.publishNaturalReceipt = false
+            assertTrue(f.hardware.crossNatural())
+            val picks = f.items.drop(2)
+            val transport = ServiceTransportPlayer(f.player) { true }
+            transport.addMediaItems(transport.currentMediaItemIndex + 1, picks)
+            val pending = f.pendingOperations().single()
+            assertFalse(pending.isDone)
+            f.hardware.publishNaturalReceipt = true
+            f.drain("manual batch applied after radio promotion") { pending.isDone && f.accepted.size == 1 }
+            pending.get(1, TimeUnit.SECONDS)
+            val incoming = f.accepted.single().incoming
+            assertEquals(listOf(f.items.first(), incoming) + picks, f.queue())
+            assertEquals(incoming, transport.currentMediaItem)
+            assertEquals(picks.first(), transport.getMediaItemAt(transport.nextMediaItemIndex))
+        }
+
     @Test fun committedPlayNextResolvesAgainstPromotedSelection() = Fixture(authoredSuccessor = false).use { f ->
         f.armNatural(); f.hardware.publishNaturalReceipt = false
         assertTrue(f.hardware.crossNatural())
@@ -384,15 +429,15 @@ class NativeSuccessorJournalTest {
             val (a, rawB, c, rawD) = f.items
             val b = rawB.buildUpon().setMediaMetadata(rawB.mediaMetadata.buildUpon()
                 .setExtras(Bundle(rawB.mediaMetadata.extras!!).apply {
-                    putBoolean("manual", true); putString("origin", "Manual")
+                    putBoolean("manual", true); putString("origin", "Manual"); putBoolean("playNext", true)
                 }).build()).build()
             val d = rawD.buildUpon().setMediaMetadata(rawD.mediaMetadata.buildUpon()
                 .setExtras(Bundle(rawD.mediaMetadata.extras!!).apply { putBoolean("playNext", true) }).build()).build()
             val transport = ServiceTransportPlayer(f.player) { true }
-            transport.setMediaItems(listOf(a, c, b))
-            // For three rows with A selected the permutation swaps C and B,
-            // including the canonical-random-order fallback.
+            transport.setMediaItems(listOf(a, c))
             transport.shuffleModeEnabled = true
+            // Put B first in traversal without moving physical C.
+            transport.addMediaItem(2, b)
             f.setEndOfQueue(EndOfQueue.SimilarTrackRadio)
             f.hardware.incomingReady = true
             f.startTail()
@@ -781,6 +826,31 @@ class NativeSuccessorJournalTest {
         assertEquals(listOf(f.items[0].mediaId), f.completed)
         assertEquals(f.items, f.queue())
     }
+
+    @Test fun radioWaitsForTheOutgoingDecoderBeforeSpendingItsTailAttempt() =
+        Fixture(authoredSuccessor = false, encoded = true).use { f ->
+            f.setEndOfQueue(EndOfQueue.SimilarTrackRadio)
+            f.insertManual()
+            f.armOrdinaryNext()
+            val firstArm = f.hardware.naturalArm
+            f.hardware.heldUnloadDeck = 0
+            try {
+                assertTrue(f.hardware.crossNatural())
+                f.drain("manual song playing while the previous decoder is still assigned") {
+                    f.player.currentMediaItem == f.items[2] && f.player.isPlaying && f.hardware.unassignPending() == 0
+                }
+                f.hardware.advance(1, DURATION - 10_000)
+                f.drain("tail clock advanced into the radio window") { f.player.currentPosition == DURATION - 10_000 }
+                assertNull(f.player.captureNaturalSuccessorOwner())
+            } finally { f.hardware.heldUnloadDeck = -1 }
+            f.drain("tail eligible once the outgoing slot drains") { f.player.captureNaturalSuccessorOwner() != null }
+            val permit = f.captureNaturalOwner()
+            assertTrue(f.stageNatural(permit))
+            f.drain("radio armed on the released slot") { f.hardware.naturalArm > firstArm && f.readyNatural(permit) != null }
+            assertEquals(listOf(f.items[0], f.items[2]), f.queue())
+            assertEquals(listOf(0, 2, 1).map { f.items[it].mediaId }, f.acquired)
+            assertTrue(f.player.isPlaying)
+        }
 
     @Test fun ordinaryNextKeepsEnteredAcquisitionAcrossEof() = Fixture(encoded = true).use { f ->
         f.useDefaultAdvance()

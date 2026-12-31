@@ -53,6 +53,14 @@ class ShuffleTraversalJourneyTest {
                 assertNotEquals(first,second)
                 assertEquals(3,controller.nextMediaItemIndex)
                 assertEquals(canonical,(0 until controller.mediaItemCount).map{controller.getMediaItemAt(it).mediaId}.filter{it!=first&&it!=second})
+                controller.shuffleModeEnabled=false
+            }
+            await {!controller.shuffleModeEnabled}
+            instrumentation.runOnMainSync {controller.shuffleModeEnabled=true}
+            await {controller.shuffleModeEnabled}
+            instrumentation.runOnMainSync {
+                assertEquals(selected,controller.currentMediaItem?.mediaId)
+                assertEquals(3,controller.nextMediaItemIndex)
                 controller.seekToNextMediaItem()
             }
             await {controller.currentMediaItem?.mediaId==first}

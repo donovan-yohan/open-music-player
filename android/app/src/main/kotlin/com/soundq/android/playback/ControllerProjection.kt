@@ -17,7 +17,7 @@ import kotlinx.serialization.json.Json
 import java.util.concurrent.Executor
 
 @kotlinx.serialization.Serializable data class QueueOccurrence(val occurrenceId:String,val trackId:Long,val title:String,val artist:String,val manual:Boolean,val durationMs:Long=0,val origin:QueueOrigin=if(manual)QueueOrigin.Manual else QueueOrigin.Context,val ref:PlaybackRef?=null,
-    val radioReason:String?=null)
+    val radioReason:String?=null,val wholeLibrary:Boolean=false)
 enum class PlaybackSource {Queue,Arrangement,SavedMix,DiscoveryPreview}
 internal const val CLOCK_APPEND_REQUEST="clockAppendRequest"
 internal const val CLOCK_APPEND_PUBLICATION="clockAppendPublication"
@@ -180,7 +180,8 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
                 val item=c.getMediaItemAt(i)
                 val extras=item.requestMetadata.extras
                 item.mediaId==tracks[i].id.value.toString() && extras?.getString("expectedEpoch")==epoch &&
-                    !extras.getBoolean("manual") && !extras.getBoolean("localOnly")
+                    !extras.getBoolean("manual") && !extras.getBoolean("localOnly") &&
+                    extras.getBoolean("wholeLibrary")==capture.wholeLibrary
             }
             if(same)graph.catalogListening?.keepMaskedLibrarySelection(capture.selected,tracks)
             return same
@@ -193,7 +194,8 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
                 continue
             }
             val track=tracks.getOrNull(index++) ?: return false
-            if(row.origin!=QueueOrigin.Context || row.trackId!=track.id.value || row.title!=track.title ||
+            if(row.origin!=QueueOrigin.Context || row.wholeLibrary!=capture.wholeLibrary ||
+                row.trackId!=track.id.value || row.title!=track.title ||
                 row.artist!=track.artist || row.durationMs!=track.durationMs)return false
         }
         if(index!=tracks.size || p.queue[capture.selected].occurrenceId!=p.selectedOccurrence)return false
@@ -243,16 +245,18 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
         }, wireValid = { contextIntent == revision && wireValid() }, artwork = artwork)
     }
     fun playContext(tracks:List<Track>,index:Int,localOnly:Boolean=false,valid:(()->Boolean)?=null,
-                    delivery:CompletableDeferred<Unit>?=null,expectedEpoch:Long?=null,selection:(()->Boolean)?=null) {
+                    delivery:CompletableDeferred<Unit>?=null,expectedEpoch:Long?=null,selection:(()->Boolean)?=null,
+                    wholeLibrary:Boolean=false) {
         var asynchronous=false
         try {
             contextIntent++;contextError=null
             val c=controller ?: return
             if(valid?.invoke()==false)return
             if(index !in tracks.indices || !QueuePolicy.acceptsContext(tracks.size)){refuseContext(QueuePolicy.CONTEXT_LIMIT_MESSAGE);return}
-            if(tracks.size>QueuePolicy.MAX_CONTEXT_TRACKS){asynchronous=startLargeContext(tracks,index,localOnly,valid ?: {true},delivery,selection);return}
+            if(tracks.size>QueuePolicy.MAX_CONTEXT_TRACKS){asynchronous=startLargeContext(tracks,index,localOnly,valid ?: {true},delivery,selection,wholeLibrary);return}
             val extras=Bundle().apply {
                 putBoolean("localOnly",localOnly)
+                if(wholeLibrary)putBoolean("wholeLibrary",true)
                 expectedEpoch?.let {putString("expectedEpoch",it.toString())}
             }
             c.setMediaItems(tracks.map {MediaItem.Builder().setMediaId(it.id.value.toString()).setRequestMetadata(MediaItem.RequestMetadata.Builder().setExtras(extras).build()).build()},index,0)
@@ -260,7 +264,7 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
         }finally {if(!asynchronous)delivery?.complete(Unit)}
     }
     private fun startLargeContext(tracks:List<Track>,index:Int,localOnly:Boolean,valid:()->Boolean,
-                                  delivery:CompletableDeferred<Unit>?,readSelection:(()->Boolean)?):Boolean {
+                                  delivery:CompletableDeferred<Unit>?,readSelection:(()->Boolean)?,wholeLibrary:Boolean):Boolean {
         val c=controller ?: return false
         val graph=(appContext as com.soundq.android.SoundQApplication).graph
         val scope=graph.session.capture() ?: return false
@@ -279,7 +283,7 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
             try {
                 check(graph.contextStarts.current(capture))
                 val saved=QueueSnapshot(graph.endpoint.identity,scope.accountId,frozen.map {track->
-                    SavedOccurrence(java.util.UUID.randomUUID().toString(),track.id.value,track.title,track.artist,false,localOnly,track.durationMs)
+                    SavedOccurrence(java.util.UUID.randomUUID().toString(),track.id.value,track.title,track.artist,false,localOnly,track.durationMs,wholeLibrary=wholeLibrary)
                 },index,0)
                 graph.contextStarts.stage(capture,saved)
                 if(!handler.post {
@@ -700,7 +704,8 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
                 val reason=extras?.getString("radioReason").takeIf {origin==QueueOrigin.Continuation && !manual}
                 QueueOccurrence(m.mediaId,extras?.getLong("trackId") ?: 0,m.mediaMetadata.title?.toString().orEmpty(),m.mediaMetadata.artist?.toString().orEmpty(),
                     manual,extras?.getLong("durationMs") ?: 0,origin,PlaybackRef.read(extras?.getString("playbackRef")),
-                    RadioReason.entries.firstOrNull {it.wire==reason && it.supports(null)}?.wire)
+                    RadioReason.entries.firstOrNull {it.wire==reason && it.supports(SongRadioMode.Playlist)}?.wire,
+                    wholeLibrary=origin==QueueOrigin.Context && !manual && extras?.getBoolean("wholeLibrary")==true)
             }
             projectedRevision=queueRevision
         }

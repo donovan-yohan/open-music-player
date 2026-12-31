@@ -55,6 +55,7 @@ class SongRadioJourneyTest {
         val server = ProductTransportFixture.server
         val fallback = server.dispatcher
         val queries = CopyOnWriteArrayList<String>()
+        val catalogSeeds = CopyOnWriteArrayList<String>()
         val writes = CopyOnWriteArrayList<String>()
         val added = AtomicBoolean(false)
         val cover = art()
@@ -86,6 +87,14 @@ class SongRadioJourneyTest {
                         writes += request.body!!.utf8()
                         added.set(true)
                         return reply("""{"playlist":${summary()},"added":[3],"skipped":[]}""")
+                    }
+                    "/api/v1/catalog/recommendations" -> {
+                        val body = JSONObject(request.body!!.utf8())
+                        check(request.method == "POST" && body.getString("mode") == "radio")
+                        catalogSeeds += body.getJSONArray("seedTrackIds").toString()
+                        return MockResponse.Builder().code(404).addHeader("Content-Type", "application/json")
+                            .addHeader("X-SoundQ-Sources", "recordings")
+                            .body("""{"code":"CATALOG_NOT_PUBLISHED","message":"catalog not published"}""").build()
                     }
                     "/api/v1/radio/recommendations" -> {
                         check(request.method == "POST" && request.headers["Authorization"] == "Bearer synthetic-fixture-access")
@@ -164,12 +173,27 @@ class SongRadioJourneyTest {
             val compact = hasText("Morning light") and hasClickAction() and !hasAnyDescendant(hasContentDescription("More for Morning light"))
             compose.onNode(compact).performClick()
             compose.onNodeWithText("Now playing").assertIsDisplayed()
-            compose.onNode(hasContentDescription("Song radio") and hasAnyAncestor(hasTestTag("player-window"))).assertIsDisplayed().performClick()
+            val player = hasAnyAncestor(hasTestTag("player-window"))
+            compose.onNode(hasContentDescription("Song radio") and player).assertDoesNotExist()
+            capture("player")
+            compose.onNode(hasContentDescription("Open listening queue") and player).assertIsDisplayed().performClick()
+            compose.onNode(hasText("Radio after queue") and isToggleable()).assertIsDisplayed().assertIsOff()
+            compose.onNodeWithContentDescription("Queue actions").performClick()
+            compose.onNodeWithText("Browse similar songs").assertIsDisplayed().performClick()
             waitText("Based on Morning light")
-            waitText("123 BPM · Close tempo")
-            assertEquals("mix:[2]", queries.last())
+            waitText("Over water")
+            assertEquals("playlist:[2]", queries.last())
             val paused = model.playback.value
             capture("live")
+            assertTrue(catalogSeeds.isEmpty())
+            click("Play beyond Library")
+            waitText("Radio beyond your Library isn’t available")
+            compose.onNodeWithText("Play beyond Library").assertDoesNotExist()
+            compose.onNodeWithText("Could not load music").assertDoesNotExist()
+            assertEquals(listOf("[2]"), catalogSeeds.toList())
+            assertEquals(paused.queue, model.playback.value.queue)
+            assertFalse(model.playback.value.isPlaying)
+            capture("unavailable")
             click("Over water")
             click("Add to playlist")
             waitText("Create new playlist")
@@ -186,11 +210,34 @@ class SongRadioJourneyTest {
             assertFalse(queued.isPlaying)
             assertEquals(listOf(2L, 4L, 1L, 3L), queued.queue.map { it.trackId })
             assertTrue(queued.queue[1].manual)
-            compose.runOnIdle { model.controller.next() }
+            compose.onNodeWithText("Play beyond Library").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Close Song radio").performClick()
+            compose.onNodeWithText("Queued by you").assertIsDisplayed()
+            compose.onNode(hasContentDescription("Play") and hasAnyAncestor(isDialog())).performClick()
+            compose.waitUntil(10000) { model.playback.value.let { it.isPlaying && it.selectedOccurrence == paused.selectedOccurrence } }
+            compose.onNodeWithContentDescription("Queue actions").performClick()
+            compose.onNodeWithText("Browse similar songs").performClick()
+            waitText("Based on Morning light")
+            compose.waitUntil(22000) { model.playback.value.let {
+                it.isPlaying && it.positionMs > 0 && it.selectedOccurrence == queued.queue[1].occurrenceId
+            } }
             waitText("Based on Over water")
+            waitText("Sixth street")
+            assertEquals("playlist:[4,2]", queries.last())
+            compose.onNodeWithText("Mix").performClick()
             waitText("126 BPM · Close tempo")
             assertEquals("mix:[4,2]", queries.last())
+            assertEquals(listOf("[2]"), catalogSeeds.toList())
+            compose.onNodeWithContentDescription("Close Song radio").performClick()
+            compose.onNode(hasContentDescription("Pause") and hasAnyAncestor(isDialog())).performClick()
+            compose.waitUntil(10000) { !model.playback.value.isPlaying }
+            assertEquals(queued.queue[1].occurrenceId, model.playback.value.selectedOccurrence)
+            compose.onNodeWithText("Queued by you").assertIsDisplayed()
+            capture("manual")
             assertEquals(1, writes.size)
+            compose.onNodeWithContentDescription("Queue actions").performClick()
+            compose.onNodeWithText("Browse similar songs").performClick()
+            waitText("Based on Over water")
             graph.session.retire()
             compose.waitUntil(10000) { compose.onAllNodesWithText("Based on Over water").fetchSemanticsNodes().isEmpty() }
         } catch (error: Throwable) {

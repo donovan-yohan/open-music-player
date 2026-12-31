@@ -447,7 +447,8 @@ class ProductViewModel internal constructor(app:Application,
                 }
                 if(!intent())return@launch
                 controller.playContext(rows,index,valid={consumer.isActive&&graph.library.ownsPlayback(capture)},
-                    delivery=delivery,expectedEpoch=capture.scope.epoch,selection=intent.selection)
+                    delivery=delivery,expectedEpoch=capture.scope.epoch,selection=intent.selection,
+                    wholeLibrary=capture.wholeLibrary)
                 if(!delivery.isCompleted) {
                     request.current=graph.contextStarts.captureDelivery()
                     delivery.await()

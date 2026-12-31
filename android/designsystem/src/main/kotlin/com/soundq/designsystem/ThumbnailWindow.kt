@@ -10,7 +10,8 @@ import androidx.compose.runtime.*
  * No behind window: reversal retires abandoned speculative compositions normally.
  */
 @OptIn(ExperimentalFoundationApi::class)
-@Composable fun rememberSoundQThumbnailListState():LazyListState = rememberLazyListState(
+@Composable fun rememberSoundQThumbnailListState(initialIndex:Int=0):LazyListState = rememberLazyListState(
+    initialFirstVisibleItemIndex=initialIndex,
     cacheWindow=remember {LazyLayoutCacheWindow(aheadFraction=1f,behindFraction=0f)})
 
 /** Only image consumers observe demand; row actions, geometry and scroll ownership are unchanged. */

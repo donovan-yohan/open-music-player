@@ -420,7 +420,8 @@ internal class NativeCallbackPlayer(
     internal fun captureNaturalSuccessorOwner(): NaturalSuccessorOwner? {
         val outgoing = selected() ?: return null
         val grant = activeGrant ?: return null
-        if (released || arrangement != null || preview != null || previewPreparation != null || previewQueueTransient ||
+        // Radio gets one request per occurrence. Wait for the previous decoder to release its slot before spending it.
+        if (released || retiringSuccessors != 0 || arrangement != null || preview != null || previewPreparation != null || previewQueueTransient ||
             !selectedLoaded || playback != Player.STATE_READY || !intent || !acknowledgedPlaying || seekAwaitingObservation() || cueReserved || naturalCommands != null ||
             repeat != Player.REPEAT_MODE_OFF || NativeCallbackTraversal.next(activeOrder(), index, repeat, true) != null ||
             grant.device != null || grant.localOnly || grant.originalOnly || !assignmentCurrent() || !graph.session.remoteCurrent(grant.scope) ||
@@ -432,7 +433,7 @@ internal class NativeCallbackPlayer(
      * [admissionCurrent] must be nonblocking/thread-safe and fence the captured mode/deadline.
      * The spare stays hidden until an exact renderer-owned natural handoff. */
     internal fun stageNaturalSuccessor(capture: NaturalSuccessorOwner, item: MediaItem, admissionCurrent: () -> Boolean): Boolean {
-        if (capture != captureNaturalSuccessorOwner() || successor != null || successorJob != null || retiringSuccessors != 0 || !admissionCurrent()) return false
+        if (capture != captureNaturalSuccessorOwner() || successor != null || successorJob != null || !admissionCurrent()) return false
         val uri = item.localConfiguration?.uri?.takeIf { it.scheme == "soundq" }?.toString() ?: return false
         val grant = grants[uri] ?: return false
         val outgoing = activeGrant ?: return false
@@ -2066,7 +2067,7 @@ internal class NativeCallbackPlayer(
         position = next.getOrNull(index)?.let { bounded(it, if (startPositionMs == C.TIME_UNSET) 0 else startPositionMs) } ?: 0
         queueVersion=graph.session.version()
         queueScope = next.firstOrNull()?.localConfiguration?.uri?.toString()?.let { grants[it]?.takeIf {g->g.device==null}?.scope }
-        order = if (restoredShuffle == true) NativeCallbackTraversal.permutation(next.size, index, random) else next.indices.toList()
+        order = traversalFor(next, index, restoredShuffle == true)
         modeRestored = restoredShuffle != null && restoredShuffle != shuffle
         durations.keys.retainAll(next.map { it.mediaId }.toSet())
         playback = Player.STATE_IDLE
@@ -2584,7 +2585,7 @@ internal class NativeCallbackPlayer(
         retireSelection(keepPark = true, replay = replay)
         if (sources != null) {
             items = sources; index = 0; position = 0
-            order = if (shuffle) NativeCallbackTraversal.permutation(items.size, index, random) else items.indices.toList()
+            order = traversalFor(items, index)
             durations.keys.retainAll(items.map { it.mediaId }.toSet())
         }
         playback = Player.STATE_IDLE
@@ -2636,7 +2637,7 @@ internal class NativeCallbackPlayer(
         cancelSuccessor()
         if (shuffle != shuffleModeEnabled) {
             shuffle = shuffleModeEnabled
-            if (!modeRestored) order = if (shuffle) NativeCallbackTraversal.permutation(items.size, index, random) else items.indices.toList()
+            if (!modeRestored) order = traversalFor(items, index)
         }
         modeRestored = false
         return done()
@@ -2675,6 +2676,7 @@ internal class NativeCallbackPlayer(
 
     override fun handleAddMediaItems(insertionIndex: Int, mediaItems: List<MediaItem>): ListenableFuture<*> {
         val playNext = mediaItems.isNotEmpty() && mediaItems.all { it.mediaMetadata.extras?.getBoolean("playNext") == true }
+        val manual = mediaItems.isNotEmpty() && mediaItems.all { it.mediaMetadata.extras?.getBoolean("manual") == true }
         return admitNaturalCommand(NaturalCommand.Edit) { replay ->
             // Adding while a preview is paused returns to the queue. The controller's index counted only the preview.
             val leavingPreview = preview != null && !intent && mediaItems.isNotEmpty()
@@ -2683,29 +2685,36 @@ internal class NativeCallbackPlayer(
             // Publishing before the insert would drop the new row's grant as unused.
             if (leavingPreview) finishDiscoveryPreview(publish = false)
             val at = if (playNext && (replay != null || leavingPreview)) (index + 1).coerceAtMost(items.size)
-                else if (leavingPreview) QueuePolicy.manualInsert(items.map { it.mediaMetadata.extras?.getBoolean("manual") == true }, index)
+                else if (leavingPreview || (replay != null && manual))
+                    QueuePolicy.manualInsert(items.map { it.mediaMetadata.extras?.getBoolean("manual") == true }, index)
                 else insertionIndex
             val prioritizePlayNext = playNext && (replay == null || retainedSuccessor?.let {
                 it.natural === replay.preparation && it.deck == ordinaryDeck && it.identity == ordinaryIdentity
             } == true)
-            applyAddMediaItems(at, mediaItems, replay, prioritizePlayNext)
+            applyAddMediaItems(at, mediaItems, replay, prioritizePlayNext, manual)
         }
     }
 
     private fun applyAddMediaItems(insertionIndex: Int, mediaItems: List<MediaItem>, replay: NaturalCommands?,
-        prioritizePlayNext: Boolean = false): ListenableFuture<*> {
+        prioritizePlayNext: Boolean, manual: Boolean): ListenableFuture<*> {
         if (preview != null || mediaItems.isEmpty()) return done()
         val next = items.toMutableList().apply { addAll(insertionIndex, mediaItems) }
         val nextOrder = NativeCallbackTraversal.insert(order, insertionIndex, mediaItems.size, index,
-            mediaItems.all { it.mediaMetadata.extras?.getBoolean("manual") == true },
+            manual,
             mediaItems.all { it.mediaMetadata.extras?.getString("origin") == "Continuation" },
             items.indices.filter { items[it].mediaMetadata.extras?.getBoolean("manual") == true }.toSet(), shuffle,
             prioritizePlayNext = prioritizePlayNext)
         return mutate(next, nextOrder, 0, replay)
     }
+    private fun traversalFor(rows: List<MediaItem>, current: Int, shuffled: Boolean = shuffle): List<Int> {
+        if (!shuffled) return rows.indices.toList()
+        return NativeCallbackTraversal.permutation(rows.size, current, random) {
+            rows[it].mediaMetadata.extras?.getBoolean("manual") == true
+        }
+    }
     private fun rebuilt(next: List<MediaItem>, fallback: Int): List<Int> {
         val selected = next.indexOfFirst { it.mediaId == selected()?.mediaId }.takeIf { it >= 0 } ?: fallback
-        return if (shuffle) NativeCallbackTraversal.permutation(next.size, selected, random) else next.indices.toList()
+        return traversalFor(next, selected)
     }
     override fun clearSessionQueue() {
         // Preserve ordinary removal (including preview cancellation) unless replay owns the queue.

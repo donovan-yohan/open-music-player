@@ -8,10 +8,23 @@ import com.soundq.android.playback.AcceptedArrangement
 import com.soundq.android.playback.QueueOccurrence
 import com.soundq.android.playback.QueueOrigin
 
-internal fun QueueOccurrence.radioCaption(): String? = if (origin != QueueOrigin.Continuation || manual) null else when (radioReason) {
-    RadioReason.HarmonicTempo.wire -> "Radio continuation · Similar tempo and key"
-    RadioReason.SameArtist.wire -> "Radio continuation · Same artist"
-    else -> null
+internal fun QueueOccurrence.queueCaption(): String? = when (origin) {
+    QueueOrigin.Manual -> if (manual) "Queued by you" else null
+    QueueOrigin.Context -> null
+    QueueOrigin.Continuation -> if (manual) null else radioCaption() ?: "Autoplay"
+}
+
+internal val RadioReason.label: String get() = when (this) {
+    RadioReason.HarmonicTempo -> "Similar tempo and key"
+    RadioReason.SameArtist -> "Same artist"
+    RadioReason.SimilarVibe -> "Similar vibe"
+    RadioReason.CloseTempo -> "Close tempo"
+}
+
+internal fun QueueOccurrence.radioCaption(): String? {
+    if (origin != QueueOrigin.Continuation || manual) return null
+    val reason = RadioReason.entries.firstOrNull { it.wire == radioReason } ?: return null
+    return "Radio continuation · ${reason.label}"
 }
 
 /** Draft display timing is independent from accepted audible intervals and seek authority. */
@@ -29,7 +42,7 @@ internal fun arrangementQueueRows(presentation:ChronologicalTimeline,accepted:Ac
     return presentation.clips.map {clip->
         val source=sources[clip.occurrence]
         val audible=installed[clip.occurrence]?.takeIf {it.track==clip.track}
-        // The default List is chronological even for ordinary playback. Only its unedited view of
+        // The arrangement list is chronological even for ordinary playback. Only its unedited view of
         // the exact live occurrence can reuse the caption, never a draft edit or an audition.
         val caption=if(ordinaryQueue && accepted==null && presentation.shown===presentation.base && source!=null) {
             source.radioCaption()?.takeIf {

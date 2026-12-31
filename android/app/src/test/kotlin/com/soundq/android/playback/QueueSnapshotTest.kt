@@ -2,6 +2,19 @@ package com.soundq.android.playback
 import org.junit.Assert.*
 import org.junit.Test
 class QueueSnapshotTest {
+    @Test fun onlyOrdinaryLibraryContextCanReenterRadioAfterRestore() {
+        val row=SavedOccurrence("context",7,"Song","Fixture",false,wholeLibrary=true)
+        val saved=QueueSnapshot("https://fixture.test/api/v1","A",listOf(row),0,2400)
+        fun read(raw:String)=QueueSnapshot.decode(raw,saved.endpoint,saved.account)
+        val raw=saved.encode()
+        assertEquals(saved,read(raw))
+        val flag=",\"wholeLibrary\":true"
+        assertFalse(read(raw.replace(flag,""))!!.items.single().wholeLibrary)
+        assertNull(read(raw.replace(flag,",\"wholeLibrary\":\"true\"")))
+        assertNull(read(raw.replace("\"Context\"","\"Continuation\"")))
+        assertNull(read(raw.replace("\"Context\"","\"Manual\"").replace("\"manual\":false","\"manual\":true")))
+    }
+
     @Test fun deviceOnlyOccurrenceIntentSurvivesPausedPersistenceWithoutChangingLegacyRows() {
         val raw="""{"version":1,"endpoint":"https://fixture.test/api/v1","account":"A","selected":0,"position":17,"items":[{"occurrence":"device","track":7,"title":"Device","artist":"Fixture","manual":false,"localOnly":true}]}"""
         val saved=QueueSnapshot.decode(raw,"https://fixture.test/api/v1","A")!!

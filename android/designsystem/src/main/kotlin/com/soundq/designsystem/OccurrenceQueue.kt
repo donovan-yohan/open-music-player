@@ -47,8 +47,11 @@ import soundq.design.generated.SoundQComposeTokens as T
     metadata:(@Composable (QueueRowVisual)->Unit)?=null,
     artwork:@Composable (String)->Unit={SoundQArtworkSlot()},
 ) {
+    // A connecting controller has no selection to anchor yet.
+    if(rows.isEmpty()){Box(modifier);return}
     val order=rows.map {it.occurrence}
-    val list=rememberSoundQThumbnailListState()
+    val initialIndex=remember {rows.indexOfFirst {it.current}.coerceAtLeast(0)}
+    val list=rememberSoundQThumbnailListState(initialIndex)
     val density=LocalDensity.current
     val motion=SoundQ.motion.queue
     val edge=with(density){T.MOTION_QUEUE_EDGE_ZONE.toPx()}
@@ -91,6 +94,19 @@ import soundq.design.generated.SoundQComposeTokens as T
     DisposableEffect(active,gestureState) {
         gestureState.cancelGesture=if(active!=null)({cancel()}) else null
         onDispose {gestureState.cancelGesture=null}
+    }
+    // Follow a newly playing append at the visible end, not a listener browsing the list.
+    val playingTail=rows.lastOrNull()?.takeIf {it.current}?.occurrence
+    var previousTail by remember {mutableStateOf<String?>(null)}
+    LaunchedEffect(playingTail) {
+        val previous=previousTail
+        previousTail=playingTail
+        if(previous!=null&&playingTail!=null&&order.getOrNull(order.lastIndex-1)==previous&&
+            active==null&&focusAfter==null&&menu==null&&!list.isScrollInProgress) {
+            val info=list.layoutInfo
+            if(info.visibleItemsInfo.any {it.key==previous&&it.offset+it.size<=info.viewportEndOffset})
+                list.scrollToItem(order.lastIndex)
+        }
     }
     LaunchedEffect(order,focusAfter) {
         val intent=focusAfter ?: return@LaunchedEffect

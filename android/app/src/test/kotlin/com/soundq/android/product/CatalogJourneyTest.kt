@@ -68,6 +68,7 @@ class CatalogJourneyTest {
     @Volatile private var threeSongs = false
     @Volatile private var startEmpty = false
     @Volatile private var unpublished = false
+    @Volatile private var noPlayableRadio = false
     @Volatile private var personal = false
     @Volatile private var noAlbums = false
     @Volatile private var holdSaveReceipt: CountDownLatch? = null
@@ -191,7 +192,7 @@ class CatalogJourneyTest {
                         .body("""{"algorithmVersion":"$version","recommendations":[$mix]}""").build()
                 }
                 "/catalog/recommendations" -> {
-                    if (unpublished) return MockResponse.Builder().code(404).build()
+                    if (unpublished) return unpublishedIndex()
                     val body = JSONObject(request.body!!.utf8()); ranks += body
                     val omitted = body.optJSONArray("excludeMbids")?.toString().orEmpty()
                     val songs = when {
@@ -200,6 +201,7 @@ class CatalogJourneyTest {
                             thirdId to thirdSong)
                             .filterNot { it.first in omitted }.take(2).joinToString(",") { it.second }
                         body.getString("mode") == "playlist" -> if (SONG in omitted) "" else ENTRY.replace("Same artist", "More by Ária")
+                        noPlayableRadio -> ""
                         threeSongs && radioId in omitted && thirdId !in omitted -> thirdSong
                         radioId in omitted -> ""
                         SONG in omitted -> radioSong
@@ -228,6 +230,16 @@ class CatalogJourneyTest {
     }
     private fun tap(text: String) = ui.onNode(hasText(text) and hasClickAction()).assertIsDisplayed().performClick()
     private fun icon(name: String) = ui.onNodeWithContentDescription(name).assertIsDisplayed().performClick()
+    private fun openListeningQueue() {
+        val player = hasAnyAncestor(hasTestTag("player-window"))
+        ui.onNode(hasContentDescription("Song radio") and player).assertDoesNotExist()
+        ui.onNode(hasContentDescription("Open listening queue") and player).assertIsDisplayed().performClick()
+        see("Listening queue")
+    }
+    private fun browseQueueRadio() {
+        openListeningQueue()
+        icon("Queue actions"); tap("Browse similar songs")
+    }
     private fun search(text: String) { ui.onNodeWithContentDescription("Music search query").performTextReplacement(text) }
     private fun capture(name: String, dialog: Boolean = false) {
         val dir = System.getenv("SOUNDQ_CATALOG_CAPTURE") ?: return
@@ -901,7 +913,76 @@ class CatalogJourneyTest {
     }
 
     @Test fun unavailableStationKeepsLibrarySuccessorUntilExplicitRetryPlays() = failedStation(stream = false)
+    @Test fun unrelated404KeepsLibrarySuccessorAndAllowsRetry() = failedStation(stream = false, status = 404)
     @Test fun unavailableStationStreamKeepsLibrarySuccessorUntilExplicitRetryPlays() = failedStation(stream = true)
+
+    @Test fun queueRadioSetsTheSameEndOfQueueChoiceWithoutChangingPlayback() = withApp {
+        val preferences = app.graph.listeningPreferences
+        preferences.load()
+        tap("Playlists"); see("Field notes"); tap("Field notes"); see("Member 9"); tap("Member 9")
+        waitFor("ordinary playback with a successor") {
+            model.playback.value.let { it.isPlaying && it.title == "Member 9" && it.queue.size == 2 }
+        }
+        val original = model.playback.value
+        val choice = preferences.state.value
+        ui.onNode(hasClickAction() and hasAnyDescendant(hasTestTag("compact-title")), useUnmergedTree = true).performClick()
+        see("Now playing"); openListeningQueue()
+        val radio = ui.onNode(hasText("Radio after queue") and isToggleable())
+        radio.assertIsDisplayed().assertIsOff()
+        assertEquals(choice, preferences.state.value)
+        radio.performClick()
+        waitFor("accepted Library radio") { preferences.state.value.mode == EndOfQueue.SimilarTrackRadio }
+        radio.assertIsOn()
+        icon("Close Queue"); see("Now playing"); openListeningQueue()
+        radio.assertIsOn().performClick()
+        waitFor("radio turned off") { preferences.state.value.mode == EndOfQueue.Off }
+        radio.assertIsOff()
+        preferences.load()
+        assertEquals(EndOfQueue.Off, preferences.state.value.mode)
+        assertEquals(original.queue, model.playback.value.queue)
+        assertEquals(original.selectedOccurrence, model.playback.value.selectedOccurrence)
+        assertTrue(model.playback.value.isPlaying)
+        assertTrue(libraryRanks.isEmpty()); assertTrue(ranks.isEmpty()); assertTrue(writes.isEmpty())
+    }
+
+    @Test fun publishedCatalogWithoutPlayableSongsKeepsRadioRetryable() = withApp {
+        noPlayableRadio = true
+        tap("Playlists"); see("Field notes"); tap("Field notes"); see("Member 9")
+        icon("Song radio"); tap("Play beyond Library")
+        see("No full songs available for radio")
+        assertEquals("radio", ranks.single().getString("mode"))
+        assertTrue(routes.none { it.substringBefore('?').endsWith("/stream") })
+        assertTrue(writes.isEmpty()); assertTrue(model.playback.value.queue.isEmpty())
+        noPlayableRadio = false
+        tap("Play beyond Library")
+        waitFor("explicit retry plays the available copy") { model.playback.value.let { it.isPlaying && it.title == "Beacon · Live" } }
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test fun unpublishedRadioLeavesTheQueueAndLibrarySuggestionsAlone() = withApp {
+        unpublished = true
+        tap("Playlists"); see("Field notes"); tap("Field notes"); see("Member 7"); tap("Member 7")
+        waitFor("playing the selected song") { model.playback.value.let { it.isPlaying && it.title == "Member 7" } }
+        val before = model.playback.value
+        ui.onNode(hasClickAction() and hasAnyDescendant(hasTestTag("compact-title")), useUnmergedTree = true).performClick()
+        see("Now playing")
+        browseQueueRadio()
+        see("Based on Member 7"); tap("Play beyond Library")
+        waitFor("catalog result") { ui.onAllNodes(hasText("Could not load music") or
+            hasText("Radio beyond your Library isn’t available")).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithText("Could not load music").assertDoesNotExist()
+        see("Radio beyond your Library isn’t available")
+        ui.onNodeWithText("Play beyond Library").assertDoesNotExist()
+        tap("Playlist")
+        waitFor("Library suggestions still work") { libraryRanks.any { it.optString("mode") == "playlist" } }
+        see("Radio beyond your Library isn’t available")
+        ui.onNodeWithText("Play beyond Library").assertDoesNotExist()
+        assertEquals(1, routes.count { it.endsWith("/catalog/recommendations") })
+        assertTrue(writes.isEmpty())
+        assertEquals(before.queue, model.playback.value.queue)
+        assertEquals(before.selectedOccurrence, model.playback.value.selectedOccurrence)
+        assertTrue(model.playback.value.isPlaying)
+    }
 
     private class HeldCut(private val hw: ProjectionPreviewHardware) : NativeCallbackCalls by hw {
         private var from = 0L
@@ -948,7 +1029,7 @@ class CatalogJourneyTest {
         }
     }
 
-    private fun libraryStandby(stream: Boolean? = null): Pair<NativeCallbackPlayer.NaturalSuccessorOwner, NativeCallbackPlayer.NaturalSuccessorReady> {
+    private fun libraryStandby(stream: Boolean? = null, status: Int = 503): Pair<NativeCallbackPlayer.NaturalSuccessorOwner, NativeCallbackPlayer.NaturalSuccessorReady> {
         val preferences = app.graph.listeningPreferences
         preferences.load()
         assertTrue(preferences.setMode(preferences.capture()!!, EndOfQueue.SimilarTrackRadio) { true })
@@ -956,10 +1037,10 @@ class CatalogJourneyTest {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 if (request.target == "/api/v1/radio/recommendations" && libraryRanks.isEmpty()) {
                     val body = JSONObject(request.body!!.utf8()); libraryRanks += body
-                    check(!body.has("mode"))
+                    val version = if (body.has("mode")) "owned-radio-${body.getString("mode")}-v2" else "owned-radio-v1"
                     val row = """{"track":{"id":3,"title":"Next","artist":"Fixture","durationMs":6000},"reason":"same_artist"}"""
                     return MockResponse.Builder().addHeader("Content-Type", "application/json").addHeader("Cache-Control", "private, no-store")
-                        .body("""{"algorithmVersion":"owned-radio-v1","recommendations":[$row]}""").build()
+                        .body("""{"algorithmVersion":"$version","recommendations":[$row]}""").build()
                 }
                 if (stream == null && request.target == "/api/v1/catalog/recommendations") {
                     ranks += JSONObject(request.body!!.utf8())
@@ -967,7 +1048,8 @@ class CatalogJourneyTest {
                 }
                 if (stream != null && request.target == "/api/v1/catalog/recommendations" && ranks.isEmpty()) {
                     ranks += JSONObject(request.body!!.utf8())
-                    return if (stream) catalogJSON(catalogPage(ENTRY)) else MockResponse.Builder().code(503).build()
+                    return if (stream) catalogJSON(catalogPage(ENTRY)) else MockResponse.Builder().code(status)
+                        .addHeader("Content-Type", "application/json").body("""{"code":"NOT_FOUND"}""").build()
                 }
                 if (stream == true && request.url.encodedPath == "/api/v1/catalog/recordings/$SONG/stream" && ranks.size == 1)
                     return MockResponse.Builder().code(503).build()
@@ -983,6 +1065,7 @@ class CatalogJourneyTest {
         }
         val standby = checkNotNull(player.preparedNaturalSuccessor(tail))
         assertEquals(3L, standby.item.mediaMetadata.extras!!.getLong("trackId"))
+        assertEquals("playlist", libraryRanks.single().optString("mode"))
         return tail to standby
     }
 
@@ -1070,12 +1153,12 @@ class CatalogJourneyTest {
         assertFalse(2 in app.hardware.played)
     }
 
-    private fun failedStation(stream: Boolean) = withApp {
-        val (tail, standby) = libraryStandby(stream)
+    private fun failedStation(stream: Boolean, status: Int = 503) = withApp {
+        val (tail, standby) = libraryStandby(stream, status)
         val original = model.playback.value
         ui.onNode(hasClickAction() and hasAnyDescendant(hasTestTag("compact-title")), useUnmergedTree = true).assertIsDisplayed().performClick()
         see("Now playing")
-        ui.onNode(hasContentDescription("Song radio") and hasAnyAncestor(isDialog())).assertIsDisplayed().performClick()
+        browseQueueRadio()
         see("Based on Member 7"); tap("Play beyond Library")
         see(if (stream) "No full songs available for radio" else "Could not load music")
         assertEquals("[7]", ranks.single().getJSONArray("seedTrackIds").toString())
@@ -1102,10 +1185,10 @@ class CatalogJourneyTest {
         assertEquals(listOf(9L, 7L), original.queue.map { it.trackId })
         ui.onNode(hasClickAction() and hasAnyDescendant(hasTestTag("compact-title")), useUnmergedTree = true).assertIsDisplayed().performClick()
         see("Now playing")
-        ui.onNode(hasContentDescription("Song radio") and hasAnyAncestor(isDialog())).assertIsDisplayed().performClick()
+        browseQueueRadio()
         see("Based on Member 7"); see("Play beyond Library"); capture("saved-seed", dialog = true)
-        waitFor("existing owned mix uses both queue seeds") { libraryRanks.any { it.optString("mode") == "mix" } }
-        assertEquals("[7,9]", libraryRanks.single { it.optString("mode") == "mix" }.getJSONArray("seedTrackIds").toString())
+        waitFor("browsing uses both queue seeds") { libraryRanks.any { it.getJSONArray("seedTrackIds").toString() == "[7,9]" } }
+        assertEquals("playlist", libraryRanks.single { it.getJSONArray("seedTrackIds").toString() == "[7,9]" }.optString("mode"))
         assertTrue(ranks.isEmpty()); assertTrue(writes.isEmpty()); assertEquals(choice, preferences.state.value)
         tap("Play beyond Library")
         waitFor("unsaved radio now owns playback") { model.playback.value.title == "Beacon · Live" && app.hardware.previewLoads.size == 2 }

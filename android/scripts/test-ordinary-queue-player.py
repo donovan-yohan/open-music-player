@@ -17,7 +17,7 @@ def block(source,marker):
     return source[start:end]
 
 methods='\n'.join(block(native,m).replace('override fun','fun') for m in [
-    '    private fun mutate(', '    private fun applyAddMediaItems(', '    private fun rebuilt(',
+    '    private fun mutate(', '    private fun applyAddMediaItems(', '    private fun traversalFor(', '    private fun rebuilt(',
     '    private fun applyRemoveMediaItems(', '    private fun applyMoveMediaItems(', '    private fun applySetMediaItems('])
 commands='\n'.join(block(controller,m) for m in ['    fun enqueue(', '    fun select(', '    fun moveTo(', '    fun remove(', '    fun clear('])
 undo=service[service.index('            val saved=undo ?:'):service.index('\n        private fun folder(')].rsplit('\n        }',1)[0]
@@ -63,7 +63,8 @@ class NativeBoundary {
  fun retireSelection(replay:NaturalCommands?=null){check(replay==null);retirements++;selectedLoaded=false;pending=null}
  fun clearQueue(replay:NaturalCommands?){retireSelection(replay);items=emptyList();order=emptyList();index=0;position=0;intent=false}
  fun applyPrepare(replay:NaturalCommands?){check(replay==null&&!intent){"Paused mutation must not manufacture Play"}}
- fun handleAddMediaItems(i:Int,v:List<MediaItem>)=applyAddMediaItems(i,v,null)
+ fun handleAddMediaItems(i:Int,v:List<MediaItem>)=applyAddMediaItems(i,v,null,
+   prioritizePlayNext=false,manual=v.all { it.mediaMetadata.extras?.getBoolean("manual")==true })
  fun handleRemoveMediaItems(f:Int,t:Int)=applyRemoveMediaItems(f,t,null)
  fun handleMoveMediaItems(f:Int,t:Int,n:Int)=applyMoveMediaItems(f,t,n,null)
  fun handleSetMediaItems(v:List<MediaItem>,i:Int,p:Long)=applySetMediaItems(v,i,p,null)
@@ -156,11 +157,12 @@ with tempfile.TemporaryDirectory(prefix='ordinary-queue-',dir=os.environ['TMPDIR
  # Run the same JUnit methods as the ordinary Gradle test, not a parallel assertion list.
  tests=(R/'app/src/test/kotlin/com/soundq/android/product/QueueClearCaptureTest.kt').read_text()
  (d/'ClearTest.kt').write_text(tests.replace('import org.junit.Assert.*','').replace('import org.junit.Test','').replace('@Test ','')+'\nfun main(){QueueClearCaptureTest().apply{cancelDoesNotIssueAnyCommandAndConfirmedAbaClearsOnce();ticksAreNotQueueChangesButAbaReorderAndSelectionAre();accountServiceQueueSourceDisposalAndConnectionChangesRefuse()};println("PASS production clear capture regression methods")}\nfun assertTrue(v:Boolean){check(v)}\nfun assertFalse(v:Boolean){check(!v)}\nfun assertEquals(a:Any?,b:Any?){check(a==b){"$a != $b"}}\n')
- compiler=Path.home()/'.gradle/caches/modules-2/files-2.1'
+ compiler=Path(os.environ.get('GRADLE_USER_HOME',Path.home()/'.gradle'))/'caches/modules-2/files-2.1'
  def jar(group,name,version):return next((compiler/group/name/version).glob('*/*.jar'))
- std=jar('org.jetbrains.kotlin','kotlin-stdlib','2.3.21')
- cp=[jar('org.jetbrains.kotlin','kotlin-compiler-embeddable','2.3.21'),std,jar('org.jetbrains.kotlin','kotlin-script-runtime','2.3.21'),next((compiler/'org.jetbrains.kotlin/kotlin-reflect').glob('*/*/*.jar')),next((compiler/'org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm').glob('*/*/*.jar')),jar('org.jetbrains','annotations','23.0.0')]
+ std=jar('org.jetbrains.kotlin','kotlin-stdlib','2.4.21')
+ cp=[jar('org.jetbrains.kotlin','kotlin-compiler-embeddable','2.4.21'),std,jar('org.jetbrains.kotlin','kotlin-script-runtime','2.4.21'),next((compiler/'org.jetbrains.kotlin/kotlin-reflect').glob('*/*/*.jar')),next((compiler/'org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm').glob('*/*/*.jar')),jar('org.jetbrains','annotations','23.0.0')]
  java=str(Path(os.environ['JAVA_HOME'])/'bin/java')
- subprocess.run([java,'-XX:ActiveProcessorCount=1','-Xmx512m','-cp',':'.join(map(str,cp)),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-classpath',str(std),'-d',str(d/'classes'),*map(str,d.glob('*.kt')),str(P/'playback/nativeengine/NativeCallbackTraversal.kt'),str(P/'playback/QueuePolicy.kt')],check=True)
+ classpath=os.pathsep.join(map(str,[std,jar('org.jetbrains.kotlinx','kotlinx-serialization-core-jvm','1.12.0')]))
+ subprocess.run([java,'-XX:ActiveProcessorCount=1','-Xmx512m','-cp',':'.join(map(str,cp)),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-classpath',classpath,'-d',str(d/'classes'),*map(str,d.glob('*.kt')),str(P/'playback/nativeengine/NativeCallbackTraversal.kt'),str(P/'playback/QueuePolicy.kt')],check=True)
  for name in ['com.soundq.android.playback.nativeengine.ProbeKt','com.soundq.android.product.ClearTestKt','ordinaryreturn.ReturnKt']:
-  subprocess.run([java,'-XX:ActiveProcessorCount=1','-cp',str(d/'classes')+':'+str(std),name],check=True)
+  subprocess.run([java,'-XX:ActiveProcessorCount=1','-cp',str(d/'classes')+os.pathsep+classpath,name],check=True)

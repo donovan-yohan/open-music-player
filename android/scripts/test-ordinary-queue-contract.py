@@ -21,8 +21,9 @@ class OrdinaryQueueContract(unittest.TestCase):
         self.assertNotIn('manageQueue(', source)
         self.assertNotIn('graph.imports', source)
 
-    def test_controller_clear_uses_the_existing_player_command_only(self):
-        self.assertIn('fun clear(){retireScratch();controller?.clearMediaItems()}', CONTROLLER.read_text())
+    def test_controller_clear_retires_pending_context_before_clearing_the_player(self):
+        clear = next(line.strip() for line in CONTROLLER.read_text().splitlines() if line.strip().startswith('fun clear()'))
+        self.assertEqual(clear, 'fun clear(){contextIntent++;retireScratch();controller?.clearMediaItems()}')
 
 if __name__ == '__main__':
     unittest.main()

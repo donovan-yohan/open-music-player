@@ -254,21 +254,50 @@ private const val CLEAR_FAILED="Couldn’t clear some audio"
 }
 
 @Composable private fun EndOfQueueChoices(owner:EndOfQueuePreferences,valid:()->Boolean) {
+    Spacer(Modifier.height(SoundQSettingsMetrics.firstSectionTop))
+    EndOfQueueControl(owner,valid) {choice,enabled,select->
+        Column(Modifier.fillMaxWidth().selectableGroup()) {
+            for(mode in EndOfQueue.entries)SoundQSettingsChoiceRow(endOfQueueLabel(mode),choice==mode,
+                {select(mode)},supporting=if(mode==EndOfQueue.DiscoveryRadio)"Play similar songs beyond your Library" else null,
+                enabled=enabled)
+        }
+    }
+}
+
+@Composable internal fun QueueRadioSwitch(owner:EndOfQueuePreferences,valid:()->Boolean) {
+    EndOfQueueControl(owner,valid) {choice,enabled,select->
+        val radio=choice==EndOfQueue.SimilarTrackRadio||choice==EndOfQueue.DiscoveryRadio
+        SoundQSettingsSwitchRow("Radio after queue",radio,
+            {on->select(if(on)EndOfQueue.SimilarTrackRadio else EndOfQueue.Off)},
+            supporting=when(choice) {
+                EndOfQueue.SimilarTrackRadio->"Similar songs from your Library"
+                EndOfQueue.DiscoveryRadio->"Similar songs beyond your Library"
+                EndOfQueue.ShuffleLibrary->"Your Library will shuffle instead"
+                EndOfQueue.Off->"Playback stops at the end"
+                null->null
+            },enabled=enabled)
+    }
+}
+
+@Composable private fun EndOfQueueControl(owner:EndOfQueuePreferences,valid:()->Boolean,
+    content:@Composable (EndOfQueue?,Boolean,(EndOfQueue)->Unit)->Unit) {
     val state by owner.state.collectAsStateWithLifecycle()
     val work=rememberCoroutineScope()
-    val capture=owner.capture()
+    val capture=remember(owner,state.revision) {owner.capture()?.takeIf {it.revision==state.revision}}
     var failedWrite by remember {mutableStateOf(false)}
     // One write per captured revision: a second tap before the first settles would be refused as stale.
     var pending by remember {mutableStateOf(false)}
-    Spacer(Modifier.height(SoundQSettingsMetrics.firstSectionTop))
-    Column(Modifier.fillMaxWidth().selectableGroup()) {
-        for(mode in EndOfQueue.entries)SoundQSettingsChoiceRow(endOfQueueLabel(mode),state.ready&&state.mode==mode,
-            {if(!pending)capture?.let {captured->pending=true;work.launch {try {
-                val saved=if(valid())owner.duringModeChange {withContext(Dispatchers.IO){owner.setMode(captured,mode,valid)}} else null
-                if(saved!=null&&valid())failedWrite=!saved&&owner.state.value.error
-            }finally {pending=false}}}},
-            supporting=if(mode==EndOfQueue.DiscoveryRadio)"Play similar songs beyond your Library" else null,
-            enabled=capture!=null&&!pending)
+    content(state.mode.takeIf {state.ready},capture!=null&&!pending) {mode->
+        if(!pending&&capture!=null&&valid()) {
+            pending=true
+            work.launch {
+                try {
+                    if(!valid()||owner.state.value.revision!=capture.revision)return@launch
+                    val saved=owner.duringModeChange {withContext(Dispatchers.IO){owner.setMode(capture,mode,valid)}}
+                    if(saved!=null&&valid())failedWrite=!saved&&owner.state.value.error
+                }finally {pending=false}
+            }
+        }
     }
     if(!state.ready)SoundQSettingsBlock {SoundQFeedback("Loading…",FeedbackKind.Loading)}
     if(state.error)SoundQSettingsBlock {SoundQFeedback(if(failedWrite)"Couldn’t save End of queue" else "Couldn’t load End of queue",FeedbackKind.Error,action="Reload",onAction={work.launch {if(valid())owner.duringModeChange {withContext(Dispatchers.IO){owner.load()}}}})}

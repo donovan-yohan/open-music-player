@@ -52,13 +52,15 @@ internal class CatalogRowActions(private val model: ProductViewModel, private va
         private set
     var error by mutableStateOf<String?>(null)
         private set
+    var radioUnavailable by mutableStateOf(false)
+        private set
     // Never replace an accepted rank or its descriptive metadata. Only the action may change,
     // and only from an acknowledged read of this recording by this signed-in account.
     fun action(row: CatalogEntry, edit: CatalogEdit? = model.graph.catalogEdits.state.value): CatalogEntry =
         edit?.action(scope, row) ?: row
     fun clear() { operation = null; job?.cancel(); job = null; loading = null; error = null }
     fun play(key: Any, play: CatalogPlay, valid: () -> Boolean, accepted: () -> Unit = {}) {
-        if (loading === key || !valid() || !model.graph.session.discoveryCurrent(scope)) return
+        if (loading === key || (play is CatalogPlay.Radio && radioUnavailable) || !valid() || !model.graph.session.discoveryCurrent(scope)) return
         clear(); loading = key
         val token = Any().also { operation = it }
         job = work.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -69,6 +71,7 @@ internal class CatalogRowActions(private val model: ProductViewModel, private va
                 if (model.controller.startCatalog(scope, play, ::current)) accepted()
                 else if (current()) error = message
             } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: NoCatalogSnapshot) { if (current()) radioUnavailable = true }
             catch (_: Exception) { if (current()) error = "Could not load music" }
             finally { if (operation === token) { loading = null; operation = null } }
         }
@@ -123,6 +126,10 @@ internal class CatalogRowActions(private val model: ProductViewModel, private va
 
 @Composable internal fun CatalogRadioAction(rows: CatalogRowActions, seed: CatalogSeed, current: () -> Boolean,
     accepted: () -> Unit) {
+    if (rows.radioUnavailable) {
+        CatalogNotice("Radio beyond your Library isn’t available")
+        return
+    }
     val key = remember(seed) { Any() }
     val pending = rows.loading === key
     CatalogAction(if (pending) "Starting radio…" else "Play beyond Library", SoundQIcon.Note,
