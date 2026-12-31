@@ -9,7 +9,7 @@ def block(marker):
  start=t.index(marker);i=t.index('{',start)+1;d=1
  while d:d+=(t[i]=='{')-(t[i]=='}');i+=1
  return t[start:i].replace('override fun','fun').replace('private fun mutate','fun mutate')
-markers=['    private fun validate(','    private fun mutate(','    private fun applyAddMediaItems(','    private fun rebuilt(','    private fun applyRemoveMediaItems(','    private fun applyMoveMediaItems(','    private fun applyReplaceMediaItems(']
+markers=['    private fun validate(','    private fun mutate(','    private fun applyAddMediaItems(','    private fun traversalFor(', '    private fun rebuilt(','    private fun applyRemoveMediaItems(','    private fun applyMoveMediaItems(','    private fun applyReplaceMediaItems(']
 methods='\n'.join(map(block,markers))
 text='''package com.soundq.android.localmediamutationprobe
 import com.soundq.android.playback.nativeengine.NativeCallbackTraversal
@@ -37,7 +37,8 @@ private class Probe {
  object Player {const val STATE_IDLE=0}
  class NaturalCommands // No private radio cut in this queue fixture.
  fun cancelSuccessor(){cancelled++};fun clearQueue(replay:NaturalCommands?){check(replay==null);items=emptyList();order=emptyList();queueScope=null};fun done()=ListenableFuture<Unit>();fun selected()=items.getOrNull(index);fun retireSelection(replay:NaturalCommands?){check(replay==null);retired++};fun applyPrepare(replay:NaturalCommands?){check(replay==null);prepares++}
- fun handleAddMediaItems(i:Int,v:List<MediaItem>)=applyAddMediaItems(i,v,null)
+ fun handleAddMediaItems(i:Int,v:List<MediaItem>)=applyAddMediaItems(i,v,null,
+   prioritizePlayNext=false,manual=v.all { it.mediaMetadata.extras?.getBoolean("manual")==true })
  fun handleRemoveMediaItems(f:Int,t:Int)=applyRemoveMediaItems(f,t,null)
  fun handleMoveMediaItems(f:Int,t:Int,n:Int)=applyMoveMediaItems(f,t,n,null)
  fun handleReplaceMediaItems(f:Int,t:Int,v:List<MediaItem>)=applyReplaceMediaItems(f,t,v,null)

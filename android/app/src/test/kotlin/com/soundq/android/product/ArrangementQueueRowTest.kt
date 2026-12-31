@@ -46,9 +46,21 @@ class ArrangementQueueRowTest {
         assertTrue(arrangementQueueRows(arrangement,0).all {it.radioCaption==null})
     }
 
+    @Test fun listeningQueueLabelsTheOccurrenceRatherThanEveryCopyOfTheSong() {
+        val original = QueueOccurrence("list",7,"Track","Artist",false,6000)
+        val manual = original.copy(occurrenceId="request",manual=true,origin=QueueOrigin.Manual)
+        val automatic = original.copy(occurrenceId="automatic",origin=QueueOrigin.Continuation)
+        assertEquals(listOf(null,"Queued by you","Autoplay","Radio continuation · Same artist"),
+            listOf(original,manual,automatic,automatic.copy(occurrenceId="next",radioReason="same_artist")).map {it.queueCaption()})
+        assertNull(original.copy(radioReason="same_artist").queueCaption())
+        assertNull(automatic.copy(manual=true).queueCaption())
+    }
+
     @Test fun sourceQueueCaptionRequiresContinuationAndKnownReasonNotShuffleOrManual() {
         val row = QueueOccurrence("occ",7,"Track","Artist",false,6000,QueueOrigin.Continuation,radioReason="same_artist")
         assertEquals("Radio continuation · Same artist",row.radioCaption())
+        assertEquals("Radio continuation · Close tempo",row.copy(radioReason="close_tempo").radioCaption())
+        assertEquals("Radio continuation · Similar vibe",row.copy(radioReason="similar_vibe").radioCaption())
         assertNull(row.copy(radioReason=null).radioCaption())
         assertNull(row.copy(radioReason="unknown").radioCaption())
         assertNull(row.copy(origin=QueueOrigin.Context).radioCaption())

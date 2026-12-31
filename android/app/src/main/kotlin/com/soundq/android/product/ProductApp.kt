@@ -702,13 +702,12 @@ import com.soundq.android.product.preferences.*
                             speedCell=speed.cell,speedContent=speed.content,onPlayAlong=playAlong.open,alternateContent=playAlong.content,
                             leadingAction={
                                 if (listening != null) CatalogControls(model, listening, full = true, visible = playerCurrent)
-                                else if (infoCapture != null) PlayerRadioEntry(model, playback, infoCapture, libraryActions, playerCurrent)
                             },
                             artwork={BoxWithConstraints(Modifier.fillMaxSize()) {
                                 com.soundq.android.product.artwork.PlayerArtwork(model.graph,playback,maxWidth,{playerEntry.get()&&panel=="Player"})
                             }})
                     }
-                    "Queue"->QueuePanel(model,playback,model.graph.session.version(),{panel=transportReturn;transportReturn=null},{transportReturn="Queue";panel="Player"},onSave={
+                    "Queue"->QueuePanel(model,playback,model.graph.session.version(),libraryActions,{panel=transportReturn;transportReturn=null},{transportReturn="Queue";panel="Player"},onSave={
                         closeQueueSave()
                         val actions=model.queuePlaylistActions();queueSave=actions
                         actions.capture();actions.reload();panel="QueueSave"

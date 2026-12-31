@@ -95,6 +95,42 @@ class RadioTailDriverTest {
         } finally { jobs.coroutineContext[Job]!!.cancelAndJoin() }
     }
 
+    @Test fun eachPublishedSongCanSeedAnotherButSwitchingOffWithdrawsTheUnplayedSong() = runBlocking {
+        val account = Any()
+        val jobs = CoroutineScope(SupervisorJob() + coroutineContext.minusKey(Job))
+        var mode: Long? = 1L
+        val queue = linkedSetOf(1L)
+        val requests = java.util.concurrent.CopyOnWriteArrayList<RadioRequest>()
+        val released = mutableListOf<Long>()
+        val driver = RadioTailDriver(
+            jobs, { mode }, { 1L }, { it: Any -> it === account }, { queue.last() }, { queue },
+            { _, request, _ -> requests += request; listOf(request.seedTrackIds.first() + 1) }, { it },
+            { _, _, id, _ -> RadioStandby("private/$id", { id in queue }) { released += id } },
+        )
+        suspend fun advance(track: Long) {
+            driver.observe(account, "song-$track", track, 70_000, 90_000)
+            driver.observe(account, "song-$track", track, 70_200, 90_000)
+            jobs.coroutineContext[Job]!!.children.toList().joinAll()
+        }
+        try {
+            for (track in 1L..3L) {
+                advance(track)
+                assertEquals("private/${track + 1}", driver.privateGrantUri)
+                if (track < 3L) {
+                    queue.add(track + 1)
+                    driver.topologyChanged(true)
+                }
+            }
+            assertTrue(released.isEmpty())
+            driver.retire()
+            mode = null
+            advance(3L)
+            assertNull(driver.privateGrantUri)
+            assertEquals(listOf(4L), released)
+            assertEquals(listOf(listOf(1L), listOf(2L, 1L), listOf(3L, 2L, 1L)), requests.map { it.seedTrackIds })
+        } finally { jobs.coroutineContext[Job]!!.cancelAndJoin() }
+    }
+
     @Test fun withdrawnStandbyIsNotOfferedAgainAfterPlayNextButFreshQueueCanUseIt() = runBlocking {
         val scope = Any()
         val requests = java.util.concurrent.CopyOnWriteArrayList<RadioRequest>()

@@ -142,13 +142,13 @@ class SoundQApi internal constructor(
     private class Reply(val code: Int, val body: JsonObject, val text: String = "", val missingDiscoverCatalogRoute:Boolean=false, val unpublishedIndex: Boolean = false,
         val sourceSearch: Boolean = false, val libraryAuthRefusal:Boolean=false, val retryAfterSeconds:Int?=null, val catalogBusy:Boolean=false, val presenceExpired:Boolean=false)
 
-    // A generic proxy 404 must not send a private search to providers. Only
-    // the two collection reads can establish that this server has no index.
-    private fun indexAbsent(response: Response): Boolean {
+    // Only collection reads accept a legacy route miss. Radio requires the
+    // server's explicit code and never grants permission to search providers.
+    private fun indexAbsent(response: Response, allowLegacyRoute: Boolean): Boolean {
         val type = response.body.contentType() ?: return false
         val source = response.body.source()
         if (source.request(513)) return false
-        if (type.type == "text" && type.subtype == "plain") {
+        if (allowLegacyRoute && type.type == "text" && type.subtype == "plain") {
             return !response.header("X-Request-ID").isNullOrBlank() && source.readUtf8() == "404 page not found\n"
         }
         if (type.type != "application" || type.subtype != "json") return false
@@ -315,10 +315,11 @@ class SoundQApi internal constructor(
                     if (playbackOpen && response.code in listOf(502, 503, 504) &&
                         (response.headers("Retry-After").isEmpty() || response.headers("Retry-After") == listOf("0")))
                         throw SafeFailure(SafeFailure.Reason.ServiceUnavailable)
-                    if (method == "GET" && response.code == 404 &&
-                        (pathOnly == "/catalog/search" || pathOnly == "/catalog/releases")) {
-                        val absent = indexAbsent(response)
-                        val available = absent && response.body.contentType()?.type == "application" &&
+                    val collection = method == "GET" && (pathOnly == "/catalog/search" || pathOnly == "/catalog/releases")
+                    val catalogRadio = method == "POST" && path == "/catalog/recommendations" && body?.get("mode") == JsonPrimitive("radio")
+                    if (response.code == 404 && (collection || catalogRadio)) {
+                        val absent = indexAbsent(response, allowLegacyRoute = collection)
+                        val available = collection && absent && response.body.contentType()?.type == "application" &&
                             response.headers("X-SoundQ-Sources").any { it.split(',').any { name -> name.trim() == "recordings" } }
                         return Reply(404, buildJsonObject {}, unpublishedIndex = absent, sourceSearch = available)
                     }
@@ -1238,21 +1239,14 @@ class SoundQApi internal constructor(
      * must re-check that queue and acquire ordinary source authority before preparing any candidate.
      * Empty means a valid no-match; unavailable, invalid and retired responses throw [SafeFailure].
      */
-    fun radioRecommendations(
+    internal fun radioRecommendations(
         scope: AccountScope,
         seedTrackIds: List<TrackId>,
         excludeTrackIds: List<TrackId>,
         limit: Int = 5,
+        mode: SongRadioMode? = null,
         valid: () -> Boolean,
-    ): List<RadioRecommendation> = rankedRadio(scope, seedTrackIds, excludeTrackIds, limit, null, valid)
-
-    internal fun songRadio(scope: AccountScope, query: SongRadioQuery, mode: SongRadioMode,
-        valid: () -> Boolean): List<RadioRecommendation> =
-        rankedRadio(scope, query.seeds, query.wireExclusions, 5, mode, valid)
-            .filterNot { it.track.id in query.excluded }
-
-    private fun rankedRadio(scope: AccountScope, seedTrackIds: List<TrackId>, excludeTrackIds: List<TrackId>,
-        limit: Int, mode: SongRadioMode?, valid: () -> Boolean): List<RadioRecommendation> {
+    ): List<RadioRecommendation> {
         val seeds = seedTrackIds.toList()
         val exclusions = excludeTrackIds.toList()
         val request = RadioRecommendationsJson.request(seeds, exclusions, limit, mode)
@@ -1264,6 +1258,11 @@ class SoundQApi internal constructor(
         if (!valid()) throw SafeFailure(SafeFailure.Reason.Retired)
         return ranked
     }
+
+    internal fun songRadio(scope: AccountScope, query: SongRadioQuery, mode: SongRadioMode,
+        valid: () -> Boolean): List<RadioRecommendation> =
+        radioRecommendations(scope, query.seeds, query.wireExclusions, mode = mode, valid = valid)
+            .filterNot { it.track.id in query.excluded }
 
     fun descriptor(scope: AccountScope, track: TrackId, valid: () -> Boolean = { true }): AudioDescriptor =
         descriptor(scope, track, null, valid)

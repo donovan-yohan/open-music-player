@@ -37,12 +37,20 @@ song to compare copies. A link opens the provider; it does not mean that
 SoundQ can play or save the recording. **Other uploads** searches outside
 the published catalog. These searches do not populate your Library.
 
-* For a station now, use **Play beyond Library** in Android's radio or
-  recording actions, or **Start discovery radio** on a song in the web or
-  desktop player. Skip advances without saving. **Keep** is available only
-  for a copy that can be saved.
-* For automatic listening, select **Settings → End of queue → Discovery
-  radio**. When the last eligible Library track finishes naturally online,
+* On Android, turn on **Queue → Radio after queue** for similar songs from
+  your Library. **Queued by you** marks your picks. SoundQ plays those first,
+  resumes the list you started, then finds songs similar to what you just heard.
+  [Listening imports](youtube-music.md) help rank those matches.
+  Turning radio off lets the current song and remaining queue finish. If no
+  eligible match is ready, playback stops. To choose a song yourself, open
+  **Queue actions → Browse similar songs**.
+* For a station now, use **Play beyond Library** in Android's song suggestions
+  or recording actions, or **Start discovery radio** on a song in the web or
+  desktop player. This requires a published catalog and an approved full song.
+  Skip advances without saving. **Keep** is available only for a copy that can
+  be saved.
+* For automatic listening outside your Library, select **Settings → End of
+  queue → Discovery radio**. When the last eligible Library track finishes naturally online,
   SoundQ uses that track as the seed. If no approved match is available it
   stops. It does not silently start shuffle or a provider search. The existing
   Library-only modes are separate. Upgrading keeps the current setting;
@@ -75,6 +83,16 @@ with `pg_restore --clean`. Keep the current database intact until you have
 verified the recovery.
 
 ## Discover without a published catalog
+
+When you check an Android release, start with songs in the Library but no
+published catalog. Try **Play beyond Library**. The app should explain that
+radio beyond your Library is unavailable and keep the queue and suggestions.
+Choose **Play next** on a Library suggestion and turn on **Radio after queue**.
+Let the songs finish. Check that the suggestion plays, the playlist resumes,
+and two more eligible songs start without a tap.
+
+Check a published catalog without playable copies separately. Only claim
+full-song playback after an approved copy plays on the target installation.
 
 With a sealed [metadata index](metadata-index.md), enter a query and choose
 **Find recordings**. Open a song to see its copies. The separate **Albums**

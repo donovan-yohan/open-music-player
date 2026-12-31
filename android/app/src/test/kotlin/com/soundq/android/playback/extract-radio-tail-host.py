@@ -32,7 +32,7 @@ facade('const val STATE_READY=3;', 'const val STATE_BUFFERING=2;const val STATE_
 facade('var currentPosition=0L;', 'var clockReads=0; var currentPosition=0L\n get(){clockReads++;return field};')
 facade('private class MediaGrant(val scope:AccountScope,val id:TrackId,val localOnly:Boolean)',
        'private class MediaGrant(val scope:AccountScope,val track:TrackId,val localOnly:Boolean) {val device:Any?=null;val originalOnly=false}')
-facade('private open class NativeCallbackPlayer:Player() {open fun retainsNaturalSourceGrant(uri:String, grant:MediaGrant)=false}', '')
+facade('private open class NativeCallbackPlayer:Player() {fun takeClockAppendPublication():Any?=null;open fun retainsNaturalSourceGrant(uri:String, grant:MediaGrant)=false}', '')
 facade('private class Transport {', 'private class Transport {val resolving=false;')
 facade('val player=Player();val transport=Transport()', 'val player=NativeCallbackPlayer();val transport=Transport()')
 facade('fun retireArrangement():Unit=error("Arrangement retirement outside continuation fixture")', 'fun retireArrangement(){}')
@@ -46,6 +46,7 @@ radio_adapter = service[service.index('    private fun radioRecommendations()'):
 port = service[service.index('    private interface RadioRecommendations'):service.index('    private fun radioRecommendations()')]
 extra_service = '''
     private var radio: RadioTailDriver<AccountScope, NativeCallbackPlayer.NaturalSuccessorOwner, RadioRecommendation>? = null
+    private val catalogListening:CatalogListening?=null
     fun previewQueueTransient() = false
     fun bindRadio(fetch: (AccountScope, RadioRequest, () -> Boolean) -> List<Track>) {
         bind()
@@ -92,6 +93,11 @@ private class AccountSession {
     fun checkScope(owner:AccountScope)=check(current(owner))
     fun version()=1L
 }
+private interface CatalogListening {fun onEndModeChanged()}
+private class JamAdmissionPort(session:AccountSession) {
+    var incarnation:String?=null
+    fun replaceOwner()=UUID.randomUUID().toString().also {incarnation=it}
+}
 private class Endpoint {val identity="fixture"}
 private class SafeFailure(reason:Reason):Exception(reason.name) {enum class Reason {Retired,AudioUnavailable}}
 private object PlaybackRef {class Server(e:String,a:String,t:Long) {fun wire()="test"}}
@@ -101,16 +107,19 @@ private class EndOfQueuePreferences {
     val state=MutableStateFlow(Mode())
     MODE_CHANGE_METHOD
 }
+private enum class SongRadioMode {Playlist,Mix}
 private enum class RadioReason(val wire:String) {HarmonicTempo("harmonic_tempo"),SameArtist("same_artist")}
 private class RadioRecommendation(val track:Track,val reason:RadioReason)
 private class SoundQApi {
     val shuffleReads=AtomicInteger()
     lateinit var radio: (AccountScope, RadioRequest, () -> Boolean) -> List<Track>
     fun radioRecommendations(scope:AccountScope, seedTrackIds:List<TrackId>, excludeTrackIds:List<TrackId>,
-        limit:Int, valid:()->Boolean): List<RadioRecommendation> =
-        radio(scope, RadioRequest(seedTrackIds.map {it.value}, excludeTrackIds.map {it.value}, limit), valid).map {track ->
+        limit:Int, mode:SongRadioMode, valid:()->Boolean): List<RadioRecommendation> {
+        check(mode==SongRadioMode.Playlist)
+        return radio(scope, RadioRequest(seedTrackIds.map {it.value}, excludeTrackIds.map {it.value}, limit), valid).map {track ->
             RadioRecommendation(track,if(track.id.value==500L)RadioReason.SameArtist else RadioReason.HarmonicTempo)
         }
+    }
 }
 private class LibraryShuffleContinuationSource(val api:SoundQApi) {
     fun fetch(scope:AccountScope,excluded:Set<Long>,recent:List<Long>,limit:Int,deadline:Long,valid:()->Boolean):List<Track> {
@@ -118,6 +127,7 @@ private class LibraryShuffleContinuationSource(val api:SoundQApi) {
     }
 }
 private class NativeCallbackPlayer: Player() {
+    fun takeClockAppendPublication():Any?=null
     data class NaturalSuccessorOwner(val occurrence:String,val topology:List<String>)
     data class AcceptedNaturalSuccessor(val outgoing:MediaItem,val incoming:MediaItem)
     var onNaturalSuccessorAccepted:((AcceptedNaturalSuccessor)->Unit)?=null
@@ -162,15 +172,14 @@ private class NativeCallbackPlayer: Player() {
     fun revokePerformance(){}
     fun event(state:Int)=listeners.toList().forEach {it.onPlaybackStateChanged(state)}
     fun playlist()=listeners.toList().forEach {it.onTimelineChanged(Timeline(),TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED)}
-    // This is a custody control for a hypothetical native publisher, not a promotion test.
-    fun publishStandby() {
+    fun publishStandby():AcceptedNaturalSuccessor {
         check(committed || stageCurrent!!())
         nativeStageLive=false
         val incoming=stagedItem!!
         items=items+incoming;currentMediaItemIndex=items.lastIndex
         currentPosition=0;playlist()
         listeners.toList().forEach {it.onMediaItemTransition(currentMediaItem,0)}
-        onNaturalSuccessorAccepted?.invoke(AcceptedNaturalSuccessor(stagedOutgoing!!,incoming))
+        return AcceptedNaturalSuccessor(stagedOutgoing!!,incoming)
     }
 }
 '''
@@ -403,19 +412,43 @@ class RadioTailExtractedTest {
         }
     }
 
-    @Test fun exactNativePublicationRetainsGrantAndConsumesOnlySuccessorBudget()=runBlocking {
-        Harness({_,_->listOf(Track(TrackId(500)))}).use {h->
+    @Test fun eachHeardNativePromotionSeedsOneMorePrivateSuccessor()=runBlocking {
+        Harness({_,_->listOf(500L,501L,502L).map {Track(TrackId(it))}}).use {h->
             h.tail();h.until {h.player.stageCalls==1}
-            h.onMain {
-                h.player.publishStandby()
-                assertSame(h.player.stagedItem,h.player.currentMediaItem)
-                assertTrue(h.service.grants.containsKey(h.player.stagedItem!!.localConfiguration!!.uri.toString()))
+            for ((index,id) in (500L..501L).withIndex()) {
+                val receipt=h.onMain {
+                    val incoming=h.player.stagedItem!!
+                    val uri=incoming.localConfiguration!!.uri.toString()
+                    val grant=h.service.grants.getValue(uri)
+                    assertEquals(id,incoming.mediaMetadata.extras!!.getLong("trackId"))
+                    val receipt=h.player.publishStandby()
+                    assertSame(incoming,h.player.currentMediaItem)
+                    assertSame(grant,h.service.grants[uri])
+                    h.player.onNaturalSuccessorAccepted!!(receipt.copy(outgoing=incoming))
+                    assertEquals(uri,h.service.continuation.privateGrantUri())
+                    receipt
+                }
+                h.position(70_000);h.position(71_000)
+                h.drain()
+                assertEquals(index+1,h.attempts.size)
+                h.onMain {
+                    h.player.onNaturalSuccessorAccepted!!(receipt)
+                    assertNull(h.service.continuation.privateGrantUri())
+                }
+                h.position(72_000);h.position(73_000)
+                h.drain()
+                val seeds=(id downTo 500L).toList()+listOf(140L,139L)
+                assertEquals(seeds,h.attempts.last().seedTrackIds)
+                assertTrue(h.attempts.last().excludeTrackIds.containsAll(seeds))
+                assertEquals(index+2,h.attempts.size)
+                assertEquals(h.attempts.size,h.player.stageCalls)
+                assertEquals(id+1,h.player.stagedItem!!.mediaMetadata.extras!!.getLong("trackId"))
+                assertNotSame(h.player.stagedItem,h.player.currentMediaItem)
             }
-            h.position(70_000);h.position(71_000)
             h.onMain {h.player.naturalEnd()}
             h.drain()
-            assertEquals(1,h.attempts.size)
-            assertEquals(1,h.player.stageCalls)
+            assertEquals(3,h.attempts.size)
+            assertEquals(0,h.graph.api.shuffleReads.get())
         }
     }
 }

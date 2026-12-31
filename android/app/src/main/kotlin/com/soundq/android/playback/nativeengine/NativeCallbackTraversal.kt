@@ -4,17 +4,20 @@ import kotlin.random.Random
 
 /** Index policy only. The Player is the sole owner of rows, selection and modes. */
 internal object NativeCallbackTraversal {
-    fun permutation(length: Int, current: Int, random: Random): List<Int> {
+    fun permutation(length: Int, current: Int, random: Random, manual: (Int) -> Boolean = { false }): List<Int> {
         if (length == 0) return emptyList()
         val selected = current.coerceIn(0, length - 1)
-        val natural = (0 until length).filter { it != selected }
+        var after = selected + 1
+        while (after < length && manual(after)) after++
+        val prefix = selected until after
+        val natural = (0 until length).filterNot { it in prefix }
         val future = natural.shuffled(random).toMutableList()
-        if (length > 2 && future == natural) {
+        if (future.size > 1 && future == natural) {
             val first = future[0]
             future[0] = future[1]
             future[1] = first
         }
-        return listOf(selected) + future
+        return prefix.toList() + future
     }
 
     fun next(order: List<Int>, current: Int, repeat: Int, naturalEnd: Boolean): Int? {

@@ -45,7 +45,8 @@ class SoundQLibraryService : MediaLibraryService() {
     private var pendingArrangement:Pair<AcceptedArrangement,Long>?=null
     private fun sourceOccurrences():List<QueueOccurrence> = (0 until player.mediaItemCount).map {i ->
         val m=player.getMediaItemAt(i);val e=m.mediaMetadata.extras
-        QueueOccurrence(m.mediaId,e?.getLong("trackId") ?: 0,m.mediaMetadata.title?.toString().orEmpty(),m.mediaMetadata.artist?.toString().orEmpty(),e?.getBoolean("manual")==true,e?.getLong("durationMs") ?: 0,QueueOrigin.read(e?.getString("origin"),e?.getBoolean("manual")==true),PlaybackRef.read(e?.getString("playbackRef")))
+        QueueOccurrence(m.mediaId,e?.getLong("trackId") ?: 0,m.mediaMetadata.title?.toString().orEmpty(),m.mediaMetadata.artist?.toString().orEmpty(),e?.getBoolean("manual")==true,e?.getLong("durationMs") ?: 0,QueueOrigin.read(e?.getString("origin"),e?.getBoolean("manual")==true),PlaybackRef.read(e?.getString("playbackRef")),
+            wholeLibrary=e?.getBoolean("wholeLibrary")==true)
     }
     private fun arrangementCurrent(accepted:AcceptedArrangement):Boolean {
         val scope=account ?: return false
@@ -409,10 +410,19 @@ class SoundQLibraryService : MediaLibraryService() {
         }
         override fun fetch(scope: AccountScope, request: RadioRequest, current: () -> Boolean): List<RadioRecommendation> =
             graph.api.radioRecommendations(scope, request.seedTrackIds.map(::TrackId),
-                request.excludeTrackIds.map(::TrackId), request.limit, current)
+                request.excludeTrackIds.map(::TrackId), request.limit, SongRadioMode.Playlist, current)
     }
 
     private fun sameRadioAccount(a: AccountScope, b: AccountScope) = a.epoch == b.epoch && a.accountId == b.accountId
+
+    // Called only at the true traversal end. Excluding the entire unfiltered Library
+    // would leave no candidates. Heard tracks remain excluded by RadioTailPolicy.
+    private fun radioExclusion(item: MediaItem, current: String): Long? {
+        val extras = item.mediaMetadata.extras ?: return null
+        if (item.mediaId != current && extras.getBoolean("wholeLibrary") &&
+            extras.getString("origin") == "Context" && !extras.getBoolean("manual")) return null
+        return extras.getLong("trackId").takeIf { it > 0 }
+    }
 
     private fun bindRecommendationTail(native: NativeCallbackPlayer, recommendations: RadioRecommendations) {
         fun playing() = native.playbackState == Player.STATE_READY && native.playWhenReady && native.isPlaying
@@ -425,13 +435,16 @@ class SoundQLibraryService : MediaLibraryService() {
             accountCurrent = { graph.session.radioRealmReadiness(it) != RemoteReadiness.Retired },
             capture = {
                 if (!playing() || transport.resolving || acceptedArrangement != null || previewQueueTransient() ||
-                    native.currentPosition !in 0 until native.duration) null
+                    native.currentPosition !in 0 until native.duration ||
+                    // Timeline publication can precede the matching native receipt.
+                    retainedRadioGrant(native) != null) null
                 else native.captureNaturalSuccessorOwner()
             },
             queuedTracks = {
-                if (!QueuePolicy.acceptsAppend(native.mediaItemCount, 1)) null
+                val current = native.currentMediaItem?.mediaId
+                if (current == null || !QueuePolicy.acceptsAppend(native.mediaItemCount, 1)) null
                 else (0 until native.mediaItemCount).mapNotNullTo(LinkedHashSet()) { index ->
-                    native.getMediaItemAt(index).mediaMetadata.extras?.getLong("trackId")?.takeIf { it > 0 }
+                    radioExclusion(native.getMediaItemAt(index), current)
                 }
             },
             read = recommendations::fetch,
@@ -451,7 +464,6 @@ class SoundQLibraryService : MediaLibraryService() {
                 it.outgoing == radioOccurrence(result.outgoing) && it.incoming == radioOccurrence(result.incoming) }
                 ?.let { record ->
                     record.accepted = true
-                    driver.nativePromotionAccepted()
                     retainedRadioGrant(native)
                 }
         }
@@ -545,7 +557,7 @@ class SoundQLibraryService : MediaLibraryService() {
             if (!current() || grant.device != null || grant.localOnly || grant.originalOnly ||
                 grant.scope.epoch != scope.epoch || grant.scope.accountId != scope.accountId) return null
             val rows = (0 until native.mediaItemCount).map(native::getMediaItemAt)
-            if (rows.any { it.mediaMetadata.extras?.getLong("trackId") == track.id.value }) return null
+            if (rows.any { radioExclusion(it, owner.occurrence) == track.id.value }) return null
             validateSelection(rows + item, native.currentMediaItemIndex, native.currentPosition)
             // The URI is unique and never exposed by this service before publication by native.
             val standby = RadioStandby(uri, published = {
@@ -678,7 +690,7 @@ class SoundQLibraryService : MediaLibraryService() {
         check(parkedQueue == null) // A transient decoder selection cannot be serialized as a Library queue.
         return QueueSnapshot(graph.endpoint.identity,scope.accountId,(0 until player.mediaItemCount).map {i ->
         val m=player.getMediaItemAt(i);val e=m.mediaMetadata.extras!!
-        SavedOccurrence(m.mediaId,e.getLong("trackId"),m.mediaMetadata.title?.toString().orEmpty(),m.mediaMetadata.artist?.toString().orEmpty(),e.getBoolean("manual"),e.getBoolean("localOnly"),e.getLong("durationMs"),QueueOrigin.read(e.getString("origin"),e.getBoolean("manual")),com.soundq.android.data.jam.JamOccurrence.decode(e.getString("soundqJam")),PlaybackRef.read(e.getString("playbackRef")),e.getString("originalImportOperation"))
+        SavedOccurrence(m.mediaId,e.getLong("trackId"),m.mediaMetadata.title?.toString().orEmpty(),m.mediaMetadata.artist?.toString().orEmpty(),e.getBoolean("manual"),e.getBoolean("localOnly"),e.getLong("durationMs"),QueueOrigin.read(e.getString("origin"),e.getBoolean("manual")),com.soundq.android.data.jam.JamOccurrence.decode(e.getString("soundqJam")),PlaybackRef.read(e.getString("playbackRef")),e.getString("originalImportOperation"),wholeLibrary=e.getBoolean("wholeLibrary"))
     },player.currentMediaItemIndex.coerceAtLeast(0),player.currentPosition.coerceAtLeast(0),player.shuffleModeEnabled,when(player.repeatMode) {
         Player.REPEAT_MODE_ONE -> SavedRepeatMode.One
         Player.REPEAT_MODE_ALL -> SavedRepeatMode.All
@@ -780,6 +792,7 @@ class SoundQLibraryService : MediaLibraryService() {
             grants[uri.toString()]=if(i.ref is PlaybackRef.Device)MediaGrant(i.ref,graph.session.version(),graph.phoneAudio.sourceAuthority(i.ref)) else MediaGrant(scope,TrackId(i.track),i.localOnly,i.originalOperation!=null)
             val extras=Bundle().apply {putLong("trackId",i.track);putString("occurrenceId",i.occurrence);putBoolean("manual",i.manual);putBoolean("localOnly",i.localOnly);putLong("durationMs",i.durationMs);putString("origin",i.origin.name)}
             extras.putString("playbackRef",saved.reference(i).wire())
+            if(i.wholeLibrary)extras.putBoolean("wholeLibrary",true)
             i.jam?.let {extras.putString("soundqJam",it.encode())}
             i.originalOperation?.let {extras.putString("originalImportOperation",it)}
             MediaItem.Builder().setMediaId(i.occurrence).setUri(uri).setMediaMetadata(MediaMetadata.Builder().setTitle(i.title).setArtist(i.artist).setIsPlayable(true).setIsBrowsable(false).setExtras(extras).build()).build()
@@ -1042,6 +1055,8 @@ class SoundQLibraryService : MediaLibraryService() {
             val occurrence=UUID.randomUUID().toString()
             val uri=Uri.parse("soundq://track/${id.value}/$occurrence")
             val extra=Bundle().apply {putLong("trackId",id.value);putString("playbackRef",PlaybackRef.Server(graph.endpoint.identity,scope.accountId,id.value).wire());putString("occurrenceId",occurrence);putBoolean("playNext",item.requestMetadata.extras?.getBoolean("playNext")==true);putBoolean("manual",item.requestMetadata.extras?.getBoolean("manual")==true);putBoolean("localOnly",localOnly);putLong("durationMs",track.durationMs);putString("origin",if(item.requestMetadata.extras?.getBoolean("manual")==true)"Manual" else "Context")}
+            if(!localOnly && !extra.getBoolean("manual") && item.requestMetadata.extras?.getBoolean("wholeLibrary")==true)
+                extra.putBoolean("wholeLibrary",true)
             originalOperation?.let {extra.putString("originalImportOperation",it)}
 
             MediaItem.Builder().setMediaId(occurrence).setUri(uri).setMimeType("audio/*")

@@ -62,7 +62,9 @@ class LibraryRepository(val session: AccountSession, private val fetch: (Account
         val scope:AccountScope, val query:LibraryQuery, val selected:Int, internal val prefix:List<Track>,
         internal val lifetime:Long, internal val mutation:Long, internal val source:Any, internal val total:Int,
         internal val validPages:Boolean,
-    )
+    ) {
+        internal val wholeLibrary = query == LibraryQuery(sort=query.sort,ascending=query.ascending)
+    }
     // One metadata receipt, never a queue. Only an exact, contiguous browse append can
     // extend the same source. A same-value refresh still retires the previous receipt.
     private var playbackSource=Any()

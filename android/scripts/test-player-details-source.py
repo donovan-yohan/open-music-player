@@ -170,12 +170,10 @@ class Dp
 object Modifier {fun fillMaxSize()=this}
 class BoxConstraints {val maxWidth=Dp()}
 fun BoxWithConstraints(modifier:Modifier,content:BoxConstraints.()->Unit){BoxConstraints().content()}
-val libraryActions:Any?=null
 val listening:Any?=null
 val radioNext=false
 class DetailCatalog {fun skip(item:Any):Unit=error("Catalog radio outside the ordinary queue fixture")}
 fun CatalogControls(model:DetailCallerModel,item:Any,full:Boolean,visible:()->Boolean):Unit=error("Catalog controls outside this fixture")
-fun PlayerRadioEntry(model:DetailCallerModel,playback:PlaybackProjection,capture:PlayerDetailsCapture,actions:Any?,visible:()->Boolean){}
 fun SoundQFullPlayer(
  title:String,artist:String,playing:Boolean,available:Boolean,preparing:Boolean,
  position:Long,duration:Long,selectedOccurrence:String?,
