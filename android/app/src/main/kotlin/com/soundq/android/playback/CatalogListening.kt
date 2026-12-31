@@ -8,6 +8,7 @@ import androidx.media3.common.Timeline
 import com.soundq.android.AppGraph
 import com.soundq.android.data.AccountScope
 import com.soundq.android.data.CATALOG_CALL_SECONDS
+import com.soundq.android.data.DiscoveryPreviewInput
 import com.soundq.android.data.Track
 import com.soundq.android.data.ContextRadio
 import com.soundq.android.data.RadioPick
@@ -20,10 +21,29 @@ import com.soundq.android.data.discovery.*
 import com.soundq.android.data.preferences.EndOfQueue
 import com.soundq.android.playback.nativeengine.NativeCallbackPlayer
 import java.util.UUID
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.*
 
-// One shared deadline for the page reads, a cold song and the final handoff.
-private const val RADIO_CONTINUATION_MS = 15_000L + CATALOG_CALL_SECONDS * 1_000L
+private const val RADIO_RANKING_MS = 15_000L
+
+// One automatic handoff owns the deadline, including all of its retries and refills.
+private class RadioDeadline : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<RadioDeadline>
+    var opening: DiscoveryPreviewInput? = null // service Main only
+}
+
+private suspend fun withRadioDeadline(advance: suspend () -> Unit) {
+    withTimeoutOrNull(RADIO_RANKING_MS + CATALOG_CALL_SECONDS * 1_000L) {
+        val deadline = RadioDeadline()
+        val ranking = launch(start = CoroutineStart.UNDISPATCHED) {
+            delay(RADIO_RANKING_MS)
+            // A queued load or a previous failed stream cannot extend a metadata read.
+            if (deadline.opening?.requestActive != true) this@withTimeoutOrNull.cancel()
+        }
+        try { withContext(deadline) { advance() } } finally { ranking.cancel() }
+    }
+}
 
 internal sealed interface CatalogPlay {
     class One(val song: CatalogEntry) : CatalogPlay
@@ -201,7 +221,7 @@ internal class CatalogListening(
             // or late automatic read leaves the queue at its end, without trying another mode.
             jobs.launch(Dispatchers.Main) {
                 try {
-                    withTimeoutOrNull(RADIO_CONTINUATION_MS) {
+                    withRadioDeadline {
                         start(scope, CatalogPlay.Radio(CatalogSeed.Page(page)),
                             PreviewLifetime(::current, ::wire), autoCurrent = ::optedIn)
                     }
@@ -221,8 +241,8 @@ internal class CatalogListening(
         val previous = route.pending
         route.pending = jobs.launch(Dispatchers.Main) {
             try {
-                withTimeoutOrNull(RADIO_CONTINUATION_MS) {
-                    if (!current()) return@withTimeoutOrNull
+                withRadioDeadline {
+                    if (!current()) return@withRadioDeadline
                     val queue = player.parkedQueue?.items ?: (0 until player.mediaItemCount).map(player::getMediaItemAt)
                     val selected = player.parkedQueue?.index ?: player.currentMediaItemIndex
                     val queued = queue.mapIndexedNotNull { index, item ->
@@ -233,12 +253,12 @@ internal class CatalogListening(
                     val job = currentCoroutineContext().job
                     val budget = RadioReadBudget()
                     repeat(RADIO_PAGE_LIMIT) {
-                        if (!job.isActive || !current()) return@withTimeoutOrNull
+                        if (!job.isActive || !current()) return@withRadioDeadline
                         val mode = page.captureMode()
                         fun wire() = authorized() && mode()
                         val rows = page.load(page.continuation(), queued, budget = budget) { job.isActive && wire() }?.rows
                         if (!mode()) return@repeat
-                        if (rows.isNullOrEmpty()) return@withTimeoutOrNull
+                        if (rows.isNullOrEmpty()) return@withRadioDeadline
                         for (row in rows) {
                             val head = page.state.value
                             fun live() = job.isActive && current() && mode() && page.current(head) && head.rows?.firstOrNull() === row
@@ -251,7 +271,7 @@ internal class CatalogListening(
                             page.consume(head, row)
                             if (accepted) {
                                 if (row is RadioRecommendation) librarySelection = graph.contextStarts.observeSelection()
-                                return@withTimeoutOrNull
+                                return@withRadioDeadline
                             }
                         }
                     }
@@ -378,6 +398,8 @@ internal class CatalogListening(
                 } && valid()
             } finally { input.onStandbyCancelled = null }
         }
+        val deadline = currentCoroutineContext()[RadioDeadline]
+        deadline?.opening = input
         incoming = id
         val accepted = try {
             // The standby job finishes before native Play. Carry the setting check,
@@ -388,7 +410,10 @@ internal class CatalogListening(
         // A missing Library receipt is not a bad song. Do not reopen the stream or try another rank.
         catch (e: NativeCallbackPlayer.PreviewHandoffUnavailable) { throw e }
         catch (_: Exception) { false }
-        finally { if (incoming == id) incoming = null }
+        finally {
+            deadline?.opening = null
+            if (incoming == id) incoming = null
+        }
         if (!accepted) return false
         next = null
         station = route

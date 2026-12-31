@@ -142,6 +142,7 @@ internal class DiscoveryPreviewInput(private val createCall: () -> Call, private
     internal var frames = 0L
         private set
     val canceled get() = retired
+    internal val requestActive get() = synchronized(ownership) { activeCall != null && !retired }
     // A sealed standby has closed HTTP already. Retiring its slot must still wake the
     // waiter and interrupt any in-flight source revalidation before another load.
     @Volatile internal var onStandbyCancelled: (() -> Unit)? = null

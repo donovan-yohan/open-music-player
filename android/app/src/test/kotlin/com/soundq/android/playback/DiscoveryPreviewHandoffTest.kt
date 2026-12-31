@@ -2401,6 +2401,65 @@ class DiscoveryPreviewHandoffTest {
         }))
     }
 
+    @Test fun streamsOnlyLateRankingCannotResumePlayback() = lateRanking(EndOfQueue.DiscoveryRadio)
+    @Test fun contextualLateRankingCannotResumePlayback() = lateRanking(EndOfQueue.ContextRadio)
+    @Test fun streamsOnlyRefillAfterRefusalDoesNotBuyTimeForRanking() = lateRanking(EndOfQueue.DiscoveryRadio, refill = true)
+
+    private fun lateRanking(mode: EndOfQueue, refill: Boolean = false) = Fixture().use { f ->
+        val station = Station(f)
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        val audio = station.audio
+        station.audio = { if (refill && it == 0) MockResponse.Builder().code(404).build() else audio(it) }
+        f.app.radioReply = {
+            val index = if (refill && station.streamed.isEmpty()) 0 else {
+                entered.countDown(); check(release.await(10, TimeUnit.SECONDS)); 1
+            }
+            contextReply("""{"reason":"same_artist","recording":${station.entry(index)}}""")
+        }
+        f.chooseEnd(mode)
+        val queue = f.libraryQueue()
+        f.settleEnd {
+            try {
+                finishSong()
+                drain("automatic ranking held") { entered.count == 0L }
+                main.idleFor(Duration.ofSeconds(16))
+            } finally { release.countDown() }
+        }
+        assertEquals(if (refill) listOf(0) else emptyList(), station.streamed.toList())
+        assertEquals(queue.last(), f.player.currentMediaItem)
+    }
+
+    @Test fun contextualColdStreamCanFinishAfterRankingDeadline() = coldStream(EndOfQueue.ContextRadio)
+    @Test fun streamsOnlyColdStreamCanFinishAfterRankingDeadline() = coldStream(EndOfQueue.DiscoveryRadio)
+    @Test fun streamsOnlyColdStreamCannotOutlivePreparationBudget() = coldStream(EndOfQueue.DiscoveryRadio, expire = true)
+
+    private fun coldStream(mode: EndOfQueue, expire: Boolean = false) = Fixture().use { f ->
+        val station = Station(f)
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        val audio = station.audio
+        station.audio = {
+            entered.countDown(); check(release.await(10, TimeUnit.SECONDS))
+            audio(it)
+        }
+        f.app.radioReply = { contextReply("""{"reason":"same_artist","recording":${station.entry(0)}}""") }
+        f.chooseEnd(mode)
+        val queue = f.libraryQueue()
+        val open: Fixture.() -> Unit = {
+            try {
+                finishSong()
+                drain("cold stream awaiting response") { entered.count == 0L }
+                main.idleFor(Duration.ofSeconds(if (expire) 91 else 25))
+            } finally { release.countDown() }
+        }
+        if (expire) f.settleEnd(open) else {
+            f.open()
+            f.drain("prepared stream plays") { f.hw.isPlaying(2) && f.player.isPlaying }
+            assertEquals(station.ids[0], f.graph.catalogNow.value?.song?.mbid)
+            assertEquals(queue, f.player.parkedQueue?.items)
+        }
+        assertEquals(listOf(0), station.streamed.toList())
+    }
+
     @Test fun streamsOnlyMixEditDuringAutomaticRankingDiscardsOldPageAndContinues() = Fixture().use { f ->
         val station = Station(f)
         val entered = CountDownLatch(1); val release = CountDownLatch(1)
