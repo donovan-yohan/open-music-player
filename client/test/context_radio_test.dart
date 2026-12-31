@@ -8,6 +8,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:open_music_player/core/audio/playback_context.dart';
+import 'package:open_music_player/core/audio/playback_media_item_source.dart';
 import 'package:open_music_player/core/models/settings_model.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -153,6 +154,46 @@ void main() {
             .map((r) => r.data['mode']),
         ['playlist', 'playlist', 'mix', 'mix']);
   });
+  for (final command in ['pause', 'stop', 'exit', 'replace']) {
+    test('$command during mixed stream return supersedes autoplay', () async {
+      final f = CatalogPlaybackFixture(
+          override: (o) => o.path == '/radio/recommendations'
+              ? jsonReply(ranked([stream(), owned(12)]))
+              : null)
+        ..accountId = 'A';
+      addTearDown(f.dispose);
+      final p = f.player
+        ..setDiscoveryRadioSource(f.catalog)
+        ..setEndOfQueueMode(EndOfQueueMode.contextRadio);
+      await p.playQueue([local(7)]);
+      final cue = p.snapshot.currentCueId;
+      f.advance(60001);
+      await pumpEventQueue();
+      expect(p.currentItem?.id, 'catalog:$songId');
+      final audio = catalogAudioForItem(p.currentItem)!;
+      final before = f.plays.length;
+
+      // The queue publishes its restored row before the catalog loan settles.
+      final restored =
+          p.currentMediaItemStream.firstWhere((item) => item?.id == '7');
+      f.advance(60001);
+      await restored.timeout(const Duration(seconds: 2));
+      expect(audio.available, isTrue);
+      await switch (command) {
+        'pause' => p.pause(),
+        'stop' => p.stop(),
+        'exit' => p.leaveCatalog(),
+        _ => p.playTrack(local(21)),
+      };
+      await pumpEventQueue();
+      expect(audio.available, isFalse);
+      final replaced = command == 'replace';
+      expect(f.plays.skip(before), [if (replaced) Uri.file('/fixture/21.mp3')]);
+      expect(p.queue.map((item) => item.id), [replaced ? '21' : '7']);
+      expect(p.isPlaying, replaced);
+      if (!replaced) expect(p.snapshot.currentCueId, cue);
+    });
+  }
   for (final remote in [false, true]) {
     test(
         'same playlist page: manual then explicit then owned stream owned, remote=$remote',

@@ -206,11 +206,10 @@ extension _CatalogListening on PlaybackState {
     final page = buffer.page!;
     final revision = page.revision;
     final result = leaveCatalog();
-    var command = _transportCommandGeneration;
-    var request = _playRequestGeneration;
+    // Pause, Stop and Exit can join the return without changing its transport.
+    final selected = _selectAfterCatalogReturn();
     await result;
-    if (command != _transportCommandGeneration ||
-        request != _playRequestGeneration ||
+    if (!selected() ||
         _catalog != null ||
         buffer.exhausted ||
         !identical(page, recommendations) ||
