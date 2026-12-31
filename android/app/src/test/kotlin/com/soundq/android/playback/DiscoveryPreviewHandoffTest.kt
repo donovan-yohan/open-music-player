@@ -56,6 +56,7 @@ import org.robolectric.util.reflector.Direct
 import org.robolectric.util.reflector.ForType
 import org.robolectric.util.reflector.Reflector.reflector
 import java.io.File
+import java.security.MessageDigest
 import java.time.Duration
 import java.util.concurrent.*
 import kotlin.coroutines.CoroutineContext
@@ -4046,11 +4047,11 @@ class DiscoveryPreviewHandoffTest {
             repo.start()
             f.drain("listening store available") { repo.current(f.graph.session.version()) }
             f.hw.holdOrdinaryReady = true
+            f.hw.trackBindReadiness = true
             f.prepareOrdinary()
             f.drain("native load admitted before withholding journal IO") { f.hw.acceptedLoads.size == 1 }
             runBlocking { withTimeout(8000) { serial.lock() } }
             held = true
-            f.hw.trackBindReadiness = true
             f.hw.holdOrdinaryReady = false
             // A healthy poll cannot prove awaitDeckReady took its own snapshot.
             // Do not inject the output fault until that snapshot has been sampled.
@@ -5121,9 +5122,17 @@ class PreviewHandoffApplication : SoundQApplication() {
                 beforeOrdinary(item.mediaMetadata.extras!!.getLong("trackId"))
                 check(current()); return File.createTempFile("preview-ordinary", ".encoded", graph.directory.apply { mkdirs() }).apply { writeText(item.mediaId) }
             }
-            override fun acquire(item: MediaItem, current: () -> Boolean) = NativePlaybackSource.OwnedTemporary(
-                prepare(item, current), if (hardware.playAlongFixture) "a".repeat(64) else null,
-            )
+            override fun acquire(item: MediaItem, current: () -> Boolean): NativePlaybackSource.OwnedTemporary {
+                val file = prepare(item, current)
+                // Supply the download receipt for BindGate. Otherwise digest IO posts an earlier
+                // NativeListeningJournal.bind continuation indistinguishable from journal IO.
+                val digest = if (hardware.trackBindReadiness) {
+                    MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString("") { "%02x".format(it) }
+                } else null
+                return NativePlaybackSource.OwnedTemporary(
+                    file, if (hardware.playAlongFixture) "a".repeat(64) else null, contentSha256 = digest,
+                )
+            }
         }, accountObserverDispatcher = accountCollector ?: Dispatchers.Main)
 }
 
