@@ -45,6 +45,7 @@ internal val crossfadeChoices:List<Int> = (0..12).toList()
 internal fun endOfQueueLabel(mode:EndOfQueue):String = when(mode) {
     EndOfQueue.Off -> "Off"
     EndOfQueue.ShuffleLibrary -> "Shuffle library"
+    EndOfQueue.ContextRadio -> "Song recommendations"
     EndOfQueue.SimilarTrackRadio -> "Similar-track radio"
     EndOfQueue.DiscoveryRadio -> "Discovery radio"
 }

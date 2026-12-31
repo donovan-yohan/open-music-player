@@ -422,6 +422,12 @@ import com.soundq.android.product.preferences.*
                             model.graph.playlistBlend.acceptedPlan(),model.graph.playlistBlend.capture()?.let(model.graph.playlistBlend::canGenerate)==true,
                             model.graph.playlistBlend.capture()?.let(model.graph.playlistBlend::canRecover)==true,model::playPlaylist,
                             {p,index,track,valid->model.quickQueuePlaylist(p,index,track,valid)},revealOwner,harmonicEntry,
+                            recommendations={admit ->
+                                if (artworkCapture != null && playlistDetail.detail === artworkCapture.detail)
+                                    PlaylistRadioEntry(model, artworkCapture, managementActions, admit, inline = true) {
+                                        blendForeground && destination == "Playlists" && panel == null && settingsRoutes.isEmpty()
+                                    }
+                            },
                             songRadio={admit ->
                                 if (playlistDetail.detail === artworkCapture?.detail && artworkCapture != null)
                                     PlaylistRadioEntry(model, artworkCapture, managementActions, admit) {
@@ -707,7 +713,7 @@ import com.soundq.android.product.preferences.*
                                 com.soundq.android.product.artwork.PlayerArtwork(model.graph,playback,maxWidth,{playerEntry.get()&&panel=="Player"})
                             }})
                     }
-                    "Queue"->QueuePanel(model,playback,model.graph.session.version(),libraryActions,{panel=transportReturn;transportReturn=null},{transportReturn="Queue";panel="Player"},onSave={
+                    "Queue"->QueuePanel(model,playback,model.graph.session.version(),listening,libraryActions,{panel=transportReturn;transportReturn=null},{transportReturn="Queue";panel="Player"},onSave={
                         closeQueueSave()
                         val actions=model.queuePlaylistActions();queueSave=actions
                         actions.capture();actions.reload();panel="QueueSave"

@@ -88,34 +88,34 @@ class SongRadioJourneyTest {
                         added.set(true)
                         return reply("""{"playlist":${summary()},"added":[3],"skipped":[]}""")
                     }
-                    "/api/v1/catalog/recommendations" -> {
-                        val body = JSONObject(request.body!!.utf8())
-                        check(request.method == "POST" && body.getString("mode") == "radio")
-                        catalogSeeds += body.getJSONArray("seedTrackIds").toString()
-                        return MockResponse.Builder().code(404).addHeader("Content-Type", "application/json")
-                            .addHeader("X-SoundQ-Sources", "recordings")
-                            .body("""{"code":"CATALOG_NOT_PUBLISHED","message":"catalog not published"}""").build()
-                    }
                     "/api/v1/radio/recommendations" -> {
                         check(request.method == "POST" && request.headers["Authorization"] == "Bearer synthetic-fixture-access")
                         val body = JSONObject(request.body!!.utf8())
                         val mode = body.getString("mode")
-                        val first = body.getJSONArray("seedTrackIds").getLong(0)
-                        queries += "$mode:${body.getJSONArray("seedTrackIds")}"
+                        if (body.getString("sources") == "catalog") {
+                            check(body.getString("context") == "song" && mode == "playlist" && !body.has("playlistId"))
+                            catalogSeeds += body.getJSONArray("seedTrackIds").toString()
+                            return MockResponse.Builder().code(404).addHeader("Content-Type", "application/json")
+                                .addHeader("X-SoundQ-Sources", "recordings")
+                                .body("""{"code":"CATALOG_NOT_PUBLISHED","message":"catalog not published"}""").build()
+                        }
+                        check(body.getString("context") == "playlist" && body.getLong("playlistId") == 41L)
+                        check(!body.has("seedTrackIds") && body.getString("sources") == "all" && body.getInt("limit") == 5)
+                        queries += "$mode:41"
                         if (queries.size == 1) return MockResponse.Builder().code(503).body("{}").build()
                         val exclude = body.getJSONArray("excludeTrackIds")
-                        val rows = (3..5).filterNot { id -> (0 until exclude.length()).any { exclude.getInt(it) == id } }.joinToString(",") { id ->
-                            if (mode == "mix") """{"track":${track(id)},"reason":"close_tempo","bpm":${117 + id + first}}"""
+                        val rows = (3..5).filterNot { id -> id in members() || (0 until exclude.length()).any { exclude.getInt(it) == id } }.joinToString(",") { id ->
+                            if (mode == "mix") """{"track":${track(id)},"reason":"close_tempo","bpm":${118 + id}}"""
                             else """{"track":${track(id)},"reason":"similar_vibe"}"""
                         }
-                        return reply("""{"algorithmVersion":"owned-radio-$mode-v2","recommendations":[$rows]}""")
+                        return reply("""{"algorithmVersion":"context-radio-v3","recommendations":[$rows]}""")
                     }
                     else -> return fallback.dispatch(request)
                 }
             }
         }
-        fun click(label: String) = compose.onNode(hasText(label) and hasClickAction()).performScrollTo().performClick()
-        fun waitText(label: String) = compose.waitUntil(12000) { compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty() }
+        fun click(label: String) = compose.onNode(hasText(label) and hasClickAction() and hasAnyAncestor(isDialog())).performScrollTo().performClick()
+        fun waitText(label: String) = compose.waitUntil(12000) { compose.onAllNodes(hasText(label) and hasAnyAncestor(isDialog())).fetchSemanticsNodes().isNotEmpty() }
         fun openRadio() = compose.onNodeWithContentDescription("Song radio").assertIsDisplayed().performClick()
         try {
             graph.session.retire()
@@ -123,8 +123,8 @@ class SongRadioJourneyTest {
             compose.waitUntil(12000) { graph.library.state.value.rows.size == 5 }
             val model = compose.runOnIdle { ViewModelProvider(compose.activity)[ProductViewModel::class.java] }
             compose.onNodeWithText("Playlists").performClick()
-            waitText("Night route")
-            click("Night route")
+            compose.waitUntil(12000) { compose.onAllNodesWithText("Night route").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNode(hasText("Night route") and hasClickAction()).performScrollTo().performClick()
             compose.waitUntil(12000) { graph.playlistDetail.capturePlayback() != null }
             compose.waitUntil(12000) { graph.playlistSync.canStart() }
             compose.onNodeWithText("Sync source").assertDoesNotExist()
@@ -136,18 +136,18 @@ class SongRadioJourneyTest {
             compose.onNodeWithText("Sync source").assertDoesNotExist()
             openRadio()
             waitText("Could not load suggestions")
-            assertEquals(listOf("playlist:[1,2]"), queries.toList())
+            assertEquals(listOf("playlist:41"), queries.toList())
             click("Retry")
             waitText("Low tide")
-            assertEquals(listOf("playlist:[1,2]", "playlist:[1,2]"), queries.toList())
-            compose.onNodeWithText("Mix").performClick()
+            assertEquals(listOf("playlist:41", "playlist:41"), queries.toList())
+            compose.onNode(hasText("Mix compatibility") and hasAnyAncestor(isDialog())).performClick()
             waitText("121 BPM · Close tempo")
             capture("mix")
             click("Low tide")
             capture("actions")
             click("Dismiss for this session")
-            compose.onNodeWithText("Low tide").assertDoesNotExist()
-            compose.onNodeWithText("Undo dismissal").performClick()
+            compose.onNode(hasText("Low tide") and hasAnyAncestor(isDialog())).assertDoesNotExist()
+            click("Undo dismissal")
             waitText("Low tide")
             assertTrue(model.playback.value.queue.isEmpty())
             assertTrue(writes.isEmpty())
@@ -155,7 +155,7 @@ class SongRadioJourneyTest {
             click("Low tide")
             click("Download")
             compose.waitUntil(15000) { model.downloads.value.rows.any { it.track.id.value == 3L && it.status == DownloadStatus.Complete } }
-            compose.onNodeWithText("Playlist").performClick()
+            compose.onNode(hasText("Song similarity") and hasAnyAncestor(isDialog())).performClick()
             waitText("Low tide")
             capture("playlist")
             click("Low tide")
@@ -163,7 +163,7 @@ class SongRadioJourneyTest {
             compose.waitUntil(12000) { model.playlistManagement.value.outcome == MutationOutcome.Confirmed }
             assertEquals(listOf("""{"trackIds":[3]}"""), writes.toList())
             assertEquals(listOf(2L, 1L, 3L), model.playlistDetail.value.detail!!.tracks.map { it.id.value })
-            waitText("Based on Low tide")
+            waitText("Based on this playlist")
             assertTrue(model.playback.value.queue.isEmpty())
             compose.onNodeWithContentDescription("Close Song radio").performClick()
             compose.onNodeWithContentDescription("Play playlist").performClick()
@@ -180,9 +180,9 @@ class SongRadioJourneyTest {
             compose.onNode(hasText("Radio after queue") and isToggleable()).assertIsDisplayed().assertIsOff()
             compose.onNodeWithContentDescription("Queue actions").performClick()
             compose.onNodeWithText("Browse similar songs").assertIsDisplayed().performClick()
-            waitText("Based on Morning light")
+            waitText("Based on this playlist")
             waitText("Over water")
-            assertEquals("playlist:[2]", queries.last())
+            assertEquals("playlist:41", queries.last())
             val paused = model.playback.value
             capture("live")
             assertTrue(catalogSeeds.isEmpty())
@@ -217,16 +217,16 @@ class SongRadioJourneyTest {
             compose.waitUntil(10000) { model.playback.value.let { it.isPlaying && it.selectedOccurrence == paused.selectedOccurrence } }
             compose.onNodeWithContentDescription("Queue actions").performClick()
             compose.onNodeWithText("Browse similar songs").performClick()
-            waitText("Based on Morning light")
+            waitText("Based on this playlist")
             compose.waitUntil(22000) { model.playback.value.let {
                 it.isPlaying && it.positionMs > 0 && it.selectedOccurrence == queued.queue[1].occurrenceId
             } }
-            waitText("Based on Over water")
+            waitText("Based on this playlist")
             waitText("Sixth street")
-            assertEquals("playlist:[4,2]", queries.last())
-            compose.onNodeWithText("Mix").performClick()
-            waitText("126 BPM · Close tempo")
-            assertEquals("mix:[4,2]", queries.last())
+            assertEquals("playlist:41", queries.last())
+            compose.onNode(hasText("Mix compatibility") and hasAnyAncestor(isDialog())).performClick()
+            waitText("123 BPM · Close tempo")
+            assertEquals("mix:41", queries.last())
             assertEquals(listOf("[2]"), catalogSeeds.toList())
             compose.onNodeWithContentDescription("Close Song radio").performClick()
             compose.onNode(hasContentDescription("Pause") and hasAnyAncestor(isDialog())).performClick()
@@ -237,9 +237,9 @@ class SongRadioJourneyTest {
             assertEquals(1, writes.size)
             compose.onNodeWithContentDescription("Queue actions").performClick()
             compose.onNodeWithText("Browse similar songs").performClick()
-            waitText("Based on Over water")
+            waitText("Based on this playlist")
             graph.session.retire()
-            compose.waitUntil(10000) { compose.onAllNodesWithText("Based on Over water").fetchSemanticsNodes().isEmpty() }
+            compose.waitUntil(10000) { compose.onAllNodesWithText("Based on this playlist").fetchSemanticsNodes().isEmpty() }
         } catch (error: Throwable) {
             runCatching { capture("failure") }
             throw error

@@ -36,6 +36,7 @@ import soundq.design.generated.SoundQComposeTokens as T
     onQueue:((String)->Unit)?=null,queueEnabled:Boolean=true,revealOwner:RowRevealOwner=remember {RowRevealOwner()},
     artwork:(@Composable (String)->Unit)?=null,
     header:(@Composable ()->Unit)?=null,
+    footer:(@Composable ()->Unit)?=null,
 ) {
     val order=rows.map {it.occurrence}
     val headerCount=if(header!=null)1 else 0
@@ -71,7 +72,7 @@ import soundq.design.generated.SoundQComposeTokens as T
     }
     fun sample(g:PlaylistMemberDragSession):List<QueueItemBounds> {
         list.layoutInfo.visibleItemsInfo.forEach {item ->
-            if(item.index<headerCount)return@forEach
+            if(item.index-headerCount !in order.indices)return@forEach
             val id=item.key as? String ?: return@forEach
             measured[id]=QueueItemBounds(id,item.index-headerCount,item.offset+g.scroll,item.size.toFloat())
         }
@@ -226,6 +227,7 @@ import soundq.design.generated.SoundQComposeTokens as T
                 }
             }
         }
+        if(footer!=null)item(contentType="playlist-recommendations") {footer()}
     }}
 }
 

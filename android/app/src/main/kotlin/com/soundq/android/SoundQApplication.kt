@@ -74,7 +74,10 @@ class AppGraph internal constructor(context: Context, val endpoint: ApiEndpoint,
     val trackDetails=com.soundq.android.data.trackdetails.TrackDetailsRepository(api,library)
     val downloads=com.soundq.android.data.offline.DeviceDownloads(File(directory,"device-downloads"),session,api,mediaClient)
     val playlists=com.soundq.android.data.playlists.PlaylistRepository(api)
-    val playlistDetail=com.soundq.android.data.playlists.PlaylistDetailRepository(api)
+    internal val radios = com.soundq.android.data.ContextRadios(api)
+    val playlistDetail=com.soundq.android.data.playlists.PlaylistDetailRepository(api).apply {
+        onAccepted = { scope, id, detail -> radios.accept(scope, id.value, detail) }
+    }
     val playlistSync=com.soundq.android.data.playlists.PlaylistSourceSyncRepository(api,playlistDetail,com.soundq.android.data.acquisition.IntakeReceipts(File(directory,"playlist-sync-receipts.v1.json")),playlists=playlists)
     val playlistBlend=com.soundq.android.data.playlists.PlaylistBlendRepository(api,playlistDetail,downloads)
     val playlistOrder=com.soundq.android.data.playlists.PlaylistOrderRepository(api,playlistDetail)

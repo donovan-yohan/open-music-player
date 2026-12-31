@@ -13,6 +13,14 @@ data class ListeningPreferences(
 }
 enum class EndOfQueue(internal val token: String) {
     Off("off"), ShuffleLibrary("shuffleLibrary"), SimilarTrackRadio("similarTrackRadio"), DiscoveryRadio("discoveryRadio"),
+    ContextRadio("contextRadio");
+
+    val radioSources: String? get() = when (this) {
+        SimilarTrackRadio -> "library"
+        DiscoveryRadio -> "catalog"
+        ContextRadio -> "all"
+        Off, ShuffleLibrary -> null
+    }
 }
 enum class SwipeQueue { AddToQueue, PlayNext }
 enum class KeyNotation(val wire:String) {

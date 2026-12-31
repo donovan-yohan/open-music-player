@@ -66,6 +66,8 @@ class QueueRadioJourneyTest {
                     }
                     "/api/v1/radio/recommendations" -> {
                         val body = JSONObject(request.body!!.utf8())
+                        if (body.getString("sources") == "catalog") catalog.set(true)
+                        check(body.getString("context") == "song" && body.getInt("limit") == 5)
                         val excluded = body.getJSONArray("excludeTrackIds")
                         val next = (4..6).firstOrNull { id -> (0 until excluded.length()).none { excluded.getInt(it) == id } }
                         if (body.getJSONArray("seedTrackIds").getLong(0) == 2L) browsing += body else ranks += body
@@ -73,11 +75,7 @@ class QueueRadioJourneyTest {
                             val reason = if (it == 4) "close_tempo" else "similar_vibe"
                             """{"track":${track(it)},"reason":"$reason"}"""
                         }.orEmpty()
-                        reply("""{"algorithmVersion":"owned-radio-playlist-v2","recommendations":[$row]}""")
-                    }
-                    "/api/v1/catalog/recommendations" -> {
-                        catalog.set(true)
-                        MockResponse.Builder().code(404).build()
+                        reply("""{"algorithmVersion":"context-radio-v3","recommendations":[$row]}""")
                     }
                     else -> fallback.dispatch(request)
                 }
@@ -139,7 +137,11 @@ class QueueRadioJourneyTest {
             }
             val radio = compose.onNode(hasText("Radio after queue") and isToggleable())
             radio.assertIsOff().performClick()
-            compose.waitUntil(10000) { graph.listeningPreferences.state.value.mode == EndOfQueue.SimilarTrackRadio }
+            compose.waitUntil(10000) { graph.listeningPreferences.state.value.mode == EndOfQueue.ContextRadio }
+            radio.assertIsOn()
+            // The earlier Library-only choice still owns the private, pre-EOF native standby.
+            val settings = graph.listeningPreferences
+            assertTrue(settings.setMode(settings.capture()!!, EndOfQueue.SimilarTrackRadio) { true })
             radio.assertIsOn()
             paused(original.size)
             assertEquals(original, model.playback.value.queue)
@@ -191,7 +193,7 @@ class QueueRadioJourneyTest {
             assertEquals(current.queue, model.playback.value.queue)
             assertEquals(current.selectedOccurrence, model.playback.value.selectedOccurrence)
             assertFalse(catalog.get())
-            assertTrue(ranks.all { it.optString("mode") == "playlist" })
+            assertTrue(ranks.all { it.optString("mode") == "playlist" && it.getString("sources") == "library" })
             assertEquals(listOf("[3,1,2]", "[4,3,1,2]", "[5,4,3,1,2]"), ranks.map { it.getJSONArray("seedTrackIds").toString() })
             capture("off")
         } catch (error: Throwable) {

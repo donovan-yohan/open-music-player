@@ -77,7 +77,7 @@ class SettingsRouteTest {
     @Test fun summariesShowAcceptedStateOrAPlaceholderNeverADefault() {
         assertEquals("Loading…",summary(false,endOfQueueLabel(EndOfQueue.Off)))
         assertEquals("Shuffle library",summary(true,endOfQueueLabel(EndOfQueue.ShuffleLibrary)))
-        assertEquals(listOf("Off","Shuffle library","Similar-track radio","Discovery radio"),EndOfQueue.entries.map(::endOfQueueLabel))
+        assertEquals(listOf("Off","Shuffle library","Similar-track radio","Discovery radio","Song recommendations"),EndOfQueue.entries.map(::endOfQueueLabel))
         assertEquals("Similar-track radio",summary(true,endOfQueueLabel(EndOfQueue.SimilarTrackRadio)))
         assertEquals("Discovery radio",summary(true,endOfQueueLabel(EndOfQueue.DiscoveryRadio)))
         assertEquals("Play next",swipeQueueLabel(SwipeQueue.PlayNext))
@@ -139,9 +139,11 @@ class SettingsLogoutCleanupTest {
         graph.listeningPreferences.load()
         val row = compose.onNode(hasText("End of queue") and hasClickAction())
         row.performScrollTo().assert(hasText("Shuffle library")).performClick()
-        compose.onNode(hasText("Similar-track radio") and isSelectable()).assertIsNotSelected()
+        compose.onNode(hasText("Similar-track radio") and isSelectable()).assertIsNotSelected().assert(hasText("Library only"))
+        compose.onNode(hasText("Song recommendations") and isSelectable()).performScrollTo().assertIsNotSelected()
+            .assert(hasText("Library and available streams"))
         val discovery = compose.onNode(hasText("Discovery radio") and isSelectable())
-        discovery.performScrollTo().assertIsNotSelected().assert(hasText("Play similar songs beyond your Library")).performClick()
+        discovery.performScrollTo().assertIsNotSelected().assert(hasText("Available streams only")).performClick()
         compose.waitUntil(5000) { graph.listeningPreferences.state.value.mode == EndOfQueue.DiscoveryRadio }
         discovery.assertIsSelected()
         compose.onNodeWithContentDescription("Back").performClick()

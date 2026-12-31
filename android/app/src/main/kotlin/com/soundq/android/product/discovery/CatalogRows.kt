@@ -88,12 +88,12 @@ internal class CatalogRowActions(private val model: ProductViewModel, private va
 
 @Composable internal fun CatalogRow(song: CatalogEntry, play: CatalogRowActions, valid: () -> Boolean,
     open: (() -> Unit)? = null, more: (() -> Unit)? = null, reason: Boolean = false,
-    modifier: Modifier = Modifier, compactFacts: Boolean = false) {
+    modifier: Modifier = Modifier, compactFacts: Boolean = false, reasonLabel: String? = null) {
     val kind = song.kind
     val preparing = play.loading === song
     val action = play.action(song, play.observed.value)
     val subtitle = listOf(song.artist, song.album).filter(String::isNotBlank).joinToString(" · ").ifBlank { kind.label }
-    val why = when {
+    val why = reasonLabel ?: when {
         !reason -> kind.label.takeUnless { it == subtitle }
         song.reason == "More by ${song.artist}" -> "Same artist"
         song.reason == "Also on ${song.album}" -> "Same album"

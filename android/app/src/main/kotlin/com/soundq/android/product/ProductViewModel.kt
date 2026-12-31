@@ -154,7 +154,8 @@ class ProductViewModel internal constructor(app:Application,
     fun playPlaylist(capture:com.soundq.android.data.playlists.PlaylistPlaybackCapture,id:TrackId,index:Int=capture.detail.tracks.indices.filter {capture.detail.tracks[it].id==id}.singleOrNull() ?: -1){
         if(capture.detail.tracks.getOrNull(index)?.id!=id)return
         when(val launch=graph.playlistBlend.launchAt(capture,index)) {
-            is com.soundq.android.data.playlists.PlaylistLaunch.Plain->{graph.rememberTracks(launch.tracks);controller.playContext(launch.tracks,launch.index,valid={graph.playlistDetail.ownsPlayback(capture)})}
+            is com.soundq.android.data.playlists.PlaylistLaunch.Plain->{graph.rememberTracks(launch.tracks);controller.playContext(launch.tracks,launch.index,valid={graph.playlistDetail.ownsPlayback(capture)},
+                expectedEpoch=capture.scope.epoch, radioToken=graph.radios.playlist(capture.scope,capture.detail)?.token)}
             is com.soundq.android.data.playlists.PlaylistLaunch.Mixed->{
                 val token=graph.playlistBlend.reserveStart(launch) ?: return
                 controller.playMix(launch.plan,launch.occurrence,token) {accepted->
@@ -168,7 +169,8 @@ class ProductViewModel internal constructor(app:Application,
 
     fun shufflePlaylist(capture:com.soundq.android.data.playlists.PlaylistPlaybackCapture,id:TrackId) {
         val launch=graph.playlistBlend.launch(capture,id,shuffle=true) as? com.soundq.android.data.playlists.PlaylistLaunch.Plain ?: return
-        graph.rememberTracks(launch.tracks);controller.playContext(launch.tracks,launch.index,valid={graph.playlistDetail.ownsPlayback(capture)})
+        graph.rememberTracks(launch.tracks);controller.playContext(launch.tracks,launch.index,valid={graph.playlistDetail.ownsPlayback(capture)},
+                expectedEpoch=capture.scope.epoch, radioToken=graph.radios.playlist(capture.scope,capture.detail)?.token)
     }
     internal val controller=graph.controller
     val playback=controller.state
@@ -431,6 +433,17 @@ class ProductViewModel internal constructor(app:Application,
         rowStart?.let {if(it.source===capture.source && it.index==index && it.current())return}
         val intent=libraryScan?.takeIf {it.source===capture.source}?.select(controller) ?: controller.captureContextRead()
         if(!intent())return
+        val end = graph.listeningPreferences.state.value
+        if (end.ready && !end.error && end.mode.radioSources != null &&
+            graph.session.remoteCurrent(capture.scope) && graph.library.ownsPlayback(capture)) {
+            val track = expectedRows[index]
+            if (controller.keepPlayingLibraryContext(capture, listOf(track), radio = true)) return
+            val page = graph.radios.library(capture.scope, track.id)
+            graph.rememberTracks(listOf(track))
+            controller.playContext(listOf(track), 0, valid = { graph.library.ownsPlayback(capture) &&
+                graph.listeningPreferences.state.value === end }, expectedEpoch = capture.scope.epoch, radioToken = page.token)
+            return
+        }
         val request=RowStart(capture.source,index,intent)
         rowStart=request
         viewModelScope.launch {

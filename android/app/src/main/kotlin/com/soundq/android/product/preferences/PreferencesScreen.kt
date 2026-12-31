@@ -258,7 +258,12 @@ private const val CLEAR_FAILED="Couldn’t clear some audio"
     EndOfQueueControl(owner,valid) {choice,enabled,select->
         Column(Modifier.fillMaxWidth().selectableGroup()) {
             for(mode in EndOfQueue.entries)SoundQSettingsChoiceRow(endOfQueueLabel(mode),choice==mode,
-                {select(mode)},supporting=if(mode==EndOfQueue.DiscoveryRadio)"Play similar songs beyond your Library" else null,
+                {select(mode)},supporting=when(mode) {
+                    EndOfQueue.ContextRadio -> "Library and available streams"
+                    EndOfQueue.SimilarTrackRadio -> "Library only"
+                    EndOfQueue.DiscoveryRadio -> "Available streams only"
+                    else -> null
+                },
                 enabled=enabled)
         }
     }
@@ -266,14 +271,15 @@ private const val CLEAR_FAILED="Couldn’t clear some audio"
 
 @Composable internal fun QueueRadioSwitch(owner:EndOfQueuePreferences,valid:()->Boolean) {
     EndOfQueueControl(owner,valid) {choice,enabled,select->
-        val radio=choice==EndOfQueue.SimilarTrackRadio||choice==EndOfQueue.DiscoveryRadio
+        val radio=choice?.radioSources != null
         SoundQSettingsSwitchRow("Radio after queue",radio,
-            {on->select(if(on)EndOfQueue.SimilarTrackRadio else EndOfQueue.Off)},
+            {on->select(if(on)EndOfQueue.ContextRadio else EndOfQueue.Off)},
             supporting=when(choice) {
-                EndOfQueue.SimilarTrackRadio->"Similar songs from your Library"
-                EndOfQueue.DiscoveryRadio->"Similar songs beyond your Library"
+                EndOfQueue.ContextRadio->"Library and available streams"
+                EndOfQueue.SimilarTrackRadio->"Library only"
+                EndOfQueue.DiscoveryRadio->"Available streams only"
                 EndOfQueue.ShuffleLibrary->"Your Library will shuffle instead"
-                EndOfQueue.Off->"Playback stops at the end"
+                EndOfQueue.Off->"Off · Enable Library and available streams"
                 null->null
             },enabled=enabled)
     }

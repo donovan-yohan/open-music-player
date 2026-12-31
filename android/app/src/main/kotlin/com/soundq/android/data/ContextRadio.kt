@@ -1,0 +1,200 @@
+package com.soundq.android.data
+
+import com.soundq.android.data.discovery.NoCatalogSnapshot
+import com.soundq.android.data.playlists.PlaylistDetail
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.UUID
+import kotlin.random.Random
+
+internal data class RadioPageState(val mode: SongRadioMode, val variation: Int,
+    val ranked: List<RadioPick>? = null, val failed: Boolean = false, val unpublished: Boolean = false, val request: Any = Any(),
+    val sources: String = "all", val hidden: List<RadioPick> = emptyList(), val earlier: List<RadioPick> = emptyList()) {
+    val rows = ranked?.filterNot { it in hidden }
+    fun reset() = copy(ranked = null, failed = false, unpublished = false, request = Any(), earlier = emptyList())
+}
+
+/** One in-memory cursor. A read never consumes a row or confers playback authority. */
+internal class ContextRadio(val scope: AccountScope, val key: RadioSourceKey, private val api: SoundQApi,
+    members: List<TrackId> = emptyList()) {
+    @Volatile private var members = members
+    @Synchronized fun membership(ids: List<TrackId>) {
+        if (members == ids) return
+        revision++
+        members = ids
+        val page = mutable.value
+        mutable.value = page.reset()
+    }
+    val token = UUID.randomUUID().toString()
+    private val loading = Mutex()
+    private val mutable = MutableStateFlow(RadioPageState(SongRadioMode.Playlist, key.variation))
+    val state: StateFlow<RadioPageState> = mutable
+    private val tracks = linkedSetOf<TrackId>()
+    private val recordings = linkedSetOf<String>()
+    @Volatile private var retired = false
+    @Volatile var revision = 0L
+        private set
+    fun captureMode(): () -> Boolean {
+        val expected = revision
+        return { !retired && revision == expected && api.session.remoteCurrent(scope) }
+    }
+
+    fun current(page: RadioPageState) = !retired && mutable.value === page && api.session.remoteCurrent(scope)
+    @Synchronized fun retire() { retired = true; revision++ }
+
+    @Synchronized fun restrict(sources: String): RadioPageState {
+        val page = mutable.value
+        if (!retired && page.sources != sources) {
+            revision++
+            mutable.value = page.reset().copy(sources = sources)
+        }
+        return mutable.value
+    }
+
+    // Explicit Play beyond Library must not change the queue's persisted source restriction.
+    @Synchronized fun catalogStation(): ContextRadio {
+        val page = mutable.value
+        if (page.sources == "catalog" && page.rows != null) return this
+        return ContextRadio(scope, key, api, members).also {
+            it.mutable.value = page.reset().copy(sources = "catalog", earlier = page.earlier)
+            it.recordings.addAll(recordings)
+        }
+    }
+
+    @Synchronized fun dismiss(page: RadioPageState, row: RadioPick) {
+        if (mutable.value !== page || retired || page.rows?.none { it === row } != false) return
+        revision++
+        mutable.value = page.copy(hidden = (page.hidden + row).takeLast(100), request = Any())
+    }
+
+    @Synchronized fun undo(page: RadioPageState) {
+        if (mutable.value !== page || retired || page.hidden.isEmpty()) return
+        revision++
+        val restored = page.hidden.last()
+        val next = if (page.ranked?.contains(restored) == true) page else page.reset()
+        mutable.value = next.copy(hidden = page.hidden.dropLast(1), request = Any())
+    }
+
+    @Synchronized fun change(page: RadioPageState, mode: SongRadioMode = page.mode, advance: Boolean = false) {
+        if (mutable.value !== page || retired) return
+        revision++
+        mutable.value = page.reset().copy(mode = mode,
+            variation = if (mode == page.mode) Random.nextInt(Int.MAX_VALUE) else page.variation,
+            earlier = if (advance) (page.earlier + page.rows.orEmpty()).takeLast(100) else emptyList())
+    }
+
+    fun consume(page: RadioPageState, row: RadioPick) {
+        if (page.rows?.firstOrNull() === row) acceptStandby(page, row)
+    }
+
+    @Synchronized fun acceptStandby(page: RadioPageState, row: RadioPick) {
+        if (retired || mutable.value !== page || page.rows?.none { it === row } != false) return
+        // Native standby may bypass an already queued or withdrawn candidate.
+        val consumed = page.rows.takeWhile { it !== row } + row
+        consumed.forEach { pick -> when (pick) {
+            is RadioRecommendation -> tracks.add(pick.track.id)
+            is RadioPick.Stream -> recordings.add(pick.recording.mbid)
+        } }
+        val remaining = page.ranked.orEmpty() - consumed.toSet()
+        mutable.value = page.copy(ranked = remaining.takeIf { rows -> rows.any { it !in page.hidden } }, request = Any())
+    }
+
+    /** Only playback exhausts a fully dismissed preview. A real empty reply stays terminal. */
+    @Synchronized fun continuation(): RadioPageState {
+        val page = mutable.value
+        if (!retired && !page.ranked.isNullOrEmpty() && page.rows.isNullOrEmpty())
+            mutable.value = page.copy(ranked = null, request = Any())
+        return mutable.value
+    }
+
+    suspend fun load(page: RadioPageState, queued: Set<TrackId>,
+        calls: com.soundq.android.data.discovery.DiscoveryCalls? = null, heard: List<TrackId> = emptyList(), valid: () -> Boolean): RadioPageState? = loading.withLock {
+        if (!valid() || retired) return@withLock null
+        if (!current(page)) {
+            // A preview and EOF can have waited on the same request, not on a new mode or cursor.
+            return@withLock mutable.value.takeIf { it.request === page.request && current(it) }
+        }
+        if (calls != null && page.unpublished) throw NoCatalogSnapshot()
+        if (page.rows != null || page.failed) return@withLock page
+        val excluded = page.earlier + page.hidden
+        val (ids, mbids) = synchronized(this) {
+            (tracks + queued + excluded.mapNotNull { (it as? RadioRecommendation)?.track?.id }).toList() to
+                (recordings + excluded.mapNotNull { (it as? RadioPick.Stream)?.recording?.mbid }).toList()
+        }
+        val next = try {
+            val rows = runInterruptible(Dispatchers.IO) {
+                val source = if (key.context == "song" && heard.isNotEmpty()) key.copy(seeds = heard) else key
+                api.contextRadio(scope, source, if (mbids.isEmpty()) ids.take(128) else ids.takeLast(116), mbids.takeLast(32), page.mode, page.sources,
+                    variation = page.variation, calls = calls, queued = ids.toSet()) { current(page) && valid() }
+            }.filterNot { row -> when (row) {
+                is RadioRecommendation -> row.track.id in members
+                is RadioPick.Stream -> row.recording.mbid in mbids
+            } }
+            page.copy(ranked = rows)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+        catch (failure: Exception) {
+            if (calls != null) throw failure // Explicit stations distinguish unpublished and retryable failures.
+            if (failure is NoCatalogSnapshot && page.sources == "catalog")
+                page.copy(ranked = emptyList(), unpublished = true)
+            else page.copy(failed = true)
+        }
+        if (valid() && current(page) && mutable.compareAndSet(page, next)) next else null
+    }
+}
+
+/** Only a random handle crosses MediaSession. Never trust caller-provided playlist IDs or grants. */
+internal class ContextRadios(private val api: SoundQApi) {
+    private val pages = linkedMapOf<String, ContextRadio>()
+    private var playingAnchor: String? = null
+    private var playingToken: String? = null
+
+    // Only the service can pin a page. Browsing or preparing a replacement is not acceptance.
+    @Synchronized fun playing(anchor: String?, token: String?) {
+        playingAnchor = anchor
+        playingToken = token
+    }
+
+    @Synchronized fun find(scope: AccountScope, token: String?): ContextRadio? = pages[token]?.takeIf {
+        it.scope.epoch == scope.epoch && it.scope.accountId == scope.accountId
+    }
+    // Only an accepted repository write can replace membership, never a retained UI capture.
+    @Synchronized fun accept(scope: AccountScope, id: Long, detail: PlaylistDetail?) {
+        val page = pages.values.firstOrNull { it.scope.epoch == scope.epoch && it.key.playlistId == id } ?: return
+        if (detail == null || detail.playlist.draft.isPublic || !detail.canManage) {
+            pages.remove(page.token)?.retire()
+        } else page.membership(detail.tracks.map { it.id })
+    }
+    @Synchronized fun playlist(scope: AccountScope, detail: PlaylistDetail): ContextRadio? {
+        if (detail.playlist.draft.isPublic || !detail.canManage) return null
+        val key = RadioSourceKey(playlistId = detail.playlist.id.value)
+        return pages.values.firstOrNull { it.scope.epoch == scope.epoch && it.key == key }
+            ?: register(ContextRadio(scope, key, api, detail.tracks.map { it.id }))
+    }
+    @Synchronized fun library(scope: AccountScope, id: TrackId) = register(ContextRadio(scope,
+        RadioSourceKey(library = true, seeds = listOf(id), variation = Random.nextInt(Int.MAX_VALUE)), api))
+
+    private val queues = mutableMapOf<String, String>()
+    @Synchronized fun queue(scope: AccountScope, anchor: String, token: String?, seeds: List<TrackId>): ContextRadio? {
+        if (token != null) return find(scope, token)
+        find(scope, queues[anchor])?.let { return it }
+        if (seeds.isEmpty()) return null
+        return register(ContextRadio(scope, RadioSourceKey(seeds = seeds.distinct().take(8)), api)).also {
+            queues[anchor] = it.token
+        }
+    }
+
+    private fun register(page: ContextRadio): ContextRadio {
+        if (pages.size >= 24) {
+            val active = playingToken ?: queues[playingAnchor]
+            val token = pages.keys.first { it != active }
+            pages.remove(token)?.retire()
+            queues.values.remove(token)
+        }
+        pages[page.token] = page
+        return page
+    }
+}
