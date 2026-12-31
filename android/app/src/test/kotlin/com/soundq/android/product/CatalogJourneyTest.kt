@@ -977,9 +977,10 @@ class CatalogJourneyTest {
         see("Now playing")
         browseQueueRadio()
         see("Based on this playlist"); tap("Play beyond Library")
-        waitFor("catalog result") { ui.onAllNodes(hasText("Could not load music") or
+        waitFor("catalog result") { ui.onAllNodes(hasText("Could not load music") or hasText("Couldn’t start radio. Try again.") or
             hasText("Radio beyond your Library isn’t available")).fetchSemanticsNodes().isNotEmpty() }
         ui.onNodeWithText("Could not load music").assertDoesNotExist()
+        ui.onNodeWithText("Couldn’t start radio. Try again.").assertDoesNotExist()
         see("Radio beyond your Library isn’t available")
         ui.onNodeWithText("Play beyond Library").assertDoesNotExist()
         ui.onNode(hasText("Song similarity") and hasAnyAncestor(isDialog())).assertIsDisplayed().performClick()
@@ -1170,7 +1171,7 @@ class CatalogJourneyTest {
         // The preview waits on the Compose caller's clock. Drive its two-second
         // handoff deadline directly instead of relying on one frame per assertion poll.
         ui.mainClock.advanceTimeBy(2_000)
-        see("Could not load music")
+        see("Couldn’t start radio. Try again.")
         assertEquals(0L, app.hardware.identity(2))
         assertTrue(app.hardware.isPlaying(standby.deck))
         (app.renderer as HeldCut).publish = true
@@ -1222,7 +1223,7 @@ class CatalogJourneyTest {
         see("Now playing")
         browseQueueRadio()
         see("Based on this playlist"); tap("Play beyond Library")
-        see(if (stream) "No full songs available for radio" else "Could not load music")
+        see(if (stream) "No full songs available for radio" else "Couldn’t start radio. Try again.")
         assertEquals("[7]", ranks.single().getJSONArray("seedTrackIds").toString())
         assertEquals(original.selectedOccurrence, model.playback.value.selectedOccurrence)
         assertEquals(standby, player.preparedNaturalSuccessor(tail))

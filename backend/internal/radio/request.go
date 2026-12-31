@@ -26,10 +26,14 @@ type Context struct {
 	Sources      string
 	ExcludeMBIDs []string
 	Variation    int32
+	Offset       int
 }
 
 func (c Context) valid(seeds []int64) bool {
 	if c.Sources != "library" && c.Sources != "all" && c.Sources != "catalog" || c.Variation < 0 || len(c.ExcludeMBIDs) > 32 {
+		return false
+	}
+	if c.Offset < 0 || c.Offset > 2*CandidateLimit {
 		return false
 	}
 	for _, id := range c.ExcludeMBIDs {

@@ -1241,15 +1241,15 @@ class SoundQApi internal constructor(
      */
     internal fun contextRadio(scope: AccountScope, key: RadioSourceKey, exclusions: List<TrackId>, mbids: List<String>,
         mode: SongRadioMode, sources: String, limit: Int = 5, variation: Int = key.variation,
-        calls: DiscoveryCalls? = null, queued: Set<TrackId> = emptySet(), valid: () -> Boolean): List<RadioPick> {
-        val request = RadioRecommendationsJson.request(key, exclusions, mbids, limit, mode, sources, variation)
+        calls: DiscoveryCalls? = null, offset: Int = 0, valid: () -> Boolean): List<RadioPick> {
+        val request = RadioRecommendationsJson.request(key, exclusions, mbids, limit, mode, sources, variation, offset)
         val body = authorized(scope, RadioRecommendationsJson.PATH, "POST", request,
             calls = calls, readOnly = false, valid = valid, expectedStatus = 200)
         val ranked = RadioRecommendationsJson.parse(body, (key.seeds + exclusions).toSet(),
             (mbids + listOfNotNull(key.seedMbid)).toSet(), limit, mode, sources)
         session.checkRemote(scope)
         if (!valid()) throw SafeFailure(SafeFailure.Reason.Retired)
-        return ranked.filterNot { it is RadioRecommendation && it.track.id in queued }
+        return ranked
     }
 
     fun descriptor(scope: AccountScope, track: TrackId, valid: () -> Boolean = { true }): AudioDescriptor =

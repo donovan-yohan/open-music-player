@@ -288,6 +288,11 @@ func decodeRadioRequest(body io.Reader) (radio.Request, error) {
 			if err := d.Decode(&selection.Sources); err != nil || selection.Sources == "" {
 				return radio.Request{}, radio.ErrInvalidRequest
 			}
+		case "offset":
+			selection.Offset = -1
+			if err := d.Decode(&selection.Offset); err != nil {
+				return radio.Request{}, radio.ErrInvalidRequest
+			}
 		case "variation":
 			selection.Variation = -1
 			if err := d.Decode(&selection.Variation); err != nil {
@@ -340,7 +345,7 @@ func decodeRadioRequest(body io.Reader) (radio.Request, error) {
 			return radio.Request{}, radio.ErrInvalidRequest
 		}
 		r, err = radio.NewContextRequest(seeds, excludes, limit, mode, selection)
-	case seen["playlistId"] || seen["sources"] || seen["variation"] || seen["seedMbid"] || seen["excludeMbids"]:
+	case seen["playlistId"] || seen["sources"] || seen["offset"] || seen["variation"] || seen["seedMbid"] || seen["excludeMbids"]:
 		return radio.Request{}, radio.ErrInvalidRequest
 	case seen["mode"]:
 		r, err = radio.NewModeRequest(seeds, excludes, limit, mode)

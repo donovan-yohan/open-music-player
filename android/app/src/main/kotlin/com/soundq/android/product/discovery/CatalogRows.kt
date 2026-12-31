@@ -72,7 +72,9 @@ internal class CatalogRowActions(private val model: ProductViewModel, private va
                 else if (current()) error = message
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: NoCatalogSnapshot) { if (current()) radioUnavailable = true }
-            catch (_: Exception) { if (current()) error = "Could not load music" }
+            catch (_: Exception) {
+                if (current()) error = if (play is CatalogPlay.Radio) "Couldn’t start radio. Try again." else "Could not load music"
+            }
             finally { if (operation === token) { loading = null; operation = null } }
         }
     }

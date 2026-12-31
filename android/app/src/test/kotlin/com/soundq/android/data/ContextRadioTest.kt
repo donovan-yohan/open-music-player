@@ -4,6 +4,7 @@ import com.soundq.android.data.playlists.*
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlinx.coroutines.*
+import kotlinx.serialization.json.*
 import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.RecordedRequest
@@ -48,6 +49,47 @@ class ContextRadioTest {
         assertTrue(load().rows!!.isEmpty())
         assertEquals("""{"context":"playlist","mode":"playlist","sources":"all","playlistId":41,"excludeTrackIds":[8,2],"excludeMbids":["$mbid"],"limit":5}""",
             f.server.takeRequest(2, SECONDS)!!.body!!.utf8())
+    } }
+
+    @Test fun longStationScansPastTheWireWindowWithoutRepeatingOrCachingLocalRejections() = HttpsFixture().use { f -> runBlocking {
+        val account = session(f)
+        val page = ContextRadio(account.capture()!!, RadioSourceKey(playlistId = 41), SoundQApi(account, f.client))
+        val ids = (1..100).map { mbid.dropLast(3) + it.toString().padStart(3, '0') }
+        f.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = Json.parseToJsonElement(request.body!!.utf8()).jsonObject
+                val excluded = body["excludeMbids"]?.jsonArray.orEmpty().map { it.jsonPrimitive.content }
+                check(excluded.size <= 32)
+                val offset = body["offset"]?.jsonPrimitive?.int ?: 0
+                return response((ids - excluded.toSet()).drop(offset).take(5).joinToString(",") { stream.replace(mbid, it) })
+            }
+        }
+        page.restrict("catalog")
+        suspend fun next() = checkNotNull(page.load(page.continuation(), emptySet()) { true })
+        for (id in ids) {
+            val head = next()
+            val row = head.rows?.firstOrNull() as? RadioPick.Stream
+            assertEquals("lost rank $id", id, row?.recording?.mbid)
+            page.consume(head, checkNotNull(row))
+        }
+        val end = next()
+        assertTrue(end.rows!!.isEmpty())
+        assertSame(end, next())
+        assertTrue(f.server.requestCount <= 24)
+    } }
+
+    @Test fun queuedTracksOutsideTheRequestDoNotMakeAFalseEnd() = HttpsFixture().use { f -> runBlocking {
+        val account = session(f)
+        val page = ContextRadio(account.capture()!!, RadioSourceKey(library = true), SoundQApi(account, f.client))
+        val queued = (1L..133).mapTo(linkedSetOf(), ::TrackId)
+        f.server.enqueue(response((129..133).joinToString(",") { track(it) }))
+        f.server.enqueue(response(track(134)))
+        val preview = checkNotNull(page.load(page.restrict("library"), queued) { true })
+        assertEquals(134L, (preview.rows?.singleOrNull() as? RadioRecommendation)?.track?.id?.value)
+        f.server.takeRequest(2, SECONDS)!!
+        val body = Json.parseToJsonElement(f.server.takeRequest(2, SECONDS)!!.body!!.utf8()).jsonObject
+        assertEquals(5, body.getValue("offset").jsonPrimitive.int)
+        assertEquals(128, body.getValue("excludeTrackIds").jsonArray.size)
     } }
 
     @Test fun orderedMembershipAndSourceEditsRetireOnlyTheirOwnAcceptedPage() = HttpsFixture().use { f -> runBlocking {

@@ -166,6 +166,40 @@ func TestContextRadioLibraryAndMixShareListeningEvidence(t *testing.T) {
 	}
 }
 
+func TestContextRadioOffsetAdvancesBeforeStorageWithoutExpandingProbes(t *testing.T) {
+	f := newCatalogFixture(t, CatalogOptions{})
+	seed := newRadioSeed(t, f.db, t.Context())
+	first := seed(f.account, "First", "Same artist", "radio/anchor", 180000, 120)
+	last := int64(0)
+	for i := 0; i < 70; i++ {
+		last = seed(f.account, fmt.Sprintf("Song %d", i), "Same artist", fmt.Sprintf("radio/song-%d", i), 180000, 120)
+	}
+	var probes atomic.Int32
+	read := contextRadio(t, f, starterProbe(func(key string) (*storage.ObjectInfo, error) {
+		probes.Add(1)
+		return &storage.ObjectInfo{Size: 4096}, nil
+	}))
+	get := func(offset int) []contextChoice {
+		probes.Store(0)
+		rows := read(f.account, fmt.Sprintf(`{"context":"song","seedTrackIds":[%d],"mode":"playlist","sources":"library","offset":%d}`, first, offset))
+		if probes.Load() > radio.ProbeLimit {
+			t.Fatalf("offset %d caused %d storage probes", offset, probes.Load())
+		}
+		return rows
+	}
+	if rows := get(0); len(rows) != 5 || rows[0].Track.ID == last {
+		t.Fatalf("unexpected first window: %+v", rows)
+	}
+	if rows := get(69); len(rows) != 1 || rows[0].Track.ID != last || probes.Load() != 1 {
+		t.Fatalf("wrong tail after advancing past the probe budget: %+v, probes=%d", rows, probes.Load())
+	}
+	for _, offset := range []int{70, 2 * radio.CandidateLimit} {
+		if rows := get(offset); len(rows) != 0 || probes.Load() != 0 {
+			t.Fatalf("offset %d should terminate without another probe", offset)
+		}
+	}
+}
+
 func TestContextRadioOrdersGrantedRecordingsAndOwnedTracks(t *testing.T) {
 	f := newCatalogFixture(t, CatalogOptions{})
 	artist := uuid.NewString()
@@ -194,6 +228,9 @@ func TestContextRadioOrdersGrantedRecordingsAndOwnedTracks(t *testing.T) {
 	rows := read(f.account, body)
 	if len(rows) != 2 || rows[0].Recording == nil || rows[0].Recording.SourceID != grant.SourceID || rows[0].Recording.CanSave || rows[1].Track.ID != other {
 		t.Fatalf("should prefer directly related, approved recording without saving: %+v", rows)
+	}
+	if tail := read(f.account, strings.TrimSuffix(body, "}")+`,"offset":1}`); len(tail) != 1 || tail[0].Track.ID != other {
+		t.Fatalf("mixed page did not advance past the granted recording: %+v", tail)
 	}
 	for _, filtered := range []string{strings.Replace(body, `"all"`, `"library"`, 1), fmt.Sprintf(`%s,"excludeMbids":[%q]}`, body[:len(body)-1], unsaved.MBID)} {
 		if got := read(f.account, filtered); len(got) != 1 || got[0].Track.ID != other {

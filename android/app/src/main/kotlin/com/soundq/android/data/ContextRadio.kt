@@ -11,11 +11,22 @@ import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 import kotlin.random.Random
 
+internal data class RadioWindow(val ids: List<TrackId>, val mbids: List<String>, val offset: Int = 0)
+
+internal fun List<RadioPick>.outside(tracks: Set<TrackId>, recordings: Set<String>) = filterNot { row ->
+    when (row) {
+        is RadioRecommendation -> row.track.id in tracks
+        is RadioPick.Stream -> row.recording.mbid in recordings
+    }
+}
+
 internal data class RadioPageState(val mode: SongRadioMode, val variation: Int,
     val ranked: List<RadioPick>? = null, val failed: Boolean = false, val unpublished: Boolean = false, val request: Any = Any(),
-    val sources: String = "all", val hidden: List<RadioPick> = emptyList(), val earlier: List<RadioPick> = emptyList()) {
+    val sources: String = "all", val hidden: List<RadioPick> = emptyList(), val earlier: List<RadioPick> = emptyList(),
+    val window: RadioWindow? = null, val filtered: Boolean = false) {
     val rows = ranked?.filterNot { it in hidden }
-    fun reset() = copy(ranked = null, failed = false, unpublished = false, request = Any(), earlier = emptyList())
+    fun reset() = copy(ranked = null, failed = false, unpublished = false, request = Any(), earlier = emptyList(),
+        window = null, filtered = false)
 }
 
 /** One in-memory cursor. A read never consumes a row or confers playback authority. */
@@ -110,8 +121,8 @@ internal class ContextRadio(val scope: AccountScope, val key: RadioSourceKey, pr
     /** Playback retries failed reads and fully dismissed previews. A real empty reply stays terminal. */
     @Synchronized fun continuation(): RadioPageState {
         val page = mutable.value
-        if (!retired && (page.failed || !page.ranked.isNullOrEmpty() && page.rows.isNullOrEmpty()))
-            mutable.value = page.copy(ranked = null, failed = false, request = Any())
+        if (!retired && (page.failed || page.filtered || !page.ranked.isNullOrEmpty() && page.rows.isNullOrEmpty()))
+            mutable.value = page.copy(ranked = null, failed = false, filtered = false, request = Any())
         return mutable.value
     }
 
@@ -126,27 +137,41 @@ internal class ContextRadio(val scope: AccountScope, val key: RadioSourceKey, pr
         if (page.rows != null || page.failed) return@withLock page
         val excluded = page.earlier + page.hidden
         val (ids, mbids) = synchronized(this) {
-            (tracks + queued + excluded.mapNotNull { (it as? RadioRecommendation)?.track?.id }).toList() to
-                (recordings + excluded.mapNotNull { (it as? RadioPick.Stream)?.recording?.mbid }).toList()
+            (tracks + queued + excluded.mapNotNull { (it as? RadioRecommendation)?.track?.id }) to
+                (recordings + excluded.mapNotNull { (it as? RadioPick.Stream)?.recording?.mbid })
         }
         val next = try {
-            val rows = runInterruptible(Dispatchers.IO) {
-                val source = if (key.context == "song" && heard.isNotEmpty()) key.copy(seeds = heard) else key
-                api.contextRadio(scope, source, if (mbids.isEmpty()) ids.take(128) else ids.takeLast(116), mbids.takeLast(32), page.mode, page.sources,
-                    variation = page.variation, calls = calls, queued = ids.toSet()) { current(page) && valid() }
-            }.filterNot { row -> when (row) {
-                is RadioRecommendation -> row.track.id in members
-                is RadioPick.Stream -> row.recording.mbid in mbids
-            } }
-            page.copy(ranked = rows)
+            val source = if (key.context == "song" && heard.isNotEmpty()) key.copy(seeds = heard) else key
+            runInterruptible(Dispatchers.IO) {
+                readWindow(page, source, ids, mbids, calls) { current(page) && valid() }
+            }
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (failure: Exception) {
+            if (failure is SafeFailure && failure.reason == SafeFailure.Reason.Retired && !current(page)) return@withLock null
             if (calls != null) throw failure // Explicit stations distinguish unpublished and retryable failures.
             if (failure is NoCatalogSnapshot && page.sources == "catalog")
                 page.copy(ranked = emptyList(), unpublished = true)
             else page.copy(failed = true)
         }
         if (valid() && current(page) && mutable.compareAndSet(page, next)) next else null
+    }
+
+    private fun readWindow(page: RadioPageState, source: RadioSourceKey, ids: Set<TrackId>, mbids: Set<String>,
+        calls: com.soundq.android.data.discovery.DiscoveryCalls?, valid: () -> Boolean): RadioPageState {
+        // Once the exclusion lists fill, freeze the wire prefix. Sliding it would change the ranks under the offset.
+        var window = page.window ?: RadioWindow(ids.take(if (mbids.isEmpty()) 128 else 116), mbids.take(32))
+        val blocked = ids + members
+        repeat(3) {
+            val raw = api.contextRadio(scope, source, window.ids, window.mbids, page.mode, page.sources,
+                variation = page.variation, calls = calls, offset = window.offset, valid = valid)
+            if (raw.isEmpty()) return page.copy(ranked = emptyList(), filtered = false)
+            val rows = raw.outside(blocked, mbids)
+            val advance = page.window != null || ids.size > window.ids.size || mbids.size > window.mbids.size || rows.size < raw.size
+            if (!advance) return page.copy(ranked = rows)
+            window = window.copy(offset = (window.offset + raw.size).coerceAtMost(RadioRecommendationsJson.MAX_OFFSET))
+            if (rows.isNotEmpty()) return page.copy(ranked = rows, window = window)
+        }
+        return page.copy(ranked = emptyList(), window = window, filtered = true)
     }
 }
 

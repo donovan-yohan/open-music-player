@@ -2301,6 +2301,42 @@ class DiscoveryPreviewHandoffTest {
         }))
     }
 
+    @Test fun streamsOnlyMixEditDuringAutomaticRankingDiscardsOldPageAndContinues() = Fixture().use { f ->
+        val station = Station(f)
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        val modes = CopyOnWriteArrayList<String>()
+        f.app.radioReply = { request ->
+            val body = JSONObject(request.body!!.utf8())
+            check(body.getString("sources") == "catalog")
+            modes += body.getString("mode")
+            when (modes.size) {
+                1 -> {
+                    entered.countDown(); check(release.await(10, TimeUnit.SECONDS))
+                    contextReply("""{"reason":"same_artist","recording":${station.entry(0)}}""")
+                }
+                2 -> contextReply("""{"reason":"close_tempo","bpm":120,"recording":${station.entry(1)}}""")
+                else -> contextReply("")
+            }
+        }
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val track = Track(TrackId(11), "First", durationMs = 6000)
+        f.graph.rememberTracks(listOf(track))
+        val page = f.graph.radios.library(f.scope, track.id)
+        f.projection.playContext(listOf(track), 0, radioToken = page.token)
+        f.drain("playing") { f.player.isPlaying && f.hw.isPlaying(0) }
+        try {
+            f.finishSong()
+            f.drain("ranking in progress") { entered.count == 0L }
+            page.change(page.state.value, SongRadioMode.Mix)
+        } finally { release.countDown() }
+        f.drain("new Mix stream plays without another Play command") {
+            f.player.isPlaying && f.graph.catalogNow.value?.song?.mbid == station.ids[1]
+        }
+        assertEquals(listOf("playlist", "mix"), modes.take(2))
+        assertEquals(listOf(1), station.streamed.toList())
+        assertSame(page, f.graph.catalogNow.value?.automaticPage)
+    }
+
     @Test fun streamsOnlyDismissedPreviewRefillsAtNaturalEnd() = Fixture().use { f ->
         val station = Station(f, pageSize = 1)
         f.chooseEnd(EndOfQueue.DiscoveryRadio)

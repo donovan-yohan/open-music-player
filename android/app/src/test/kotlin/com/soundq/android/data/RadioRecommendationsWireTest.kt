@@ -24,7 +24,7 @@ class RadioRecommendationsWireTest {
 
     private fun SoundQApi.songRadio(scope: AccountScope, query: SongRadioQuery, mode: SongRadioMode,
         valid: () -> Boolean) = contextRadio(scope, RadioSourceKey(seeds = query.seeds), query.excluded.take(128),
-            emptyList(), mode, "library", queued = query.excluded, valid = valid)
+            emptyList(), mode, "library", valid = valid).outside(query.excluded, emptySet())
 
     private val seeds = listOf(TrackId(1), TrackId(2), TrackId(12))
     private val exclusions = listOf(TrackId(7))

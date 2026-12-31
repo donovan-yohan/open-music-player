@@ -44,6 +44,7 @@ internal class SongRadioQuery(newestFirst: List<TrackId>, upcoming: List<TrackId
 internal object RadioRecommendationsJson {
     const val PATH = "/radio/recommendations"
     const val ALGORITHM_VERSION = "context-radio-v3"
+    const val MAX_OFFSET = 512
     private val positiveInteger = Regex("[1-9][0-9]{0,18}")
     private val recordingKeys = setOf("kind", "mbid", "title", "artist", "album", "version", "releaseDate",
         "durationMs", "sourceId", "canSave", "reason", "artistMbids", "albumMbid")
@@ -51,7 +52,8 @@ internal object RadioRecommendationsJson {
     private val allowedTrackKeys = requiredTrackKeys + setOf("artist", "album")
 
     fun request(key: RadioSourceKey, exclusions: List<TrackId>, mbids: List<String>, limit: Int,
-        mode: SongRadioMode, sources: String, variation: Int = key.variation): JsonObject {
+        mode: SongRadioMode, sources: String, variation: Int = key.variation, offset: Int = 0): JsonObject {
+        require(offset in 0..MAX_OFFSET)
         require(exclusions.size <= 128 && mbids.size <= 32 && limit in 1..10 && variation >= 0)
         require(sources in setOf("all", "library", "catalog"))
         return buildJsonObject {
@@ -64,6 +66,7 @@ internal object RadioRecommendationsJson {
             putJsonArray("excludeTrackIds") { exclusions.forEach { add(it.value) } }
             if (mbids.isNotEmpty()) putJsonArray("excludeMbids") { mbids.forEach { canonicalMembershipId(it); add(it) } }
             if (variation != 0) put("variation", variation)
+            if (offset != 0) put("offset", offset)
             put("limit", limit)
         }.also { require(it.toString().toByteArray().size <= 4096) }
     }

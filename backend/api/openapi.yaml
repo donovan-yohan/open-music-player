@@ -2391,6 +2391,7 @@ components:
         excludeMbids: { type: array, maxItems: 32, items: { $ref: '#/components/schemas/CatalogId' } }
         limit: { type: integer, minimum: 1, maximum: 10, default: 5 }
         variation: { type: integer, minimum: 0, maximum: 2147483647, default: 0 }
+        offset: { type: integer, minimum: 0, maximum: 512, default: 0, description: 'Skip this many ranked candidates after exclusions, before playback checks.' }
       not:
         required: [mixBpm]
         properties: { mode: { type: string, enum: [playlist] } }
