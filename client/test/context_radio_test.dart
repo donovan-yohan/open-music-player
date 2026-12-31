@@ -801,7 +801,19 @@ void main() {
     await pumpEventQueue();
     expect(reads, hasLength(2));
   });
-  test('private receipts cannot add unrequested or skipped IDs', () async {
+  test('private Add rejects invalid skipped IDs', () async {
+    for (final id in [22, 21.5, '21', 0, -1]) {
+      final wire = CatalogWire((o) => jsonReply({
+            'added': [],
+            'skipped': [id],
+          }));
+      await expectLater(
+          PlaylistService(api: wire.api)
+              .addPrivateTracks(14, [id is int && id <= 0 ? id : 21]),
+          throwsFormatException);
+    }
+  });
+  test('private receipts cannot add extra occurrences', () async {
     final wire = CatalogWire((o) => jsonReply({
           'added': [21, 22],
           'skipped': [21],
@@ -810,6 +822,56 @@ void main() {
     await expectLater(
         service.addPrivateTracks(14, [21]), throwsFormatException);
   });
+  for (final change in ['sources', 'add', 're-add', 'account']) {
+    test('held batch removal after $change', () async {
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final f = CatalogPlaybackFixture(override: (o) async {
+        if (o.path.endsWith('/batch-remove')) {
+          entered.complete();
+          await release.future;
+          return jsonReply(playlistDetail(tracks: [7]));
+        }
+        if (o.path.endsWith('/private-tracks')) {
+          return jsonReply({
+            'added': [change == 're-add' ? 21 : 22],
+            'skipped': [],
+          });
+        }
+        if (o.path == '/radio/recommendations') {
+          return jsonReply(ranked([owned(21), owned(22), owned(23)]));
+        }
+        return null;
+      });
+      addTearDown(f.dispose);
+      final service = PlaylistService(api: f.wire.api);
+      final page = RecommendationPage.playlist(
+          f.catalog, Playlist.fromJson(playlistDetail(tracks: [7, 21])))!;
+      final removal = service.batchRemoveTracks(14, [21]);
+      await entered.future.timeout(const Duration(seconds: 2));
+      switch (change) {
+        case 'sources':
+          page.restrict(RadioSources.library);
+        case 'add':
+        case 're-add':
+          await service.addPrivateTracks(14, [change == 're-add' ? 21 : 22]);
+        case 'account':
+          f.wire.storage.beginAuthIntent();
+      }
+      release.complete();
+      await removal;
+      if (change == 'account') {
+        expect(page.current, isFalse);
+        return;
+      }
+      await page.read();
+      expect(page.rows!.whereType<OwnedPick>().map((e) => e.track.id), [
+        if (change == 'sources') 21,
+        if (change != 'add') 22,
+        23,
+      ]);
+    });
+  }
   test('sibling writes update only the confirmed private origin', () async {
     final f = CatalogPlaybackFixture(override: (o) {
       if (o.path.endsWith('/private-tracks')) {
@@ -835,8 +897,8 @@ void main() {
         f.catalog, Playlist.fromJson(playlistDetail(tracks: [7])))!;
     await service.addPrivateTracks(14, [21, 21, 22]);
     await page.read();
-    expect((page.rows!.single as OwnedPick).track.id, 22);
-    await service.batchRemoveTracks(14, [21]);
+    expect(page.rows, isEmpty);
+    await service.batchRemoveTracks(14, [21, 22]);
     await page.read();
     expect(page.rows!.whereType<OwnedPick>().map((e) => e.track.id), [21, 22]);
     await service.updatePlaylist(14, isPublic: true);
@@ -916,11 +978,10 @@ void main() {
           expect(page.revision, same(before));
         } else {
           expect(p.recommendations, same(page));
-          final skipped = result == 'skipped';
-          expect(page.revision, skipped ? same(before) : isNot(same(before)));
+          expect(page.revision, isNot(same(before)));
           f.advance(35001);
           await settleCatalog(tester);
-          expect(p.queue.map((item) => item.id), ['7', skipped ? '21' : '31']);
+          expect(p.queue.map((item) => item.id), ['7', '31']);
           expect(f.streamed, isEmpty);
         }
       } finally {
