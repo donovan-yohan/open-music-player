@@ -25,8 +25,12 @@ func (r Request) Matches(seeds []Seed, candidates []Candidate) []Match {
 			}
 		} else {
 			streams++
+			eligible := catalog.ValidID(c.Recording.SourceID)
+			if c.Proposal != nil {
+				eligible = c.Recording.SourceID == "" && c.Proposal.Kind == catalog.Song && c.Proposal.MBID == c.Recording.MBID
+			}
 			if streams > CandidateLimit || r.context.Kind == "" || r.context.Sources == "library" || c.ID != 0 || c.Recording.TrackID != 0 ||
-				c.Recording.Kind != catalog.Song || !catalog.ValidID(c.Recording.SourceID) || !catalog.ValidID(c.Recording.MBID) {
+				c.Recording.Kind != catalog.Song || !eligible || !catalog.ValidID(c.Recording.MBID) {
 				continue
 			}
 		}

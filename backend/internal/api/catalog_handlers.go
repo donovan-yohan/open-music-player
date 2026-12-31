@@ -29,6 +29,7 @@ const catalogStreamPattern = "GET /api/v1/catalog/recordings/{mb_id}/stream"
 
 type CatalogOptions struct {
 	Repository             *db.CatalogRepository
+	Pool                   *db.RadioPool
 	MetadataIndex          *metadataindex.Index
 	PeerAccounts           map[uuid.UUID]bool
 	PeerSearch             func(context.Context, catalog.Record) ([]slskd.Listing, bool, error)

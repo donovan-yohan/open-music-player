@@ -903,7 +903,13 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		enrichment = radioenrichment.New(database.DB, mbClient, pinned)
 		radioLibrary = libraryRepo.WithRadioCatalog(enrichment)
 	}
-	radioHandlers := api.NewRadioHandlers(radioLibrary.WithRadioArtistAlgorithm(listenbrainz.PinnedAlgorithm), storageClient)
+	lookupRecording := catalogLookup(mbClient.GetRecordingSource, discoveryService.FindRecordingSources)
+	var captureSong func(context.Context, string) ([]byte, error)
+	if discoveryPreview != nil {
+		captureSong = discoveryPreview.CaptureSong
+	}
+	radioPool := db.NewRadioPool(database, metadata, storageClient, lookupRecording, captureSong)
+	radioHandlers := api.NewRadioHandlers(radioLibrary.WithRadioArtistAlgorithm(listenbrainz.PinnedAlgorithm).WithRadioPool(radioPool), storageClient)
 
 	// Initialize WebSocket hub and handler
 	wsHub := websocket.NewHub()
@@ -1188,7 +1194,8 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		MetadataIndex:          metadata,
 		TasteOnline:            discovery.NewTasteService(database, mbClient),
 		SimilarArtistAlgorithm: listenbrainz.PinnedAlgorithm,
-		Lookup:                 catalogLookup(mbClient.GetRecordingSource, discoveryService.FindRecordingSources),
+		Lookup:                 lookupRecording,
+		Pool:                   radioPool,
 		Offers:                 releaseOffers,
 	}
 	if peers, accounts, err := catalogPeers(os.Getenv); err != nil {
@@ -1260,6 +1267,8 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		Handler: router,
 	}
 
+	stopRadio := radioPool.Start(ctx)
+	defer stopRadio()
 	stopEnrichment := func() {}
 	if enrichment != nil {
 		workerCtx, cancel := context.WithCancel(ctx)
@@ -1312,6 +1321,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 			log.Error(ctx, "HTTP server shutdown error", nil, err)
 			_ = server.Close()
 		}
+		stopRadio()
 		if researchRuntime.worker != nil {
 			researchShutdownCtx, researchShutdownCancel := context.WithTimeout(shutdownCtx, cfg.ResearchShutdownTimeout)
 			if err := researchRuntime.worker.Stop(researchShutdownCtx); err != nil {

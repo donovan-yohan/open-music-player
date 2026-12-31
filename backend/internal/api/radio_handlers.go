@@ -184,6 +184,9 @@ func (h *RadioHandlers) currentMatches(ctx context.Context, user uuid.UUID, matc
 	}
 	var owned, streams []radio.Match
 	for _, m := range checked {
+		if m.Candidate.Proposal != nil {
+			continue // no object to probe or grant to recheck yet
+		}
 		if m.Candidate.Recording != nil {
 			streams = append(streams, m)
 		} else {
@@ -202,12 +205,25 @@ func (h *RadioHandlers) currentMatches(ctx context.Context, user uuid.UUID, matc
 		}
 	}
 	checked = slices.DeleteFunc(checked, func(m radio.Match) bool {
+		if m.Candidate.Proposal != nil {
+			return false
+		}
 		if recording := m.Candidate.Recording; recording != nil {
 			return !active[recording.SourceID]
 		}
 		return !current[m.Candidate.ID]
 	})
-	return radio.Rank(checked, limit), ctx.Err()
+	page := radio.Rank(checked, limit)
+	if slices.ContainsFunc(page, func(m radio.Match) bool { return m.Candidate.Proposal != nil }) {
+		offers, ok := h.library.(interface {
+			OfferRadio(context.Context, uuid.UUID, []radio.Match) ([]radio.Match, error)
+		})
+		if !ok {
+			return nil, catalog.ErrUnavailable
+		}
+		return offers.OfferRadio(ctx, user, page)
+	}
+	return page, ctx.Err()
 }
 
 // Check every positive match within the fixed probe budget, then rank only
@@ -225,6 +241,10 @@ func (h *RadioHandlers) checkAudio(ctx context.Context, matches []radio.Match) (
 	for worker := range n {
 		workers.Go(func() {
 			for i := worker; i < len(matches) && work.Err() == nil; i += n {
+				if matches[i].Candidate.Proposal != nil {
+					present[i] = true
+					continue
+				}
 				info, err := h.objects.StatObject(work, matches[i].Candidate.StorageKey)
 				switch {
 				case storage.IsObjectNotFound(err):

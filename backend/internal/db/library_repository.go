@@ -40,6 +40,7 @@ type LibraryRepository struct {
 	db                   *DB
 	radioCatalog         RadioCatalog
 	radioArtistAlgorithm string
+	radioPool            *RadioPool
 }
 
 func NewLibraryRepository(db *DB) *LibraryRepository {

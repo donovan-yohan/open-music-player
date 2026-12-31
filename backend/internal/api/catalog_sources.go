@@ -111,6 +111,7 @@ func (h *CatalogHandlers) sources(_ http.ResponseWriter, r *http.Request, user u
 	var reply catalog.Sources
 	if ref == "" {
 		reply, err = h.Repository.Sources(r.Context(), user, mbid, observed, extra)
+		reply, err = h.Pool.Presented(r.Context(), user, mbid, reply, err)
 	} else {
 		reply, err = h.Repository.IndexSources(r.Context(), user, *observed, ref, extra)
 	}

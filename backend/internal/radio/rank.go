@@ -88,7 +88,8 @@ type Candidate struct {
 	Title, Artist, Album string
 	DurationMs           int
 	StorageKey           string
-	Recording            *catalog.Entry // only for authorized, unsaved recordings
+	Recording            *catalog.Entry  // unsaved recording, not a Library track
+	Proposal             *catalog.Record // metadata only until the ranked page is admitted
 	StreamSize           int64
 	RecordingMBID        string // verified identity, also for owned copies
 	MembershipRevision   string

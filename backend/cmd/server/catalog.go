@@ -27,8 +27,8 @@ func catalogLocation(name string) (*time.Location, error) {
 	return zone, nil
 }
 
-// This is called only by an explicit provider lookup, never while typing or
-// preparing radio. The local projection has already grouped recording links.
+// Explicit lookup and the radio worker share the same exact recording check.
+// Typing and ranking never make these provider requests.
 func catalogLookup(read func(context.Context, uuid.UUID) (*musicbrainz.RecordingSource, error),
 	find func(context.Context, discovery.RecordingFacts) ([]discovery.RecordingMatch, bool)) func(context.Context, catalog.Record) ([]catalog.Source, bool) {
 	return func(ctx context.Context, row catalog.Record) ([]catalog.Source, bool) {

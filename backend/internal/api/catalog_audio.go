@@ -19,13 +19,16 @@ func (h *CatalogHandlers) stream(w http.ResponseWriter, r *http.Request, user uu
 	if h.Objects == nil {
 		return nil, catalog.ErrUnavailable
 	}
+	mbid, id := r.PathValue("mb_id"), q.Get("sourceId")
+	if err = h.Pool.Await(r.Context(), user, mbid, id); err != nil {
+		return nil, err
+	}
 	select {
 	case h.transfers <- struct{}{}:
 		defer func() { <-h.transfers }()
 	default:
 		return nil, catalog.ErrUnavailable
 	}
-	mbid, id := r.PathValue("mb_id"), q.Get("sourceId")
 	grant, err := h.Repository.Audio(r.Context(), user, mbid, id)
 	if err != nil {
 		return nil, err
@@ -75,6 +78,9 @@ func (h *CatalogHandlers) save(w http.ResponseWriter, r *http.Request, user uuid
 	mbid := r.PathValue("mb_id")
 	var grant catalog.Audio
 	if in.SourceID != "" {
+		if err = h.Pool.Await(r.Context(), user, mbid, in.SourceID); err != nil {
+			return nil, err
+		}
 		grant, err = h.inspectKeep(r, user, mbid, in.SourceID)
 		if err != nil {
 			return nil, err

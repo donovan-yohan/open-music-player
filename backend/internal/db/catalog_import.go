@@ -151,7 +151,8 @@ func (r *CatalogRepository) Import(ctx context.Context, input io.Reader, replace
 	// separate READ COMMITTED statement sees it before metadata can return.
 	if result.Removed > 0 {
 		if _, err = tx.ExecContext(ctx, `UPDATE catalog_grants g SET revoked_at=clock_timestamp()
- WHERE g.revoked_at IS NULL AND NOT EXISTS(SELECT 1 FROM catalog_entries e WHERE e.kind='song' AND e.mbid=g.recording_id)`); err != nil {
+ WHERE g.revoked_at IS NULL AND NOT EXISTS(SELECT 1 FROM radio_media h WHERE h.source_id=g.source_id)
+ AND NOT EXISTS(SELECT 1 FROM catalog_entries e WHERE e.kind='song' AND e.mbid=g.recording_id)`); err != nil {
 			return result, fmt.Errorf("withdraw catalog grants: %w", err)
 		}
 	}

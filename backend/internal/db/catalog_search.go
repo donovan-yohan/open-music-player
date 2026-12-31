@@ -19,13 +19,17 @@ import (
 // All catalog reads use the same binding. An MBID, a match or a shared track
 // alone is insufficient: authorization names exact bytes and expires independently.
 // $1 is always the authenticated account. e is the public catalog entry.
-const activeGrant = ` FROM catalog_grants g LEFT JOIN tracks t ON t.id=g.track_id
+const exactGrant = ` FROM catalog_grants g LEFT JOIN tracks t ON t.id=g.track_id
  WHERE e.kind='song' AND g.recording_id=e.mbid AND g.ready_at IS NOT NULL AND g.revoked_at IS NULL AND g.expires_at>clock_timestamp()
  AND e.duration_ms>0 AND abs(e.duration_ms::bigint*g.sample_rate-g.frames::bigint*1000)<=LEAST(e.duration_ms/50,2000)*g.sample_rate::bigint
  AND (g.track_id IS NULL OR (t.private_owner_id IS NULL AND t.mb_verified AND t.mb_recording_id=g.recording_id
  AND t.storage_key=g.storage_key AND t.source_file_hash=g.source_file_hash AND t.file_size_bytes=g.file_size_bytes
  AND t.duration_ms>0 AND abs(t.duration_ms::bigint*g.sample_rate-g.frames::bigint*1000)<=LEAST(t.duration_ms/50,2000)*g.sample_rate::bigint))
  AND NOT EXISTS(SELECT 1 FROM catalog_source_rejections x WHERE x.user_id=$1 AND x.recording_id=e.mbid AND x.source_id=g.source_id)`
+
+// A later catalog publication must not turn a private presentation into
+// a general grant or let it survive an operator disconnect.
+const activeGrant = exactGrant + ` AND NOT EXISTS(SELECT 1 FROM radio_media h WHERE h.source_id=g.source_id)`
 
 const ownedCatalogTrack = ` FROM tracks t JOIN user_library l ON l.track_id=t.id AND l.user_id=$1
  WHERE e.kind='song' AND t.mb_recording_id=e.mbid AND t.mb_verified AND t.private_owner_id IS NULL`

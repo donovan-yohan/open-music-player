@@ -32,7 +32,12 @@ func (r *CatalogRepository) Save(ctx context.Context, user uuid.UUID, mbid strin
 	}
 	// Protect the selected edition (including duration) before taking a playlist lock.
 	var marker int
-	err = tx.QueryRowContext(ctx, `SELECT 1 FROM catalog_entries WHERE kind='song' AND mbid=$1 FOR SHARE`, mbid).Scan(&marker)
+	if !owned {
+		err = tx.QueryRowContext(ctx, `SELECT 1 `+offeredRecording+` AND m.source_id=$3 FOR SHARE OF m,o,p`, user, mbid, choice.SourceID).Scan(&marker)
+	}
+	if owned || errors.Is(err, sql.ErrNoRows) {
+		err = tx.QueryRowContext(ctx, `SELECT 1 FROM catalog_entries WHERE kind='song' AND mbid=$1 FOR SHARE`, mbid).Scan(&marker)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return zero, catalog.ErrNotFound
 	}
@@ -160,7 +165,13 @@ func pinCatalogTrack(ctx context.Context, tx *sql.Tx, user uuid.UUID, checked ca
   storage_key,source_file_hash,file_size_bytes,sample_rate_hz,codec,channels,content_type,source_type)
   SELECT $1,left(e.record->>'title',500),left(e.record->>'artist',500),left(e.record->>'album',500),left(e.record->>'version',100),
    (g.frames::bigint*1000+g.sample_rate/2)/g.sample_rate,e.mbid,e.artist_ids[1],true,g.storage_key,g.source_file_hash,g.file_size_bytes,g.sample_rate,'mp3',2,'audio/mpeg','catalog'
-  FROM catalog_entries e JOIN catalog_grants g ON g.recording_id=e.mbid WHERE e.kind='song' AND g.source_id=$2 RETURNING id`, identity, checked.SourceID).Scan(&trackID)
+  FROM catalog_grants g CROSS JOIN LATERAL (
+    SELECT mbid,record,artist_ids FROM catalog_entries WHERE kind='song' AND mbid=g.recording_id
+      AND NOT EXISTS(SELECT 1 FROM radio_media WHERE source_id=g.source_id)
+    UNION ALL
+    SELECT recording_id,record,ARRAY[(record->'artistMbids'->>0)::uuid] FROM radio_media
+      WHERE source_id=g.source_id AND recording_id=g.recording_id
+  ) e WHERE g.source_id=$2 RETURNING id`, identity, checked.SourceID).Scan(&trackID)
 	if err != nil {
 		return 0, err
 	}

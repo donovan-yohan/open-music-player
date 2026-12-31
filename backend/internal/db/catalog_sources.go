@@ -225,7 +225,8 @@ func (r *CatalogRepository) Reject(ctx context.Context, user uuid.UUID, mbid, so
 	// Already presented evidence is checked by the handler. Keep account growth
 	// bounded even when one external adapter constantly rotates upload IDs.
 	res, err := tx.ExecContext(ctx, `INSERT INTO catalog_source_rejections(user_id,recording_id,source_id,label)
- SELECT $1,e.mbid,$3,$4 FROM catalog_entries e WHERE kind='song' AND mbid=$2 AND
+ SELECT $1,$2,$3,$4 WHERE (EXISTS(SELECT 1 FROM catalog_entries WHERE kind='song' AND mbid=$2)
+   OR EXISTS(SELECT 1 `+offeredRecording+` AND m.source_id=$3)) AND
  (SELECT COUNT(*) FROM catalog_source_rejections WHERE user_id=$1 AND recording_id=$2)<128
  ON CONFLICT DO NOTHING`, user, mbid, source, label)
 	if err != nil {
