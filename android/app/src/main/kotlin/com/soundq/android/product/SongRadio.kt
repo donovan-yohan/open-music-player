@@ -189,7 +189,7 @@ internal fun queueRadioPage(model: ProductViewModel, playback: PlaybackProjectio
     }
     key(request) {
         RadioPage(model, source, snapshot, request, management, libraryActions, openingAck, catalogRows,
-            inline, admit, reload = { page.change(snapshot) },
+            inline, admit, reload = { page.change(snapshot, advance = snapshot.filtered) },
             stationStarted = stationStarted, close = close)
     }
 }
@@ -259,7 +259,7 @@ internal fun queueRadioPage(model: ProductViewModel, playback: PlaybackProjectio
                 failed -> Column(inset) { SoundQFeedback("Could not load suggestions", FeedbackKind.Error,
                     action = "Retry", onAction = { if (request.current()) reload() }) }
                 rows == null -> repeat(3) { SoundQMediaRowSkeleton() }
-                rows.isEmpty() -> Text(when {
+                rows.isEmpty() && !snapshot.filtered -> Text(when {
                     snapshot.unpublished -> "Radio beyond your Library isn’t available."
                     snapshot.hidden.isNotEmpty() -> "All suggestions dismissed."
                     mode == SongRadioMode.Mix -> "No tempo matches for this song."
@@ -384,7 +384,7 @@ internal fun queueRadioPage(model: ProductViewModel, playback: PlaybackProjectio
         if (selection == null && !failed && results != null) TextButton(
             { if (request.current() && !pending && admit()) reload() },
             Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !pending) {
-            Text("Refresh suggestions", color = SoundQ.colors.primary)
+            Text(if (snapshot.filtered) "Load more" else "Refresh suggestions", color = SoundQ.colors.primary)
         }
     }
     if (inline) Column(Modifier.fillMaxWidth(), content = content)

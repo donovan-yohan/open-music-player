@@ -64,6 +64,9 @@ helper = '\n'.join(line for line in (playback / 'ServiceLibraryContinuation.kt')
                    if not line.startswith(('package ', 'import ', '@androidx.')))
 helper = helper.replace('internal class ServiceLibraryContinuation', 'private class ServiceLibraryContinuation')
 helper = helper.replace('ServiceTransportPlayer', 'Transport').replace('AppGraph', 'Graph')
+radio = (playback.parent / 'data/ContextRadio.kt').read_text()
+start = radio.index('internal class RadioReadBudget {')
+helper += '\n' + radio[start:radio.index('\n}', start) + 2] + '\n'
 
 imports = '''package com.soundq.android.playback
 import kotlinx.coroutines.*
@@ -124,8 +127,8 @@ private class ContextRadio(private val api:SoundQApi,val scope:AccountScope) {
     fun restrict(source:String) {check(source=="library")}
     fun continuation() = state.value
     fun acceptStandby(snapshot:Page, row:RadioRecommendation) {}
-    fun load(snapshot:Page, excluded:Set<TrackId>, heard:List<TrackId>, valid:()->Boolean):Page? =
-        Page(api.radioRecommendations(scope,heard,excluded.toList(),5,SongRadioMode.Playlist,valid))
+    fun load(snapshot:Page, excluded:Set<TrackId>, heard:List<TrackId>, budget:RadioReadBudget, valid:()->Boolean):Page? =
+        if (!budget.claim()) Page() else Page(api.radioRecommendations(scope,heard,excluded.take(128),5,SongRadioMode.Playlist,valid))
 }
 private class SoundQApi {
     val shuffleReads=AtomicInteger()

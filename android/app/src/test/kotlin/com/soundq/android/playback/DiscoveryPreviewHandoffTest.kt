@@ -2012,6 +2012,105 @@ class DiscoveryPreviewHandoffTest {
         assertTrue(ranks.all { it.getString("sources") == "all" })
     }
 
+    @Test fun contextualWindowSkipsFifteenQueuedRanksAtTheEnd() = longQueue(EndOfQueue.ContextRadio)
+    @Test fun libraryWindowSkipsFifteenQueuedRanksBeforeStandby() = longQueue(EndOfQueue.SimilarTrackRadio)
+    @Test fun contextualWindowUsesTheLastRefillForFortyQueuedRanks() = longQueue(EndOfQueue.ContextRadio, queued = 168)
+    @Test fun contextualWindowStopsOnAnEmptyReplyAfterQueuedRanks() = longQueue(EndOfQueue.ContextRadio, end = WindowEnd.Empty)
+    @Test fun unavailableLastRankDoesNotStartAnotherScan() = longQueue(EndOfQueue.ContextRadio, 168, WindowEnd.Unavailable)
+
+    private enum class WindowEnd { Play, Empty, Unavailable }
+
+    private fun longQueue(mode: EndOfQueue, queued: Int = 143, end: WindowEnd = WindowEnd.Play) = Fixture().use { f ->
+        f.hw.publishNaturalEnd = true
+        val requests = CopyOnWriteArrayList<JSONObject>()
+        f.app.radioReply = { request ->
+            val body = JSONObject(request.body!!.utf8())
+            requests += body
+            val ids = body.getJSONArray("excludeTrackIds")
+            val seeds = body.getJSONArray("seedTrackIds")
+            val excluded = List(ids.length(), ids::getInt).toSet() + List(seeds.length(), seeds::getInt)
+            val last = if (end == WindowEnd.Empty) queued else queued + 1
+            val rows = (1..last).filterNot { it in excluded }.drop(body.optInt("offset")).take(5)
+            contextReply(rows.joinToString(",", transform = ::ownedRank))
+        }
+        f.chooseEnd(mode)
+        val tracks = (1L..queued.toLong()).map { Track(TrackId(it), "Track $it", durationMs = 6000) }
+        f.graph.rememberTracks(tracks)
+        val page = f.graph.radios.library(f.scope, tracks.first().id)
+        f.projection.playContext(tracks, tracks.lastIndex, radioToken = page.token)
+        f.drain("last explicit track playing") { f.player.isPlaying && f.player.currentMediaItemIndex == tracks.lastIndex && f.hw.isPlaying(0) }
+        if (end == WindowEnd.Unavailable) {
+            val attempts = CopyOnWriteArrayList<Long>()
+            f.app.beforeOrdinary = { attempts += it; error("missing source") }
+            f.settleEnd()
+            assertEquals(listOf(queued + 1L), attempts.toList())
+            assertTrue(page.state.value.filtered)
+            assertEquals(queued - 128 + 1, page.state.value.window?.offset)
+            assertEquals(queued, f.player.mediaItemCount)
+        } else if (end == WindowEnd.Empty) {
+            f.settleEnd()
+            val terminal = page.state.value
+            assertFalse(terminal.failed || terminal.filtered)
+            assertTrue(terminal.rows!!.isEmpty())
+            assertSame(terminal, page.continuation())
+        } else if (mode == EndOfQueue.ContextRadio) {
+            f.finishSong()
+            f.drain("first unqueued pick playing") {
+                f.player.isPlaying && f.player.currentMediaItem?.mediaMetadata?.extras?.getLong("trackId") == queued + 1L
+            }
+        } else {
+            f.drain("first unqueued pick staged") {
+                f.hw.cursor(0, (f.player.currentPosition + 100).coerceAtMost(5000L))
+                f.player.captureNaturalSuccessorOwner()?.let(f.player::preparedNaturalSuccessor)
+                    ?.item?.mediaMetadata?.extras?.getLong("trackId") == queued + 1L
+            }
+        }
+        assertEquals((0..(queued - 128) step 5).toList(), requests.map { it.optInt("offset") })
+        assertTrue(requests.all { it.getJSONArray("excludeTrackIds").length() == 128 })
+        assertEquals(1, requests.map { it.getJSONArray("excludeTrackIds").toString() }.distinct().size)
+        assertTrue(requests.all { it.getString("sources") == mode.radioSources })
+    }
+
+    @Test fun streamsOnlyMixWindowSkipsConsumedRecordingsAtNaturalEnd() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val track = Track(TrackId(11), "First", durationMs = 6000)
+        f.graph.rememberTracks(listOf(track))
+        val page = f.graph.radios.library(f.scope, track.id)
+        val prior = (100..146).map { station.ids.first().dropLast(3) + it }
+        val offsets = CopyOnWriteArrayList<Int>()
+        f.app.radioReply = { request ->
+            val body = JSONObject(request.body!!.utf8())
+            val mix = body.getString("mode") == "mix"
+            val excluded = body.optJSONArray("excludeMbids")?.toString().orEmpty()
+            val offset = body.optInt("offset")
+            if (mix) offsets += offset
+            val ids = if (mix) prior + station.ids.first() else prior
+            val bpm = if (mix) "\"bpm\":120," else ""
+            contextReply(ids.filterNot { it in excluded }.drop(offset).take(5).joinToString(",") { id ->
+                """{${bpm}"reason":"same_artist","recording":${station.entry(0).replace(station.ids.first(), id)}}"""
+            })
+        }
+        page.restrict("catalog")
+        f.await(f.jobs.async {
+            for (id in prior) {
+                val snapshot = checkNotNull(page.load(page.continuation(), emptySet()) { true })
+                val row = snapshot.rows!!.first() as RadioPick.Stream
+                assertEquals(id, row.recording.mbid)
+                page.consume(snapshot, row)
+            }
+        })
+        page.change(page.state.value, SongRadioMode.Mix)
+        f.projection.playContext(listOf(track), 0, radioToken = page.token)
+        f.drain("playing") { f.player.isPlaying && f.hw.isPlaying(0) }
+        f.finishSong()
+        f.drain("unheard stream playing after a Mix change") {
+            f.player.isPlaying && f.graph.catalogNow.value?.song?.mbid == station.ids.first()
+        }
+        assertEquals(listOf(0, 5, 10, 15), offsets.take(4))
+        assertEquals(listOf(0), station.streamed.toList())
+    }
+
     @Test fun contextualDismissedPageRefills() = dismissedPage(EndOfQueue.ContextRadio)
     @Test fun savedOnlyDismissedPageRefills() = dismissedPage(EndOfQueue.SimilarTrackRadio)
 

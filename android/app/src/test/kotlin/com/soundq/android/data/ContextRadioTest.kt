@@ -92,6 +92,72 @@ class ContextRadioTest {
         assertEquals(128, body.getValue("excludeTrackIds").jsonArray.size)
     } }
 
+    @Test fun tokenlessQueueKeepsTheRankingAnchorUntilTheWindowResets() = HttpsFixture().use { f -> runBlocking {
+        val account = session(f)
+        val radios = ContextRadios(SoundQApi(account, f.client))
+        val page = checkNotNull(radios.queue(account.capture()!!, "first", null, listOf(TrackId(1))))
+        val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        f.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = Json.parseToJsonElement(request.body!!.utf8()).jsonObject
+                requests += body
+                val blocked = (body.getValue("seedTrackIds").jsonArray + body.getValue("excludeTrackIds").jsonArray)
+                    .mapTo(mutableSetOf()) { it.jsonPrimitive.int }
+                val offset = body["offset"]?.jsonPrimitive?.int ?: 0
+                val ids = (130..135).filterNot { it in blocked }.drop(offset).take(5)
+                return response(ids.joinToString(",", transform = ::track))
+            }
+        }
+        page.restrict("library")
+        val queue = (1L..129).mapTo(linkedSetOf(), ::TrackId)
+        suspend fun fill() = checkNotNull(page.load(page.continuation(), queue, heard = queue.toList().takeLast(6).asReversed()) { true })
+        for (id in 130L..135L) {
+            val head = fill()
+            val next = head.rows?.firstOrNull() as? RadioRecommendation
+            assertEquals(id, next?.track?.id?.value)
+            page.consume(head, checkNotNull(next))
+            queue += next.track.id
+        }
+        assertEquals(2, requests.size)
+        assertEquals(requests.first().getValue("seedTrackIds"), requests.last().getValue("seedTrackIds"))
+        assertEquals(129, requests.first().getValue("seedTrackIds").jsonArray.first().jsonPrimitive.int)
+        assertEquals(5, requests.last().getValue("offset").jsonPrimitive.int)
+        page.change(page.state.value)
+        assertTrue(fill().rows!!.isEmpty())
+        assertFalse(requests.last().containsKey("offset"))
+        assertEquals(135, requests.last().getValue("seedTrackIds").jsonArray.first().jsonPrimitive.int)
+    } }
+
+    @Test fun previewAndAutoplayShareTheFirstUnqueuedSongPastThreeFilteredPages() = HttpsFixture().use { f -> runBlocking {
+        val account = session(f)
+        val page = ContextRadio(account.capture()!!, RadioSourceKey(library = true), SoundQApi(account, f.client))
+        val queued = (1L..168).mapTo(linkedSetOf(), ::TrackId)
+        for (first in 129..168 step 5) f.server.enqueue(response((first until first + 5).joinToString(",") { track(it) }))
+        f.server.enqueue(response(track(169)))
+        val preview = checkNotNull(page.load(page.restrict("library"), queued) { true })
+        assertEquals(169L, (preview.rows?.singleOrNull() as? RadioRecommendation)?.track?.id?.value)
+        assertSame(preview, page.load(page.continuation(), queued) { true })
+        assertEquals(9, f.server.requestCount)
+    } }
+
+    @Test fun filteredScanIsBoundedAndResumesFromTheNextRank() = HttpsFixture().use { f -> runBlocking {
+        val account = session(f)
+        val page = ContextRadio(account.capture()!!, RadioSourceKey(library = true), SoundQApi(account, f.client))
+        val queued = (1L..173).mapTo(linkedSetOf(), ::TrackId)
+        for (first in 129..173 step 5) f.server.enqueue(response((first until first + 5).joinToString(",") { track(it) }))
+        f.server.enqueue(response(track(174)))
+        val preview = checkNotNull(page.load(page.restrict("library"), queued) { true })
+        assertTrue(preview.filtered)
+        assertEquals(9, f.server.requestCount)
+        assertEquals(45, preview.window?.offset)
+        page.change(preview, advance = true)
+        val resumed = checkNotNull(page.load(page.state.value, queued) { true })
+        assertEquals(preview.variation, resumed.variation)
+        assertEquals(46, resumed.window?.offset)
+        assertEquals(174L, (resumed.rows?.singleOrNull() as? RadioRecommendation)?.track?.id?.value)
+        assertEquals(10, f.server.requestCount)
+    } }
+
     @Test fun orderedMembershipAndSourceEditsRetireOnlyTheirOwnAcceptedPage() = HttpsFixture().use { f -> runBlocking {
         val account = session(f)
         val scope = account.capture()!!

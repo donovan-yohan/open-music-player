@@ -462,8 +462,9 @@ class SoundQLibraryService : MediaLibraryService() {
             if (snapshot.sources != "library") return emptyList()
             // Driver invokes this on interruptible IO. Browse and native preparation join the same read.
             return runBlocking {
-                page.load(snapshot, request.excludeTrackIds.mapTo(linkedSetOf(), ::TrackId),
-                    heard = request.seedTrackIds.map(::TrackId), valid = current)?.rows.orEmpty().filterIsInstance<RadioRecommendation>()
+                page.load(snapshot, request.denied.mapTo(linkedSetOf(), ::TrackId),
+                    heard = request.seedTrackIds.map(::TrackId), budget = request.budget, valid = current)
+                    ?.rows.orEmpty().filterIsInstance<RadioRecommendation>()
             }
         }
         override fun onAccepted(row: RadioRecommendation): () -> Unit {

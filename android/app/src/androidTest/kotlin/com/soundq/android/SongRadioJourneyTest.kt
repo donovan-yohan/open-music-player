@@ -7,6 +7,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.soundq.android.data.AuthState
 import com.soundq.android.data.MutationOutcome
+import com.soundq.android.data.Track
+import com.soundq.android.data.TrackId
 import com.soundq.android.data.offline.DownloadStatus
 import com.soundq.android.product.ProductViewModel
 import mockwebserver3.*
@@ -47,6 +49,72 @@ class SongRadioJourneyTest {
             }
             return ByteArrayOutputStream().also { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }.toByteArray()
         } finally { image.recycle() }
+    }
+
+    private fun signIn(graph: AppGraph) {
+        graph.session.retire()
+        compose.signInThroughSettings("radio@example.test", "test-only-password") { graph.session.state.value is AuthState.SignedIn }
+    }
+
+    @Test fun loadMoreResumesPastQueuedSongsWithoutChangingPlayback() {
+        val graph = (instrumentation.targetContext.applicationContext as FixtureApplication).graph
+        val server = ProductTransportFixture.server
+        val fallback = server.dispatcher
+        val offsets = CopyOnWriteArrayList<Int>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.url.encodedPath != "/api/v1/radio/recommendations") return fallback.dispatch(request)
+                val body = JSONObject(request.body!!.utf8())
+                val excluded = body.getJSONArray("excludeTrackIds")
+                val offset = body.optInt("offset")
+                offsets += offset
+                check(List(excluded.length(), excluded::getInt) == (1..128).toList())
+                val rows = (129..174).drop(offset).take(body.getInt("limit")).joinToString(",") { id ->
+                    """{"track":{"id":$id,"title":"Signal $id","durationMs":12000},"reason":"similar_vibe"}"""
+                }
+                return MockResponse.Builder().addHeader("Content-Type", "application/json")
+                    .addHeader("Cache-Control", "private, no-store")
+                    .body("""{"algorithmVersion":"context-radio-v3","recommendations":[$rows]}""").build()
+            }
+        }
+        fun radioText(label: String) = hasText(label) and hasAnyAncestor(isDialog())
+        fun waitText(label: String) = compose.waitUntil(12000) { compose.onAllNodes(radioText(label)).fetchSemanticsNodes().isNotEmpty() }
+        try {
+            signIn(graph)
+            compose.waitUntil(12000) { graph.library.state.value.rows.size == 3 }
+            val model = compose.runOnIdle { ViewModelProvider(compose.activity)[ProductViewModel::class.java] }
+            val tracks = (1L..173).map { Track(TrackId(it), "Signal $it", durationMs = 12000) }
+            compose.runOnIdle {
+                graph.rememberTracks(tracks)
+                model.controller.playContext(tracks, 0)
+            }
+            compose.waitUntil(15000) { model.playback.value.let { it.queue.size == tracks.size && it.isPlaying && it.positionMs > 0 } }
+            compose.runOnIdle { model.controller.pause() }
+            val paused = compose.settledPausedPlayback(model).projection
+            compose.onNodeWithContentDescription("Open listening queue").performClick()
+            compose.onNodeWithContentDescription("Queue actions").performClick()
+            compose.onNodeWithText("Browse similar songs").performClick()
+            waitText("Load more")
+            compose.onNode(radioText("No new matches.")).assertDoesNotExist()
+            assertEquals((0..40 step 5).toList(), offsets.toList())
+            val resume = compose.onNode(radioText("Load more")).performScrollTo().assertIsDisplayed()
+            capture("load-more")
+            resume.performClick()
+            waitText("Signal 174")
+            compose.onNode(radioText("Signal 174")).performScrollTo().assertIsDisplayed()
+            compose.onNode(radioText("Load more")).assertDoesNotExist()
+            capture("resumed")
+            assertEquals((0..45 step 5).toList(), offsets.toList())
+            val after = compose.settledPausedPlayback(model).projection
+            assertEquals(paused.queue, after.queue)
+            assertEquals(paused.selectedOccurrence, after.selectedOccurrence)
+        } catch (error: Throwable) {
+            runCatching { capture("resume-failure") }
+            throw error
+        } finally {
+            server.dispatcher = fallback
+            graph.session.retire()
+        }
     }
 
     @Test fun browseDismissUndoDownloadAddAndFollowPausedQueue() {
@@ -118,8 +186,7 @@ class SongRadioJourneyTest {
         fun waitText(label: String) = compose.waitUntil(12000) { compose.onAllNodes(hasText(label) and hasAnyAncestor(isDialog())).fetchSemanticsNodes().isNotEmpty() }
         fun openRadio() = compose.onNodeWithContentDescription("Song radio").assertIsDisplayed().performClick()
         try {
-            graph.session.retire()
-            compose.signInThroughSettings("radio@example.test", "test-only-password") { graph.session.state.value is AuthState.SignedIn }
+            signIn(graph)
             compose.waitUntil(12000) { graph.library.state.value.rows.size == 5 }
             val model = compose.runOnIdle { ViewModelProvider(compose.activity)[ProductViewModel::class.java] }
             compose.onNodeWithText("Playlists").performClick()
