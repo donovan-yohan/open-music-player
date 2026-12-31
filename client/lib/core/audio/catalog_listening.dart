@@ -40,6 +40,7 @@ final class _CatalogBuffer {
   Future<CatalogAudio?>? _slot;
   CatalogAudio? _ready;
   CancelToken? _request;
+  bool _requestedStream = false;
   bool exhausted = false;
   Future<void>? returning;
   int? replacement;
@@ -85,6 +86,7 @@ final class _CatalogBuffer {
         }
       }
       final song = direct ?? _candidate?.recording ?? _remaining.first;
+      _requestedStream = true;
       final audio = await api.stream(song, current: active, cancel: token);
       if (!active()) {
         audio.release();
@@ -125,6 +127,7 @@ final class _CatalogBuffer {
   void clear({bool adopted = false}) {
     _request?.cancel();
     _request = null;
+    _requestedStream = false;
     if (!adopted) _ready?.release();
     _ready = null;
     _slot = null;
@@ -253,11 +256,29 @@ extension _CatalogListening on PlaybackState {
     final account = _accountGeneration;
     var request = _playRequestGeneration;
     var command = _transportCommandGeneration;
-    // Share one extra preparation window across all ranks and refills.
-    final deadline = DateTime.now().add(libraryOnly
-        ? _continuationTimeout
-        : _continuationTimeout + CatalogApi.preparationBudget);
-    Duration remaining() => deadline.difference(DateTime.now());
+    final elapsed = Stopwatch()..start();
+    var budget = _continuationTimeout;
+    Duration remaining() => budget - elapsed.elapsed;
+    Future<bool> open(_CatalogBuffer buffer, bool Function() current) {
+      final opening = _listen(buffer, current: current, exhaustion: event);
+      Never expire() {
+        if (identical(_openingCatalog, buffer)) _cancelCatalogRequest();
+        throw TimeoutException('Radio continuation expired', budget);
+      }
+
+      // A slow ranking must still end on time. Only an actual audio request
+      // can borrow one preparation window, shared by all ranks and refills.
+      return opening.timeout(remaining(), onTimeout: () {
+        if (budget != _continuationTimeout ||
+            !identical(_openingCatalog, buffer) ||
+            !buffer._requestedStream) {
+          expire();
+        }
+        budget += CatalogApi.preparationBudget;
+        return opening.timeout(CatalogApi.preparationBudget, onTimeout: expire);
+      });
+    }
+
     bool active() =>
         _isCurrentAccount(account) &&
         scope.isCurrent &&
@@ -285,11 +306,7 @@ extension _CatalogListening on PlaybackState {
       // Claim the station before the first read so Exit can cancel it.
       if (page.sources == RadioSources.catalog) {
         final station = _CatalogBuffer(page.api, page: page, queueOwner: owner);
-        await _listen(station, current: valid, exhaustion: event)
-            .timeout(remaining(), onTimeout: () {
-          if (identical(_openingCatalog, station)) _cancelCatalogRequest();
-          return false;
-        });
+        await open(station, valid);
         return;
       }
       final ids = queue.reversed
@@ -385,13 +402,8 @@ extension _CatalogListening on PlaybackState {
             }
             final buffer = _CatalogBuffer(page.api,
                 direct: recording, queueOwner: owner, page: page);
-            final accepted = await _listen(buffer,
-                    current: () => valid() && !page.dismissed(recording.mbid),
-                    exhaustion: event)
-                .timeout(remaining(), onTimeout: () {
-              if (identical(_openingCatalog, buffer)) _cancelCatalogRequest();
-              return false;
-            });
+            final accepted = await open(
+                buffer, () => valid() && !page.dismissed(recording.mbid));
             if (accepted || identical(_catalog, buffer)) {
               if (revision == page.revision) page.consume(pick);
               return;

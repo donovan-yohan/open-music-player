@@ -9,6 +9,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:open_music_player/core/audio/playback_context.dart';
 import 'package:open_music_player/core/audio/playback_media_item_source.dart';
+import 'package:open_music_player/core/audio/playback_session.dart';
 import 'package:open_music_player/core/models/settings_model.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -527,6 +528,60 @@ void main() {
             .expand((r) => r.data['trackIds'] as List),
         isNot(contains(14)));
   });
+  for (final mode in [
+    EndOfQueueMode.discoveryRadio,
+    EndOfQueueMode.contextRadio,
+  ]) {
+    for (final cold in ['ranking', 'stream', 'expired stream']) {
+      testWidgets('$mode: waiting for $cold at queue end', (tester) async {
+        final held = Completer<void>();
+        final ranking = cold == 'ranking';
+        final f = CatalogPlaybackFixture(override: (o) async {
+          if (ranking
+              ? o.path == '/radio/recommendations'
+              : o.path.endsWith('/stream')) {
+            await held.future;
+          }
+          return null;
+        })
+          ..accountId = 'A';
+        final p = f.player
+          ..setDiscoveryRadioSource(f.catalog)
+          ..setEndOfQueueMode(mode);
+        try {
+          final start = p.playTrack(local(1));
+          await settleCatalog(tester);
+          await start;
+          f.advance(60001);
+          await settleCatalog(tester);
+          expect(p.snapshot.continuationDisposition,
+              ContinuationDisposition.waiting);
+          expect(f.streamed, ranking ? isEmpty : equals([nextCopy]));
+          await tester.pump(const Duration(seconds: 25));
+          if (cold == 'expired stream') {
+            await tester.pump(const Duration(seconds: 66));
+          }
+          await settleCatalog(tester);
+          final resumes = cold == 'stream';
+          expect(
+              p.snapshot.continuationDisposition,
+              resumes
+                  ? ContinuationDisposition.waiting
+                  : ContinuationDisposition.completed);
+          held.complete();
+          await settleCatalog(tester);
+          expect(p.currentItem?.id, resumes ? 'catalog:$nextId' : '1');
+          expect(p.isPlaying, resumes);
+          if (ranking) expect(f.streamed, isEmpty);
+        } finally {
+          if (!held.isCompleted) held.complete();
+          await settleCatalog(tester);
+          await finish(tester, f);
+        }
+      });
+    }
+  }
+
   for (final advancing in [false, true]) {
     test('streams only refills a revoked page at handoff: advancing=$advancing',
         () async {
