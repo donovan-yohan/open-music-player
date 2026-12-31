@@ -28,15 +28,17 @@ func (w *radioWindow) offeredSeed(ctx context.Context, tx *sql.Tx, user uuid.UUI
 		return nil
 	}
 	var raw []byte
-	err := tx.QueryRowContext(ctx, `SELECT m.record FROM radio_media m JOIN radio_offers o USING(source_id)
- WHERE o.user_id=$1 AND m.recording_id=$2 AND o.expires_at>now()`, user, id).Scan(&raw)
+	var seed catalog.Seed
+	err := tx.QueryRowContext(ctx, `SELECT m.record,COALESCE(a.bpm,0),COALESCE(a.camelot,'')
+ FROM radio_media m JOIN radio_offers o USING(source_id)
+ LEFT JOIN mb_acousticbrainz a ON a.recording_mbid=m.recording_id
+ WHERE o.user_id=$1 AND m.recording_id=$2 AND o.expires_at>now()`, user, id).Scan(&raw, &seed.BPM, &seed.Camelot)
 	if errors.Is(err, sql.ErrNoRows) {
 		return catalog.ErrNotFound
 	}
 	if err != nil {
 		return err
 	}
-	var seed catalog.Seed
 	if err = json.Unmarshal(raw, &seed.Record); err != nil {
 		return err
 	}
@@ -150,8 +152,8 @@ func radioFacts(rec catalog.Record) bool {
 }
 
 // Admit only returned discoveries. Requests for the same recording converge
-// before search, not just at the eventual storage write. Locks are taken in a
-// stable order irrespective of playback order.
+// before search, not just at the eventual storage write. Admission and skip
+// promotion share a short transaction lock, regardless of playback order.
 func (r *LibraryRepository) OfferRadio(ctx context.Context, user uuid.UUID, page []radio.Match) ([]radio.Match, error) {
 	if user == uuid.Nil || r.radioPool == nil || len(page) > radio.MaxLimit {
 		return nil, radio.ErrInvalidRequest

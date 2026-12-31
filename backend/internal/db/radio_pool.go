@@ -271,6 +271,9 @@ func (p *RadioPool) storeSong(ctx context.Context, job radioJob, origin radioOri
 	return tx.Commit()
 }
 
+// RadioPreparationWait bounds a listener's wait, not the shared worker.
+const RadioPreparationWait = 45 * time.Second
+
 // Wait for an existing offer, never create work for a caller-chosen MBID.
 // Canceling a skip ends this wait, not the shared preparation.
 func (p *RadioPool) Await(ctx context.Context, user uuid.UUID, mbid, id string) error {
@@ -285,10 +288,20 @@ func (p *RadioPool) Await(ctx context.Context, user uuid.UUID, mbid, id string) 
     OR EXISTS(SELECT 1 FROM radio_origins p JOIN catalog_grants g ON g.source_id=m.source_id
       WHERE p.id=m.origin_id AND p.enabled AND p.expires_at>now() AND g.ready_at IS NOT NULL AND g.revoked_at IS NULL AND g.expires_at>now()))
   AND NOT EXISTS(SELECT 1 FROM catalog_source_rejections x WHERE x.user_id=$1 AND x.recording_id=$2 AND x.source_id IN (m.source_id,m.provider_source))`
-	check := func() error {
-		return p.db.QueryRowContext(ctx, status, user, mbid, id).Scan(&successor, &ready, &failed)
+	check := func(q catalogReader) error {
+		return q.QueryRowContext(ctx, status, user, mbid, id).Scan(&successor, &ready, &failed)
 	}
-	err := check()
+	// Read the committed successor under the same lock as page admission.
+	// Otherwise opposite playback orders can lock the two media rows in reverse.
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = lockRadioAdmission(ctx, tx); err != nil {
+		return err
+	}
+	err = check(tx)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	} // ordinary catalog intake or an inaccessible offer
@@ -298,16 +311,19 @@ func (p *RadioPool) Await(ctx context.Context, user uuid.UUID, mbid, id string) 
 	if failed {
 		return catalog.ErrNotFound
 	}
-	_, err = p.db.ExecContext(ctx, `UPDATE radio_media SET touched_at=now(),priority=CASE WHEN origin_id IS NOT NULL THEN 0 WHEN source_id=$1 THEN 3 ELSE greatest(priority,2) END
+	_, err = tx.ExecContext(ctx, `UPDATE radio_media SET touched_at=now(),priority=CASE WHEN origin_id IS NOT NULL THEN 0 WHEN source_id=$1 THEN 3 ELSE greatest(priority,2) END
   WHERE source_id IN ($1,$2) AND (retry_at IS NULL OR retry_at<=now()) AND EXISTS(SELECT 1 FROM radio_offers o WHERE o.user_id=$3 AND o.source_id=radio_media.source_id AND o.expires_at>now())`, id, successor, user)
 	if err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
 		return err
 	}
 	p.wake()
 	if ready {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, RadioPreparationWait)
 	defer cancel()
 	tick := time.NewTicker(150 * time.Millisecond)
 	defer tick.Stop()
@@ -317,7 +333,7 @@ func (p *RadioPool) Await(ctx context.Context, user uuid.UUID, mbid, id string) 
 			return catalog.ErrUnavailable
 		case <-tick.C:
 		}
-		err = check()
+		err = check(p.db)
 		if errors.Is(err, sql.ErrNoRows) || failed {
 			return catalog.ErrNotFound
 		}

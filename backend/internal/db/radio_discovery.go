@@ -92,7 +92,8 @@ func (r *LibraryRepository) radioDiscovery(ctx context.Context, tx *sql.Tx, user
    SELECT m.mbid FROM matches m JOIN user_library l ON l.user_id=$1 AND l.track_id=m.id
    UNION SELECT m.mbid FROM matches m JOIN playlist_tracks pt ON pt.playlist_id=$5 AND pt.track_id=m.id
    UNION SELECT p.mbid FROM pool p JOIN omitted o ON lower(trim(p.title))=o.title AND lower(trim(p.artist))=o.artist
-   UNION SELECT p.mbid FROM pool p JOIN catalog_source_rejections x ON x.user_id=$1 AND x.recording_id=p.mbid
+   UNION SELECT p.mbid FROM pool p JOIN radio_media m ON m.recording_id=p.mbid
+     JOIN catalog_source_rejections x ON x.user_id=$1 AND x.recording_id=p.mbid AND x.source_id IN (m.source_id,m.provider_source)
  )`, user, pq.Array(ids), pq.Array(titles), pq.Array(credits), c.PlaylistID,
 		pq.Array(append(w.request.Exclusions(), w.seedIDs...))).Scan(pq.Array(&hidden))
 	if err != nil {

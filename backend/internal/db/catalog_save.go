@@ -31,19 +31,20 @@ func (r *CatalogRepository) Save(ctx context.Context, user uuid.UUID, mbid strin
 	if err = lockCatalogChoice(ctx, tx, user, mbid); err != nil {
 		return zero, err
 	}
-	// Protect the selected edition (including duration) before taking a playlist lock.
+	// A new Keep needs a current edition. An owned playlist addition is
+	// authorized by the exact Library membership locked below instead.
 	var marker int
 	if !owned {
 		err = tx.QueryRowContext(ctx, `SELECT 1 `+offeredRecording+` AND m.source_id=$3 FOR SHARE OF m,o,p`, user, mbid, choice.SourceID).Scan(&marker)
-	}
-	if owned || errors.Is(err, sql.ErrNoRows) {
-		err = tx.QueryRowContext(ctx, `SELECT 1 FROM catalog_entries WHERE kind='song' AND mbid=$1 FOR SHARE`, mbid).Scan(&marker)
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return zero, catalog.ErrNotFound
-	}
-	if err != nil {
-		return zero, err
+		if errors.Is(err, sql.ErrNoRows) {
+			err = tx.QueryRowContext(ctx, `SELECT 1 FROM catalog_entries WHERE kind='song' AND mbid=$1 FOR SHARE`, mbid).Scan(&marker)
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return zero, catalog.ErrNotFound
+		}
+		if err != nil {
+			return zero, err
+		}
 	}
 	if choice.PlaylistID != 0 {
 		pub, err := lockPlaylistVisibility(ctx, tx, choice.PlaylistID)
