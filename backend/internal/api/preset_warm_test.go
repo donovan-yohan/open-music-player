@@ -51,6 +51,9 @@ func TestPresetWarmWeeklyPublicationOnly(t *testing.T) {
 		if _, ok := ctx.Deadline(); !ok || user != owner || kind != "weekly" || len(songs) != 1 || songs[0].Kind != catalog.Song || songs[0].MBID != weeklyRecordingA || songs[0].Artist != "Artist" || songs[0].DurationMS != 123456 {
 			t.Fatalf("wrong weekly %s %s %+v", owner, kind, songs)
 		}
+		if len(songs[0].ArtistMBIDs) != 1 || songs[0].ArtistMBIDs[0] != weeklyArtistA {
+			t.Fatal("lost the weekly recording credit before admission")
+		}
 	}
 	request := func(actor uuid.UUID, status int) string {
 		r := httptest.NewRequest("GET", "/api/v1/me/discovery/weekly", nil)

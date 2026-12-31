@@ -23,7 +23,7 @@ type PresetWarm struct {
 func (p PresetWarm) weekly(ctx context.Context, user uuid.UUID, items []weekly.Item) {
 	songs := make([]catalog.Record, 0, len(items))
 	for _, item := range items {
-		songs = append(songs, catalog.Record{Identity: catalog.Identity{Kind: catalog.Song, MBID: item.RecordingMbid, Title: item.Title, Artist: item.Artist, DurationMS: item.DurationMS}})
+		songs = append(songs, catalog.Record{Identity: catalog.Identity{Kind: catalog.Song, MBID: item.RecordingMbid, Title: item.Title, Artist: item.Artist, ArtistMBIDs: item.ArtistMbids, DurationMS: item.DurationMS}})
 	}
 	p.submit(ctx, user, "weekly", songs)
 }
@@ -31,7 +31,7 @@ func (p PresetWarm) weekly(ctx context.Context, user uuid.UUID, items []weekly.I
 func (p PresetWarm) release(ctx context.Context, user uuid.UUID, items []discovery.RadarSong) {
 	songs := make([]catalog.Record, 0, len(items))
 	for _, item := range items {
-		songs = append(songs, catalog.Record{Identity: catalog.Identity{Kind: catalog.Song, MBID: item.RecordingMbid, Title: item.Title, Artist: item.Artist, DurationMS: item.DurationMS, AlbumMBID: item.ReleaseGroupMbid, ReleaseDate: item.FirstRelease.Raw}})
+		songs = append(songs, catalog.Record{Identity: catalog.Identity{Kind: catalog.Song, MBID: item.RecordingMbid, Title: item.Title, Artist: item.Artist, ArtistMBIDs: item.ArtistMBIDs, DurationMS: item.DurationMS, AlbumMBID: item.ReleaseGroupMbid, ReleaseDate: item.FirstRelease.Raw}})
 	}
 	p.submit(ctx, user, "release", songs)
 }
@@ -50,6 +50,9 @@ func (p PresetWarm) submit(ctx context.Context, user uuid.UUID, kind string, son
 			local, err := p.Record(lookup, catalog.Song, song.MBID)
 			if err == nil && !local.Deleted && local.Kind == catalog.Song && local.MBID == song.MBID {
 				song.DurationMS = local.DurationMS
+				if len(song.ArtistMBIDs) == 0 {
+					song.ArtistMBIDs = local.ArtistMBIDs
+				}
 			}
 		}
 		if song.DurationMS > 0 && song.DurationMS <= math.MaxInt32 {

@@ -54,14 +54,19 @@ func TestReleaseRadarDailyRealAccountMembershipOnCachedRoute(t *testing.T) {
 	secret := "synthetic-daily-http-secret"
 	authService := auth.NewService(nil, nil, secret)
 	var warmed []uuid.UUID
+	pool := db.NewRadioPool(database, nil, nil, nil, nil)
+	if _, err := database.ConnectRadio(t.Context(), "youtube", "generated signal", time.Now().Add(24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
 	makeRouter := func() *Router {
 		service := discovery.NewDailyRadarService(db.NewPlayEventRepository(database), membership, provider, database)
 		h := NewReleaseRadarHandlers(service, membership, true)
-		h.WarmPreset.Enqueue = func(_ context.Context, user uuid.UUID, kind string, songs []catalog.Record) {
+		h.WarmPreset.Enqueue = func(ctx context.Context, user uuid.UUID, kind string, songs []catalog.Record) {
 			if kind != "release" || len(songs) != 1 || songs[0].MBID != "33333333-3333-4333-8333-333333333333" || songs[0].DurationMS != 123456 {
 				t.Fatalf("unexpected release %s %+v", kind, songs)
 			}
 			warmed = append(warmed, user)
+			pool.Warm(ctx, user, kind, songs)
 		}
 		h.now = func() time.Time { return time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC) }
 		return NewRouterWithConfig(&RouterConfig{AuthHandlers: auth.NewHandlers(authService), AuthService: authService, ReleaseRadarHandlers: h})
@@ -155,6 +160,10 @@ func TestReleaseRadarDailyRealAccountMembershipOnCachedRoute(t *testing.T) {
 	}
 	if !slices.Equal(warmed, users) {
 		t.Fatalf("expected one successful publication per account, got %v", warmed)
+	}
+	var jobs, listeners int
+	if err := database.QueryRow(`SELECT count(DISTINCT m.source_id), count(o.user_id) FROM radio_media m JOIN radio_offers o USING(source_id) WHERE priority=1`).Scan(&jobs, &listeners); err != nil || jobs != 1 || listeners != 2 {
+		t.Fatalf("warm queue: jobs %d, listeners %d, error %v", jobs, listeners, err)
 	}
 }
 

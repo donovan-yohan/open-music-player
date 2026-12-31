@@ -1205,6 +1205,9 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		catalogOptions.PeerSearch = peers.Search
 	}
 	catalogHandlers := api.NewCatalogHandlers(catalogOptions)
+	warm := api.PresetWarm{Enqueue: radioPool.Warm, Record: catalogOptions.Repository.Record}
+	weeklyHandlers.WarmPreset = warm
+	releaseRadarHandlers.WarmPreset = warm
 	router := api.NewRouterWithConfig(&api.RouterConfig{
 		Telemetry:               telemetry,
 		Logger:                  log,
