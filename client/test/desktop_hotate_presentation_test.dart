@@ -801,7 +801,7 @@ class _Playback extends FakePlayback {
   @override
   Future<void> applyAudioDefaults(AudioPlaybackDefaults defaults) async {}
   @override
-  EndOfQueueMode get endOfQueueMode => EndOfQueueMode.off;
+  bool get canStartLibraryRadio => false;
   @override
   void setEndOfQueueMode(EndOfQueueMode mode) {}
   @override
