@@ -87,18 +87,33 @@ class QueueRadioJourneyTest {
             compose.waitUntil(15000) { graph.library.state.value.rows.size == songs.size && graph.listeningPreferences.capture() != null }
             val model = compose.runOnIdle { ViewModelProvider(compose.activity)[ProductViewModel::class.java] }
             fun playing(id: Long, origin: QueueOrigin) {
-                compose.waitUntil(22000) {
-                    val state = model.playback.value
-                    val current = state.queue.singleOrNull { it.occurrenceId == state.selectedOccurrence }
-                    state.isPlaying && state.positionMs >= 600 && current?.trackId == id && current.origin == origin
-                }
-                compose.runOnIdle {
-                    val native = app.callbackPlayer as NativeCallbackPlayer
-                    assertEquals(model.playback.value.selectedOccurrence, native.currentMediaItem?.mediaId)
-                    assertTrue(native.isPlaying && native.currentPosition > 0)
-                    val diagnostics = JSONObject(native.nativeDiagnostics())
-                    assertEquals(0, diagnostics.getInt("error"))
-                    assertTrue(diagnostics.getLong("renderedFrames") > 0)
+                try {
+                    compose.waitUntil(22000) {
+                        val state = model.playback.value
+                        val current = state.queue.singleOrNull { it.occurrenceId == state.selectedOccurrence }
+                        if (!state.isPlaying || state.positionMs < 600 ||
+                            current?.trackId != id || current.origin != origin) return@waitUntil false
+                        compose.runOnIdle {
+                            val native = app.callbackPlayer as NativeCallbackPlayer
+                            if (native.currentMediaItem?.mediaId != current.occurrenceId ||
+                                !native.isPlaying || native.currentPosition <= 0) return@runOnIdle false
+                            assertEquals(model.playback.value.selectedOccurrence, native.currentMediaItem?.mediaId)
+                            val diagnostics = JSONObject(native.nativeDiagnostics())
+                            assertEquals(0, diagnostics.getInt("error"))
+                            assertTrue(diagnostics.getLong("renderedFrames") > 0)
+                            true
+                        }
+                    }
+                } catch (error: ComposeTimeoutException) {
+                    val observed = compose.runOnIdle {
+                        val native = app.callbackPlayer as NativeCallbackPlayer
+                        val state = model.playback.value
+                        val track = state.queue.singleOrNull { it.occurrenceId == state.selectedOccurrence }?.trackId
+                        val prepared = native.captureNaturalSuccessorOwner()?.let(native::preparedNaturalSuccessor)
+                        "controller=$track/${state.positionMs}/${state.isPlaying}, native=${native.currentMediaItemIndex}/" +
+                            "${native.currentPosition}/${native.isPlaying}, ready=${prepared != null}, requests=${ranks.size}"
+                    }
+                    throw AssertionError("Waiting for $origin track $id: $observed", error)
                 }
             }
             if (!wholeLibrary) {
