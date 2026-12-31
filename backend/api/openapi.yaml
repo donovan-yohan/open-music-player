@@ -381,11 +381,12 @@ paths:
     post:
       tags: [Browse]
       operationId: recommendRadioSongs
-      summary: Rank playable songs for a playlist, a song or Library listening
+      summary: Rank songs for a playlist, a song or Library listening
       description: |
         Returns the ordered page shared by suggestions and autoplay. A playlist
         takes precedence over personal taste. Mix adds transition compatibility
-        to the same ranking. This read neither grants playback nor saves music.
+        to the same ranking. A household server can queue temporary preparation
+        for offered recordings. An offer neither grants playback nor saves music.
         Send a single JSON object of at most 4096 bytes. This schema describes
         context-radio-v3. See backend/docs/radio-api.md for older clients that
         omit context and receive only Library tracks.
@@ -417,7 +418,7 @@ paths:
                     items: { $ref: '#/components/schemas/RadioChoice' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '404': { description: 'CATALOG_NOT_PUBLISHED for a catalog-only request without a published catalog.' }
+        '404': { description: 'CATALOG_NOT_PUBLISHED for a catalog-only request without a publication or connected household source.' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
   /catalog/recommendations:
@@ -470,7 +471,9 @@ paths:
       description: |
         Require identity encoding, matching recording and source IDs, full length,
         exact byte count and valid gapless extent. Never use an excerpt as a successor.
-        Recheck the same authorized source in Sources before starting a buffered song.
+        A request for an active household offer prioritizes preparation and waits
+        for the full recording. Recheck the same authorized source in Sources
+        before starting a buffered song.
       parameters:
         - $ref: '#/components/parameters/CatalogMbid'
         - { name: sourceId, in: query, required: true, schema: { $ref: '#/components/schemas/CatalogId' } }
@@ -498,11 +501,13 @@ paths:
     post:
       tags: [Library]
       operationId: saveCatalogRecording
-      summary: Keep a specific source, optionally adding it to a private playlist in the same transaction
+      summary: Keep a specific source, optionally liking it or adding it to a private playlist
       description: |
         Use sourceId for a savable authorized source or trackId plus playlistId for an
         existing Library copy. The response distinguishes newly saved and added rows
         from a successful replay. No automatic fallback to another copy.
+        To keep and favorite a recording atomically, send sourceId with like set
+        to true and omit playlistId. A replay still confirms liked, not a new save.
       parameters:
         - $ref: '#/components/parameters/CatalogMbid'
       requestBody:
@@ -516,11 +521,18 @@ paths:
                 sourceId: { $ref: '#/components/schemas/CatalogId' }
                 trackId: { type: integer, format: int64, minimum: 1 }
                 playlistId: { type: integer, format: int64, minimum: 1 }
+                like: { type: boolean, enum: [true] }
               oneOf:
                 - required: [sourceId]
-                  not: { required: [trackId] }
+                  not:
+                    anyOf:
+                      - required: [trackId]
+                      - required: [like, playlistId]
                 - required: [trackId, playlistId]
-                  not: { required: [sourceId] }
+                  not:
+                    anyOf:
+                      - required: [sourceId]
+                      - required: [like]
       responses:
         '200':
           description: Committed result for the selected recording and target.
@@ -535,6 +547,7 @@ paths:
                   playlistId: { type: integer, format: int64, minimum: 1 }
                   saved: { type: boolean }
                   added: { type: boolean }
+                  liked: { type: boolean, enum: [true], description: Present only for an acknowledged like. }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
