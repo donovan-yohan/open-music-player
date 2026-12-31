@@ -189,7 +189,7 @@ func (p *RadioPool) offer(ctx context.Context, user uuid.UUID, records []catalog
 	defer tx.Rollback()
 	// Serialize short admission transactions only. No provider or object I/O.
 	var queued, unsettled int
-	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('soundq:radio:admit',0))`); err != nil {
+	if err = lockRadioAdmission(ctx, tx); err != nil {
 		return nil, err
 	}
 	if err = tx.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE priority>0),count(*) FROM radio_media WHERE origin_id IS NULL`).Scan(&queued, &unsettled); err != nil {

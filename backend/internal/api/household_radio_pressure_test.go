@@ -88,7 +88,13 @@ func TestHouseholdRadioRevocationDuringCapture(t *testing.T) {
 	row := catalogSong(uuid.NewString(), "hold")
 	started := make(chan struct{})
 	release := make(chan struct{})
+	advanced := make(chan struct{})
 	f, store, pool, origin := radioFixturePool(t, "soundcloud", func(ctx context.Context, k string) ([]byte, error) {
+		if k == "https://soundcloud.com/fixture/next" {
+			close(advanced)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
 		close(started)
 		select {
 		case <-ctx.Done():
@@ -97,7 +103,13 @@ func TestHouseholdRadioRevocationDuringCapture(t *testing.T) {
 			return catalogtest.Silence(36), nil
 		}
 	})
-	id := offerSongs(t, f, pool, f.account, row)[0]
+	// Only the preset worker accepts priority one. Its next capture witnesses
+	// completion of the old publication attempt, even after the offer is gone.
+	pool.Warm(t.Context(), f.account, "weekly", []catalog.Record{row})
+	var id string
+	if err := f.db.QueryRow(`SELECT source_id FROM radio_media WHERE recording_id=$1`, row.MBID).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
 	stop := pool.Start(t.Context())
 	defer stop()
 	select {
@@ -108,16 +120,19 @@ func TestHouseholdRadioRevocationDuringCapture(t *testing.T) {
 	if err := f.db.DisconnectRadio(t.Context(), origin); err != nil {
 		t.Fatal(err)
 	}
-	close(release)
 	// Reopening an origin must not authorize a receipt from the retired one.
 	if _, err := f.db.ConnectRadio(t.Context(), "soundcloud", "new test origin", time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
-	defer cancel()
-	if err := pool.Await(ctx, f.account, row.MBID, id); !errors.Is(err, catalog.ErrNotFound) {
-		t.Fatalf("old grant: %v", err)
+	pool.Warm(t.Context(), f.other, "weekly", []catalog.Record{catalogSong(uuid.NewString(), "next")})
+	close(release)
+	select {
+	case <-advanced:
+	case <-time.After(6 * time.Second):
+		t.Fatal("preset worker did not finish the retired capture")
 	}
+	f.request(f.account, "recordings/"+row.MBID+"/stream?sourceId="+id, nil, 404, nil)
+	f.count("radio_offers WHERE source_id=$1", 0, id)
 	f.count("catalog_grants", 0)
 	f.count("radio_media WHERE origin_id IS NOT NULL", 0)
 	f.mustExec(`UPDATE radio_retirements SET after_at=now()-interval '1 second'`)

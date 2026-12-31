@@ -13,6 +13,9 @@ import (
 // locks this grant first and binds the shared track, or finds no grant. A
 // delayed/failed delete can never apply to a replacement (keys are one-use).
 func (p *RadioPool) Sweep(ctx context.Context) error {
+	if err := p.db.retireRadio(ctx, ""); err != nil {
+		return err
+	}
 	if _, err := p.db.ExecContext(ctx, `DELETE FROM radio_offers WHERE expires_at<=now()`); err != nil {
 		return err
 	}

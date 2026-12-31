@@ -353,9 +353,12 @@ ordinary upload license, private link or partial file does not qualify.
 For other recordings use `radio-attach` with your own approved file.
 
 `catalog-admin radio-disconnect -origin "$ORIGIN_ID"` stops new access
-through that origin. Reconnecting does not revive old offers. Previously
-kept Library files remain. To stop automatic lookup disconnect all network
-origins. This does not change manual Discover search.
+through that origin. Withdrawing a network source also cancels unresolved
+offers because they have no chosen provider yet. Refresh Radio to request
+new offers from the remaining sources. Reconnecting never revives an old
+offer. A replacement can serve the same recording without touching anyone’s
+kept Library file. Disconnect all network origins to stop automatic lookup;
+manual Discover search is independent.
 
 ### What stays on disk
 

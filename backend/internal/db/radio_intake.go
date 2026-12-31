@@ -26,7 +26,7 @@ func (d *DB) ConnectRadio(ctx context.Context, provider, rights string, until ti
 		return "", err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `UPDATE radio_origins SET enabled=false WHERE provider=$1 AND enabled AND expires_at<=now()`, provider); err != nil {
+	if err = retireRadioOrigins(ctx, tx, ""); err != nil {
 		return "", err
 	}
 	var id string
@@ -42,8 +42,7 @@ func (d *DB) DisconnectRadio(ctx context.Context, id string) error {
 	if !catalog.ValidID(id) {
 		return catalog.ErrInvalid
 	}
-	var marker int
-	return d.QueryRowContext(ctx, `UPDATE radio_origins SET enabled=false WHERE id=$1 RETURNING 1`, id).Scan(&marker)
+	return d.retireRadio(ctx, id)
 }
 
 // AttachRadio admits operator-provided music into the same cache without
@@ -59,6 +58,9 @@ func (p *RadioPool) AttachRadio(ctx context.Context, originID, recording, artist
 	}
 	rate, frames, err := catalog.Inspect(data, sha)
 	if err != nil {
+		return "", err
+	}
+	if err = p.db.retireRadio(ctx, ""); err != nil {
 		return "", err
 	}
 	var origin radioOrigin
