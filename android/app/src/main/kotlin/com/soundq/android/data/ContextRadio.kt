@@ -11,7 +11,19 @@ import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 import kotlin.random.Random
 
-internal data class RadioWindow(val ids: List<TrackId>, val mbids: List<String>, val offset: Int = 0)
+// One preview or handoff can scan through excluded ranks. Share the old three-by-three
+// request ceiling across all candidate batches, even when a batch can't be played.
+internal class RadioReadBudget {
+    private var remaining = 9
+
+    fun claim(): Boolean {
+        if (remaining == 0) return false
+        remaining--
+        return true
+    }
+}
+
+internal data class RadioWindow(val source: RadioSourceKey, val ids: List<TrackId>, val mbids: List<String>, val offset: Int = 0)
 
 internal fun List<RadioPick>.outside(tracks: Set<TrackId>, recordings: Set<String>) = filterNot { row ->
     when (row) {
@@ -96,6 +108,10 @@ internal class ContextRadio(val scope: AccountScope, val key: RadioSourceKey, pr
 
     @Synchronized fun change(page: RadioPageState, mode: SongRadioMode = page.mode, advance: Boolean = false) {
         if (mutable.value !== page || retired) return
+        if (advance && page.filtered && mode == page.mode) {
+            continuation()
+            return
+        }
         revision++
         mutable.value = page.reset().copy(mode = mode,
             variation = if (mode == page.mode) Random.nextInt(Int.MAX_VALUE) else page.variation,
@@ -127,7 +143,8 @@ internal class ContextRadio(val scope: AccountScope, val key: RadioSourceKey, pr
     }
 
     suspend fun load(page: RadioPageState, queued: Set<TrackId>,
-        calls: com.soundq.android.data.discovery.DiscoveryCalls? = null, heard: List<TrackId> = emptyList(), valid: () -> Boolean): RadioPageState? = loading.withLock {
+        calls: com.soundq.android.data.discovery.DiscoveryCalls? = null, heard: List<TrackId> = emptyList(),
+        budget: RadioReadBudget = RadioReadBudget(), valid: () -> Boolean): RadioPageState? = loading.withLock {
         if (!valid() || retired) return@withLock null
         if (!current(page)) {
             // A preview and EOF can have waited on the same request, not on a new mode or cursor.
@@ -143,7 +160,7 @@ internal class ContextRadio(val scope: AccountScope, val key: RadioSourceKey, pr
         val next = try {
             val source = if (key.context == "song" && heard.isNotEmpty()) key.copy(seeds = heard) else key
             runInterruptible(Dispatchers.IO) {
-                readWindow(page, source, ids, mbids, calls) { current(page) && valid() }
+                readWindow(page, source, ids, mbids, calls, budget) { current(page) && valid() }
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (failure: Exception) {
@@ -157,12 +174,13 @@ internal class ContextRadio(val scope: AccountScope, val key: RadioSourceKey, pr
     }
 
     private fun readWindow(page: RadioPageState, source: RadioSourceKey, ids: Set<TrackId>, mbids: Set<String>,
-        calls: com.soundq.android.data.discovery.DiscoveryCalls?, valid: () -> Boolean): RadioPageState {
-        // Once the exclusion lists fill, freeze the wire prefix. Sliding it would change the ranks under the offset.
-        var window = page.window ?: RadioWindow(ids.take(if (mbids.isEmpty()) 128 else 116), mbids.take(32))
+        calls: com.soundq.android.data.discovery.DiscoveryCalls?, budget: RadioReadBudget, valid: () -> Boolean): RadioPageState {
+        // New listening history can change the seeds between handoffs. An offset is valid only
+        // against the original ranking, including its seeds and bounded exclusion lists.
+        var window = page.window ?: RadioWindow(source, ids.take(if (mbids.isEmpty()) 128 else 116), mbids.take(32))
         val blocked = ids + members
-        repeat(3) {
-            val raw = api.contextRadio(scope, source, window.ids, window.mbids, page.mode, page.sources,
+        while (budget.claim()) {
+            val raw = api.contextRadio(scope, window.source, window.ids, window.mbids, page.mode, page.sources,
                 variation = page.variation, calls = calls, offset = window.offset, valid = valid)
             if (raw.isEmpty()) return page.copy(ranked = emptyList(), filtered = false)
             val rows = raw.outside(blocked, mbids)

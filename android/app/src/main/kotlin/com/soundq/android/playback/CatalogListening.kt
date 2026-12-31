@@ -10,6 +10,7 @@ import com.soundq.android.data.AccountScope
 import com.soundq.android.data.Track
 import com.soundq.android.data.ContextRadio
 import com.soundq.android.data.RadioPick
+import com.soundq.android.data.RadioReadBudget
 import com.soundq.android.data.RadioRecommendation
 import com.soundq.android.data.TrackId
 import com.soundq.android.data.RadioSourceKey
@@ -226,11 +227,12 @@ internal class CatalogListening(
                         else extras.getLong("trackId").takeIf { it > 0 }?.let(::TrackId)
                     }.toSet()
                     val job = currentCoroutineContext().job
+                    val budget = RadioReadBudget()
                     repeat(RADIO_PAGE_LIMIT) {
                         if (!job.isActive || !current()) return@withTimeoutOrNull
                         val mode = page.captureMode()
                         fun wire() = authorized() && mode()
-                        val rows = page.load(page.continuation(), queued) { job.isActive && wire() }?.rows
+                        val rows = page.load(page.continuation(), queued, budget = budget) { job.isActive && wire() }?.rows
                         if (!mode()) return@repeat
                         if (rows.isNullOrEmpty()) return@withTimeoutOrNull
                         for (row in rows) {
@@ -317,11 +319,14 @@ internal class CatalogListening(
         // An explicit start must not retry a failed station on its own over a playing queue.
         val automaticStart = pending == null && route.autoCurrent != null
         val limit = if (pending == null && !automaticStart) 1 else RADIO_PAGE_LIMIT
+        val budget = RadioReadBudget()
         repeat(limit) {
             val active = if (automaticStart) Station(page, route.autoCurrent) else route
             fun live() = current() && active.enabled() && page.state.value.sources == "catalog"
             if (!live()) return false
-            val rows = page.load(page.continuation(), emptySet(), calls) { job.isActive && wire() && active.enabled() }?.rows
+            val rows = page.load(page.continuation(), emptySet(), calls, budget = budget) {
+                job.isActive && wire() && active.enabled()
+            }?.rows
             if (automaticStart && !active.enabled()) return@repeat
             if (rows.isNullOrEmpty()) return false
             for (row in rows) {

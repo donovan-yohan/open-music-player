@@ -109,7 +109,12 @@ internal class ServiceLibraryContinuation(
     }
 }
 
-internal data class RadioRequest(val seedTrackIds: List<Long>, val excludeTrackIds: List<Long>, val limit: Int = 5)
+internal class RadioRequest(val seedTrackIds: List<Long>, val excludeTrackIds: List<Long>, val limit: Int = 5,
+    queued: Set<Long> = emptySet()) {
+    val budget = RadioReadBudget()
+    // The frozen wire prefix is smaller than a long queue. Filter against both before staging.
+    val denied = excludeTrackIds.toSet() + queued
+}
 
 /** Uses acknowledged ordinary position samples, never traversal or selection alone, as heard evidence. */
 internal class RadioTailPolicy {
@@ -134,7 +139,7 @@ internal class RadioTailPolicy {
     fun request(finalTrack: Long, queued: Set<Long>, withdrawn: Collection<Long> = emptyList()): RadioRequest {
         val recent = listOf(finalTrack) + heard.filter { it != finalTrack }
         return RadioRequest(recent.take(8), (recent.asSequence() + withdrawn.asSequence() + queued.asSequence())
-            .filter { it > 0 }.distinct().take(128).toList())
+            .filter { it > 0 }.distinct().take(128).toList(), queued = queued)
     }
 }
 
@@ -211,7 +216,6 @@ internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
         val queued = queuedTracks() ?: return
         if (track !in queued) return
         val request = policy.request(track, queued, withdrawnStandbys)
-        val denied = queued + request.excludeTrackIds
         attemptedOccurrences.add(occurrence)
         val active = Attempt().also { attempt = it }
         val intent = intentRevision()
@@ -228,7 +232,7 @@ internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
                         for (row in ranked) {
                             if (!current() || capture() != expected) return@withTimeoutOrNull
                             val id = eligibleId(row)
-                            if (id != null && id > 0 && id !in denied) {
+                            if (id != null && id > 0 && id !in request.denied) {
                                 val standby = stage(scope, expected, row, ::current) ?: return@withTimeoutOrNull
                                 if (attempt !== active) {
                                     if (!standby.revoke() && !standby.published()) standby.release()

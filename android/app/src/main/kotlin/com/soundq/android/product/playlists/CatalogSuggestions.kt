@@ -70,9 +70,9 @@ import kotlinx.coroutines.*
             batch.failed -> CatalogNotice("Could not load suggestions")
             shown == null -> repeat(3) { SoundQMediaRowSkeleton() }
             starting && members.isEmpty() && options.isNotEmpty() && options.size == shown.size -> CatalogNotice("From your Library")
-            starting && members.isEmpty() && shown.isEmpty() && batch.earlier.isEmpty() && batch.hidden.isEmpty() ->
+            starting && members.isEmpty() && shown.isEmpty() && !batch.filtered && batch.earlier.isEmpty() && batch.hidden.isEmpty() ->
                 CatalogNotice("No matches yet. Add a song from your Library to start this playlist.")
-            shown.isEmpty() -> CatalogNotice("No more suggestions")
+            shown.isEmpty() && !batch.filtered -> CatalogNotice("No more suggestions")
         }
         val destination = actions.capture()?.takeIf { it.detail === target.detail && it.route === target.route &&
             it.destinationVersion == target.destinationVersion }
@@ -121,8 +121,8 @@ import kotlinx.coroutines.*
             if (live()) page.undo(batch)
         }
         if (batch.failed || shown != null) {
-            val restart = batch.earlier.isNotEmpty() && shown.isNullOrEmpty()
-            val label = when { batch.failed -> "Retry"; restart -> "Start over"; else -> "Refresh" }
+            val restart = !batch.filtered && batch.earlier.isNotEmpty() && shown.isNullOrEmpty()
+            val label = when { batch.failed -> "Retry"; batch.filtered -> "Load more"; restart -> "Start over"; else -> "Refresh" }
             CatalogAction(label, SoundQIcon.Retry, enabled = !busy) {
                 if (live()) { player.clear(); page.change(batch, advance = !restart && !batch.failed) }
             }
