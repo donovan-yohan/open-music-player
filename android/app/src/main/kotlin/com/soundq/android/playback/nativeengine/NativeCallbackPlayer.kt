@@ -515,7 +515,9 @@ internal class NativeCallbackPlayer(
     internal fun captureNaturalSuccessorOwner(): NaturalSuccessorOwner? {
         val outgoing = selected() ?: return null
         val grant = activeGrant ?: return null
-        // Radio gets one request per occurrence. Wait for the previous decoder to release its slot before spending it.
+        // The single radio attempt includes preparation, which joins the operation tail. A promoted
+        // song can still be binding its history after the previous decoder has drained.
+        if (successor == null && tail?.isCompleted == false) return null
         if (released || retiringSuccessors != 0 || arrangement != null || preview != null || previewPreparation != null || previewQueueTransient ||
             !selectedLoaded || playback != Player.STATE_READY || !intent || !acknowledgedPlaying || seekAwaitingObservation() || cueReserved || naturalCommands != null ||
             repeat != Player.REPEAT_MODE_OFF || NativeCallbackTraversal.next(activeOrder(), index, repeat, true) != null ||
