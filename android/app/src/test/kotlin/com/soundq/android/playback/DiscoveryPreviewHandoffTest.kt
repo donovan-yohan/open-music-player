@@ -3368,16 +3368,32 @@ class DiscoveryPreviewHandoffTest {
             }
             val item = f.player.currentMediaItem
             val parked = checkNotNull(f.player.parkedQueue).position
-            f.projection.seek(180_000)
-            f.drain("forward seek acknowledged") { f.projection.state.value.positionMs == 180_000L }
-            // The deck reports a seek only when its audio is ready. Until then the last request wins.
+            val forward = 180_000L
+            val backward = 20_000L
+            val sentAt = SystemClock.elapsedRealtime()
+            f.projection.seek(forward)
+            f.drain("forward seek acknowledged") {
+                f.player.pendingSeekMs == null && f.player.currentPosition == forward && f.projection.state.value.positionMs == forward
+            }
             f.hw.holdSeek = true
-            f.projection.seek(20_000)
+            f.projection.seek(backward)
             f.drain("held seek entered") { f.hw.heldSeekSamples.isNotEmpty() }
-            assertEquals(180_000L, f.projection.state.value.positionMs)
+            // Sample the playing controller between receipts. Media3 extrapolates; the deck does not.
+            f.projection.usePlayAlongClock(f, true)
+            f.main.idle()
+            f.projection.usePlayAlongClock(f, false)
+            assertEquals(backward, f.player.pendingSeekMs)
+            assertTrue(f.hw.heldSeekSamples.all { it.position == forward })
+            assertEquals(forward, f.player.currentPosition)
+            val projected = f.projection.state.value.positionMs
+            assertEquals(f.controller.currentPosition, projected)
+            val elapsed = SystemClock.elapsedRealtime() - sentAt
+            assertTrue("projected $projected after $elapsed ms while seeking back", projected - forward in 0L..elapsed)
             f.hw.holdSeek = false
             f.hw.acknowledgeHeldSeek()
-            f.drain("backward seek acknowledged") { f.projection.state.value.positionMs == 20_000L }
+            f.drain("backward seek acknowledged") {
+                f.player.pendingSeekMs == null && f.player.currentPosition == backward && f.projection.state.value.positionMs == backward
+            }
             assertSame(item, f.player.currentMediaItem)
             assertTrue(f.player.isPlaying)
             assertEquals(1, f.hw.previewLoads.size)
