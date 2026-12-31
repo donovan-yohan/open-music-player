@@ -186,3 +186,58 @@ func TestHouseholdRadioRetiredKeysCannotDeleteReplacement(t *testing.T) {
 		t.Fatalf("wrong object retired: %d/%d", store.puts, store.deletes)
 	}
 }
+
+func TestHouseholdRadioUsesOtherProviderBeforeDuplicateUploads(t *testing.T) {
+	song := catalogSong(uuid.NewString(), "signal")
+	f, store, _, _ := radioFixturePool(t, "youtube", nil)
+	if _, err := f.db.ConnectRadio(t.Context(), "soundcloud", "signal", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	const first = "https://www.youtube.com/watch?v=abcdefghijk"
+	const other = "https://soundcloud.com/fixture/signal"
+	lookup := func(_ context.Context, rec catalog.Record) ([]catalog.Source, bool) {
+		var out []catalog.Source
+		for _, address := range []string{first, "https://music.youtube.com/watch?v=abcdefghijk", "https://www.youtube.com/watch?v=9876543210a", other} {
+			link, _ := catalog.Link(rec.MBID, address, true)
+			out = append(out, link)
+		}
+		return out, false
+	}
+	calls := make(chan string, 4)
+	audio := catalogtest.Silence(36)
+	pool := db.NewRadioPool(f.db, nil, store, lookup, func(_ context.Context, address string) ([]byte, error) {
+		calls <- address
+		if address != other {
+			return nil, catalog.ErrNotFound
+		}
+		return audio, nil
+	})
+	id := offerSongs(t, f, pool, f.account, song)[0]
+	stop := pool.Start(t.Context())
+	defer stop()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := pool.Await(ctx, f.account, song.MBID, id); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || <-calls != first || <-calls != other {
+		t.Fatal("unexpected upload order")
+	}
+	link, _ := catalog.Link(song.MBID, other, true)
+	f.count("radio_media WHERE provider_source=$1", 1, link.SourceID)
+}
+
+func TestHouseholdRadioExpiredOriginCanBeReplacedWithoutReopeningIt(t *testing.T) {
+	f, _, _, origin := radioFixturePool(t, "local", nil)
+	until := time.Now().Add(time.Hour)
+	if _, err := f.db.ConnectRadio(t.Context(), "local", "different terms", until); err == nil {
+		t.Fatal("active approval was replaced")
+	}
+	f.mustExec(`UPDATE radio_origins SET expires_at=now()-interval '1 second'`)
+	next, err := f.db.ConnectRadio(t.Context(), "local", "different terms", until)
+	if err != nil || next == origin {
+		t.Fatalf("replacement: %s %v", next, err)
+	}
+	f.count("radio_origins WHERE enabled AND id=$1", 1, next)
+	f.count("radio_origins WHERE NOT enabled AND id=$1", 1, origin)
+}

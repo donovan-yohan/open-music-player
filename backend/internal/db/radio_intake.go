@@ -21,10 +21,21 @@ func (d *DB) ConnectRadio(ctx context.Context, provider, rights string, until ti
 	if (provider != "local" && provider != "youtube" && provider != "soundcloud") || len(rights) > 256 || strings.TrimSpace(rights) == "" || strings.IndexFunc(rights, unicode.IsControl) >= 0 || !until.After(time.Now()) {
 		return "", catalog.ErrInvalid
 	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `UPDATE radio_origins SET enabled=false WHERE provider=$1 AND enabled AND expires_at<=now()`, provider); err != nil {
+		return "", err
+	}
 	var id string
-	err := d.QueryRowContext(ctx, `INSERT INTO radio_origins(provider,rights_ref,expires_at) VALUES ($1,$2,$3)
+	err = tx.QueryRowContext(ctx, `INSERT INTO radio_origins(provider,rights_ref,expires_at) VALUES ($1,$2,$3)
  ON CONFLICT (provider) WHERE enabled DO UPDATE SET enabled=true WHERE radio_origins.rights_ref=excluded.rights_ref AND radio_origins.expires_at=excluded.expires_at RETURNING id`, provider, rights, until).Scan(&id)
-	return id, err
+	if err != nil {
+		return "", err
+	}
+	return id, tx.Commit()
 }
 
 func (d *DB) DisconnectRadio(ctx context.Context, id string) error {

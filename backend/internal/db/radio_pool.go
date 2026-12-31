@@ -150,6 +150,29 @@ type radioOrigin struct {
 	until      time.Time
 }
 
+// An ordinary YouTube watch link and its Music alias identify one upload.
+// Give the other provider a turn before spending the budget on a second
+// upload from the same one, preserving search order within each group.
+func radioUploads(mbid string, choices []catalog.Source) []catalog.Source {
+	seen := make(map[string]bool)
+	providers := make(map[string]bool)
+	var first, rest []catalog.Source
+	for _, choice := range choices {
+		link, ok := catalog.Link(mbid, choice.URL, choice.Match == "linked")
+		if !ok || link.SourceID != choice.SourceID || link.Provider != choice.Provider || link.Match != choice.Match || seen[link.SourceID] {
+			continue
+		}
+		seen[link.SourceID] = true
+		if providers[link.Provider] {
+			rest = append(rest, link)
+		} else {
+			providers[link.Provider] = true
+			first = append(first, link)
+		}
+	}
+	return append(first, rest...)
+}
+
 func (p *RadioPool) resolve(ctx context.Context, job radioJob) error {
 	if !radioFacts(job.song) || p.capture == nil || p.lookup == nil {
 		return catalog.ErrUnavailable
@@ -158,15 +181,9 @@ func (p *RadioPool) resolve(ctx context.Context, job radioJob) error {
 	choices, _ := p.lookup(find, job.song)
 	done()
 	attempted := 0
-	for _, choice := range choices {
+	for _, link := range radioUploads(job.song.MBID, choices) {
 		if ctx.Err() != nil || attempted >= 2 {
 			break
-		}
-		// The search service supplies a strict match or a direct recording link,
-		// not a grant. Re-derive the provider and exact upload from its canonical key.
-		link, ok := catalog.Link(job.song.MBID, choice.URL, choice.Match == "linked")
-		if !ok || link.SourceID != choice.SourceID || link.Provider != choice.Provider || link.Match != choice.Match {
-			continue
 		}
 		var origin radioOrigin
 		err := p.db.QueryRowContext(ctx, `SELECT p.id,p.rights_ref,p.expires_at FROM radio_origins p
