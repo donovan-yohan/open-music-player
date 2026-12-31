@@ -343,6 +343,11 @@ func (p ytdlpPreview) encodeSong(ctx context.Context, cancel context.CancelFunc,
 	fields := "extractor_key,id,webpage_url,duration,url,protocol"
 	if out.w == nil {
 		args = append(args, "--no-check-formats")
+		if source == validators.SourceSoundCloud {
+			// selectionArgs disables all default plugin directories. Only this
+			// packaged extractor carries through public SoundCloud visibility.
+			args = append(args, "--plugin-dirs", "/usr/share/soundq/radio-plugins")
+		}
 		fields += ",license,availability"
 	}
 	args = append(args, "--simulate", "--print", "%(.{"+fields+"})j", "--", key)
