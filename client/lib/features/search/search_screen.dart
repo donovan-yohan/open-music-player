@@ -22,7 +22,7 @@ import '../../core/discovery/discovery_models.dart';
 import '../../core/discovery/research_models.dart';
 import '../../core/discovery/research_service.dart';
 import '../../core/discovery/discovery_service.dart';
-import '../../core/discovery/takeout.dart';
+
 import '../../core/services/playlist_service.dart';
 import '../../models/track.dart';
 import '../../providers/queue_provider.dart';
@@ -1064,7 +1064,7 @@ class _SearchScreenState extends State<SearchScreen> {
         !_uploads &&
         _queryController.text.trim() == query;
     final pending = !_assistMode && query != _queryController.text.trim();
-    final personal = supportsTakeout && query.isEmpty && current()
+    final personal = query.isEmpty && current()
         ? PersonalPicksSection(
             key: _personalVisit,
             api: catalog,

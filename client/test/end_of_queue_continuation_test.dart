@@ -9,6 +9,9 @@ import 'package:open_music_player/core/audio/song_row_presentation.dart';
 import 'package:open_music_player/core/auth/auth_state.dart' as auth;
 import 'package:open_music_player/core/auth/auth_service.dart';
 import 'package:open_music_player/core/api/api_client.dart';
+import 'package:open_music_player/core/api/catalog_api.dart';
+import 'package:open_music_player/core/api/radio_recommendations.dart'
+    show OwnedPick;
 import 'package:open_music_player/core/storage/secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:open_music_player/core/engine/timeline_model.dart';
@@ -23,7 +26,6 @@ import 'package:open_music_player/core/audio/queue_continuation.dart';
 import 'package:open_music_player/core/audio/queue_ordering.dart';
 import 'package:open_music_player/core/audio/queue_persistence.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
-import 'package:open_music_player/core/audio/similar_track_radio_continuation.dart';
 import 'package:open_music_player/core/engine/playback_engine.dart';
 import 'package:open_music_player/core/engine/timeline_clock.dart';
 import 'package:open_music_player/core/models/settings_model.dart';
@@ -1053,7 +1055,6 @@ void main() {
 class _Harness {
   _Harness(
       {QueueContinuationSource? continuationSource,
-      SimilarTrackRadioContinuationSource? radioContinuationSource,
       SignedAudioUrlService? signedAudioUrlService,
       QueuePersistenceStore? persistence,
       Future<String?> Function()? accountIdProvider,
@@ -1085,7 +1086,6 @@ class _Harness {
             };
           }),
       continuationSource: continuationSource,
-      radioContinuationSource: radioContinuationSource,
       persistence: persistence,
       accountIdProvider: accountIdProvider,
       continuationBatchSize: 2,

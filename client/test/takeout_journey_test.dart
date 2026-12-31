@@ -1,3 +1,4 @@
+import 'package:dio/dio.dart' show ResponseBody;
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -432,7 +433,9 @@ void main() {
       if (o.path == '/playlists/14') {
         return jsonReply(playlistDetail(tracks: [if (saved) 16]));
       }
-      if (o.path == '/catalog/recommendations') return page([song()]);
+      if (o.path == '/radio/recommendations') {
+        return radioPage([if (!saved) song()]);
+      }
       if (o.path == '/catalog/recordings/$songId/save') {
         saved = true;
         return jsonReply({
@@ -465,7 +468,7 @@ void main() {
 
   for (final confirmed in [true, false]) {
     testWidgets(
-        'Mix continues only from the confirmed new playlist tail: $confirmed',
+        'Mix refreshes against the authoritative membership after Add: $confirmed',
         (tester) async {
       final tracks = [16];
       final f = CatalogPlaybackFixture(override: (o) {
@@ -474,12 +477,12 @@ void main() {
         }
         if (o.path == '/radio/recommendations') {
           return jsonReply({
-            'algorithmVersion': 'owned-radio-${o.data['mode']}-v2',
+            'algorithmVersion': 'context-radio-v3',
             'recommendations': [
               if (tracks.length == 1)
                 {
                   'reason': 'close_tempo',
-                  'bpm': 125,
+                  if (o.data['mode'] == 'mix') 'bpm': 125,
                   'track': {
                     'id': 17,
                     'title': 'Ridge',
@@ -503,18 +506,18 @@ void main() {
       await mount(tester, f, playlist: true);
       try {
         await tap(tester, find.text('Song radio'));
-        await tap(tester, find.text('Mix'));
+        await tap(tester, find.text('Mix compatibility'));
         final mixes = f.wire.requests.where((o) =>
             o.path == '/radio/recommendations' && o.data['mode'] == 'mix');
-        expect(mixes.single.data['seedTrackIds'], [16]);
+        expect(mixes.single.data['playlistId'], 14);
         expect(tracks, [16]);
         if (confirmed) await capture(tester, 'mac-mix');
         await tap(tester, find.text('Add to playlist'));
         expect(tracks, [16, 17, if (!confirmed) 18]);
-        expect(mixes, hasLength(confirmed ? 2 : 1));
+        expect(mixes, hasLength(2));
         if (confirmed) {
-          expect(mixes.last.data['seedTrackIds'], [17, 16]);
-          expect(find.text('Based on Track 17'), findsOneWidget);
+          expect(mixes.last.data['playlistId'], 14);
+          expect(find.text('Track 17'), findsOneWidget);
         }
         expect(f.loads, isEmpty);
       } finally {
@@ -523,24 +526,21 @@ void main() {
     }, variant: _mac);
   }
 
-  testWidgets('a dismissed song stays out of Library starters until Reset',
+  testWidgets('a dismissed song stays out of the shared page until Reset',
       (tester) async {
     var firstPage = true;
     final f = CatalogPlaybackFixture(override: (o) {
       if (o.path == '/playlists/14') {
         return jsonReply(playlistDetail(tracks: []));
       }
-      if (o.path == '/catalog/recommendations') {
-        if (!firstPage) return page([]);
+      if (o.path == '/radio/recommendations') {
+        if (!firstPage) {
+          return o.data['excludeMbids'] != null
+              ? radioPage([])
+              : _starterPage('Signal');
+        }
         firstPage = false;
-        return page([song(trackId: 7, source: null)]);
-      }
-      if (o.path == '/me/discovery/starters') {
-        return jsonReply({
-          'tracks': [
-            {'id': 7, 'title': 'Signal', 'artist': 'Circuit'}
-          ]
-        });
+        return radioPage([song()]);
       }
       return null;
     });
@@ -555,10 +555,10 @@ void main() {
       expect(f.wire.requests.last.data['excludeMbids'], [songId]);
 
       await tap(tester, find.text('Reset'));
-      expect(find.text('From your Library'), findsOneWidget);
+      expect(find.text('Song similarity'), findsOneWidget);
       expect(find.text('Signal'), findsOneWidget);
       expect(f.wire.requests.where((o) => o.path == '/me/discovery/starters'),
-          hasLength(1));
+          isEmpty);
     } finally {
       await finish(tester, f);
     }
@@ -572,13 +572,8 @@ void main() {
       if (o.path == '/playlists/14') {
         return jsonReply(playlistDetail(tracks: tracks));
       }
-      if (o.path == '/catalog/recommendations') return oldCatalogRoute();
-      if (o.path == '/me/discovery/starters') {
-        return jsonReply({
-          'tracks': [
-            {'id': 7, 'title': 'Rain', 'artist': 'Circuit'}
-          ]
-        });
+      if (o.path == '/radio/recommendations') {
+        return tracks.isEmpty ? _starterPage('Rain') : radioPage([]);
       }
       if (o.path == '/playlists/14/private-tracks') {
         tracks.addAll((o.data['trackIds'] as List).cast<int>());
@@ -592,13 +587,13 @@ void main() {
     await mount(tester, f, playlist: true);
     try {
       await tap(tester, find.text('Recommended songs'));
-      expect(find.text('From your Library'), findsOneWidget);
+      expect(find.text('Song similarity'), findsOneWidget);
       expect(find.text('Discovery radio'), findsNothing);
       await capture(tester, 'mac-starters');
-      await tap(tester, find.text('Add'));
+      await tap(tester, find.text('Add to playlist'));
       expect(tracks, [7]);
       expect(find.text('Song radio'), findsOneWidget);
-      expect(find.text('Similar songs'), findsOneWidget);
+      expect(find.text('Recommended songs'), findsOneWidget);
       expect(find.text('From your Library'), findsNothing);
       expect(f.loads, isEmpty);
     } finally {
@@ -622,17 +617,15 @@ void main() {
         if (o.path == '/playlists/14') {
           return jsonReply(playlistDetail(tracks: tracks, public: published));
         }
-        if (o.path == '/catalog/recommendations') return oldCatalogRoute();
-        if (o.path == '/me/discovery/starters') {
-          return jsonReply({
-            'tracks': [song]
-          });
-        }
         if (o.path == '/radio/recommendations') {
           return jsonReply({
-            'algorithmVersion': 'owned-radio-${o.data['mode']}-v2',
+            'algorithmVersion': 'context-radio-v3',
             'recommendations': [
-              {'reason': 'close_tempo', 'bpm': 125, 'track': song}
+              {
+                'reason': 'close_tempo',
+                if (o.data['mode'] == 'mix') 'bpm': 125,
+                'track': song
+              }
             ]
           });
         }
@@ -654,7 +647,7 @@ void main() {
         expect(find.text('Ridge'), findsOneWidget);
         final before = f.wire.requests.length;
         published = true;
-        await tap(tester, find.text(starter ? 'Add' : 'Add to playlist'));
+        await tap(tester, find.text('Add to playlist'));
         expect(tracks, [if (!starter) 16]);
         final write = f.wire.requests.skip(before).single;
         expect(write.method, 'POST');
@@ -673,3 +666,18 @@ void main() {
     }, variant: _mac);
   }
 }
+
+ResponseBody _starterPage(String title) => jsonReply({
+      'algorithmVersion': 'context-radio-v3',
+      'recommendations': [
+        {
+          'reason': 'your_taste',
+          'track': {
+            'id': 7,
+            'title': title,
+            'artist': 'Circuit',
+            'durationMs': 60000
+          }
+        }
+      ]
+    });

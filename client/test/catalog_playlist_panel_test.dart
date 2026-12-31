@@ -22,10 +22,11 @@ void main() {
         if (o.path == '/playlists/14') {
           return jsonReply(playlistDetail(tracks: [7, if (added) 16]));
         }
-        if (o.path == '/catalog/recommendations') {
+        if (o.path == '/radio/recommendations') {
           reads++;
+          if (added) return radioPage([]);
           if (held && reads == 2) await release.future;
-          return page([
+          return radioPage([
             {...song(), 'reason': 'Shared artist'},
             song(id: nextId, source: nextCopy, title: 'Other'),
           ]);
@@ -45,16 +46,15 @@ void main() {
       });
       await mount(tester, f, playlist: true);
       try {
-        await tap(tester, find.text('Similar songs'));
+        expect(find.text('Song similarity'), findsOneWidget);
         await tap(tester, find.byTooltip('Dismiss suggestion').last);
         expect(find.byTooltip('Save and add'), findsOneWidget);
         await tap(tester, find.text('Signal · Live'));
         if (held) {
-          await tap(tester, find.text('Similar songs'));
-          await tester.tap(find.text('Similar songs'));
+          await tester.tap(find.text('Refresh suggestions'));
           await tester.pump();
           await tester.idle();
-          expect(f.wire.requests.last.path, '/catalog/recommendations');
+          expect(f.wire.requests.last.path, '/radio/recommendations');
           expect(find.byTooltip('Save and add'), findsNothing);
           expect(reads, 2);
         }
@@ -66,7 +66,7 @@ void main() {
         await settleCatalog(tester);
         expect(find.byTooltip('Add to playlist'), findsOneWidget);
         expect(find.textContaining('Shared artist'), findsOneWidget);
-        expect(find.text('Other · Live'), held ? findsOneWidget : findsNothing);
+        expect(find.text('Other · Live'), findsNothing);
         await tap(tester, find.byTooltip('Add to playlist'));
         expect(find.text('Track 16'), findsOneWidget);
         expect(find.byTooltip('Add to playlist'), findsNothing);
@@ -78,7 +78,7 @@ void main() {
               {'sourceId': copyId},
               {'trackId': 16, 'playlistId': 14},
             ]);
-        expect(reads, held ? 2 : 1);
+        expect(reads, held ? 3 : 2);
       } finally {
         if (!release.isCompleted) release.complete();
         await finish(tester, f);
@@ -86,7 +86,7 @@ void main() {
     });
   }
 
-  testWidgets('two additions keep the same batch, its order and dismissals',
+  testWidgets('two additions rebind the page to each confirmed membership',
       (tester) async {
     FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({});
@@ -96,11 +96,13 @@ void main() {
       if (o.path == '/playlists/14') {
         return jsonReply(playlistDetail(tracks: kept));
       }
-      if (o.path == '/catalog/recommendations') {
-        return page([
-          song(),
-          song(id: nextId, source: nextCopy, title: 'Second'),
-          song(id: lastId, source: lastCopy, title: 'Third')
+      if (o.path == '/radio/recommendations') {
+        return radioPage([
+          if (!kept.contains(16)) song(),
+          if (o.data['excludeMbids']?.contains(nextId) != true)
+            song(id: nextId, source: nextCopy, title: 'Second'),
+          if (!kept.contains(18))
+            song(id: lastId, source: lastCopy, title: 'Third')
         ]);
       }
       if (o.path.endsWith('/save')) {
@@ -126,20 +128,22 @@ void main() {
     });
     await mount(tester, f, playlist: true);
     try {
-      await tap(tester, find.text('Similar songs'));
+      expect(find.text('Song similarity'), findsOneWidget);
       await tap(tester, find.byTooltip('Dismiss suggestion').at(1));
       expect(kept, [7]);
       await tap(tester, find.byTooltip('Save and add').first);
       expect(find.text('Track 16'), findsOneWidget);
+      expect(find.text('Song similarity'), findsOneWidget);
       expect(find.text('Third · Live'), findsOneWidget);
       expect(find.text('Second · Live'), findsNothing);
       expect(find.text('Signal · Live'), findsNothing);
       await tap(tester, find.byTooltip('Save and add'));
       expect(kept, [7, 16, 18]);
       expect(find.text('Track 18'), findsOneWidget);
-      expect(find.text('No more suggestions'), findsOneWidget);
-      expect(f.wire.requests.where((o) => o.path == '/catalog/recommendations'),
-          hasLength(1));
+      expect(find.text('Song similarity'), findsOneWidget);
+      expect(find.text('No new matches found.'), findsOneWidget);
+      expect(f.wire.requests.where((o) => o.path == '/radio/recommendations'),
+          hasLength(3));
       expect(f.player.queue, isEmpty);
     } finally {
       await finish(tester, f);

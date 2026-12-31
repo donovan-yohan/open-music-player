@@ -61,6 +61,13 @@ ResponseBody jsonReply(Object body, [int status = 200]) =>
     ResponseBody.fromString(jsonEncode(body), status, headers: {
       Headers.contentTypeHeader: [Headers.jsonContentType]
     });
+ResponseBody radioPage(List<Map<String, dynamic>> entries) => jsonReply({
+      'algorithmVersion': 'context-radio-v3',
+      'recommendations': [
+        for (final entry in entries)
+          {'reason': 'related_song', 'recording': entry}
+      ]
+    });
 ResponseBody page(List<Map<String, dynamic>> entries,
         {bool more = false, int sequence = 42, bool offers = false}) =>
     jsonReply({

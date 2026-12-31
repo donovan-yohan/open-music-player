@@ -152,7 +152,7 @@ void main() {
       expect(clock.positionMs, 60000);
       await pumpEventQueue();
       expect(wire.requests.map((o) => o.path),
-          ['/playback/urls', if (!held) '/catalog/recommendations']);
+          ['/playback/urls', if (!held) '/radio/recommendations']);
       if (held) expect(engine.hasStartedCue(cue), isFalse);
     });
   }

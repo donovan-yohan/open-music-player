@@ -22,18 +22,18 @@ import 'package:open_music_player/app/router.dart';
 import 'package:open_music_player/app/desktop_theme.dart';
 import 'package:open_music_player/app/theme.dart';
 import 'package:open_music_player/core/api/api_client.dart';
+import 'package:open_music_player/core/api/catalog_api.dart';
+import 'package:open_music_player/core/api/radio_recommendations.dart'
+    show OwnedPick;
 import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
 import 'package:open_music_player/core/audio/playback_context.dart';
 import 'package:open_music_player/core/audio/playback_media_item_source.dart';
 import 'package:open_music_player/core/audio/playback_state.dart';
 import 'package:open_music_player/core/audio/playback_session.dart';
-import 'package:open_music_player/core/audio/queue_continuation.dart'
-    show defaultQueueContinuationBatchSize;
 import 'package:open_music_player/core/audio/queue_ordering.dart';
 import 'package:open_music_player/core/audio/queue_persistence.dart';
 import 'package:open_music_player/core/audio/queue_timeline_controller.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
-import 'package:open_music_player/core/audio/similar_track_radio_continuation.dart';
 import 'package:open_music_player/core/cache/playback_cache_entry.dart';
 import 'package:open_music_player/core/cache/playback_cache_manager.dart';
 import 'package:open_music_player/core/engine/engine_audio_source_resolver.dart';
@@ -780,8 +780,6 @@ final class _FixturePlaybackState extends PlaybackState {
       super.persistence,
       super.signedQueuePlayedAuth,
       super.accountIdProvider,
-      super.radioContinuationSource,
-      super.continuationBatchSize,
       required super.signedAudioUrlService});
 
   void Function(Object?)? settlePlay;
@@ -896,16 +894,12 @@ final class _Fixture {
         persistence: persistence,
         signedQueuePlayedAuth: playedAuth,
         accountIdProvider: radio == null ? null : () async => 'same-account',
-        radioContinuationSource: radio == null
-            ? null
-            : SimilarTrackRadioContinuationSource(radio.api),
-        continuationBatchSize:
-            radio == null ? defaultQueueContinuationBatchSize : 2,
         signedAudioUrlService: signedUrls ??
             (radio == null
                 ? SignedAudioUrlService.withRequester(
                     (_) async => throw StateError('No remote requests'))
                 : SignedAudioUrlService(radio.api)));
+    if (radio != null) state.setDiscoveryRadioSource(CatalogApi(radio.api));
     final f = _Fixture(state, cache, store, paths, wire, old, replacement,
         voices, plays, pool, clock, engine);
     addTearDown(() async {

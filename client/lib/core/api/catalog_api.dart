@@ -1,3 +1,4 @@
+import 'radio_recommendations.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -24,6 +25,7 @@ part 'taste_api.dart';
 final class CatalogApi {
   CatalogApi._(this.client, this.scope);
   static final _sessions = Expando<CatalogApi>();
+  static CatalogApi? existing(ApiClient client) => _sessions[client];
   factory CatalogApi(ApiClient client) {
     final scope = client.captureRequestAuthSession();
     final prior = _sessions[client];
@@ -46,9 +48,10 @@ final class CatalogApi {
   bool get indexed => _indexed;
 
   // A timeout or a gateway error must not forward local queries to providers.
-  bool missingIndex(Object error) =>
+  bool missingIndex(Object error) => !_indexed && unpublished(error);
+
+  bool unpublished(Object error) =>
       isCurrent &&
-      !_indexed &&
       error is ApiException &&
       error.statusCode == 404 &&
       error.errorCode == 'CATALOG_NOT_PUBLISHED';
@@ -97,6 +100,9 @@ final class CatalogApi {
     }
     final text = utf8.decode(bytes.takeBytes());
     if (type == 'text/plain') {
+      if (response.requestOptions.path == '/radio/recommendations') {
+        return false;
+      }
       final id = response.headers.value('x-request-id')?.trim();
       return id != null && id.isNotEmpty && text == '404 page not found\n';
     }
@@ -491,35 +497,16 @@ final class CatalogApi {
         this, playlist, () => detailScope.isCurrent && current());
   }
 
-  Future<List<CatalogEntry>> suggestions(CatalogPlaylist target,
-      {Iterable<String> exclude = const [], CancelToken? cancel}) async {
-    bool active() => identical(this, target._catalog) && target.isCurrent;
-    _check(active());
-    final members = target.playlist.tracks!;
-    final ids = members.map((t) => t.id).toSet();
-    final seen = {
-      ...members.map((t) => t.mbRecordingId).whereType<String>(),
-      ...exclude
-    };
-    final page = await _recommend(
-        {'mode': 'playlist', 'playlistId': target.playlist.id},
-        exclude,
-        active,
-        cancel);
-    return [
-      for (final e in page.results)
-        if ((e.trackId != null || e.canSave) &&
-            !ids.contains(e.trackId) &&
-            allows(e) &&
-            seen.add(e.mbid))
-          e
-    ];
-  }
+  Future<Map<String, dynamic>> readRadioPage(Map<String, dynamic> body,
+          {required bool Function() current, CancelToken? cancel}) =>
+      _json('/radio/recommendations',
+          body: body, current: current, cancel: cancel);
 
   Future<List<CatalogEntry>> radio(
       {CatalogEntry? seed,
       List<int>? tracks,
       Iterable<String> exclude = const [],
+      RadioWindow? window,
       required bool Function() current,
       CancelToken? cancel}) async {
     if ((seed == null) == (tracks == null) ||
@@ -527,42 +514,55 @@ final class CatalogApi {
         (tracks != null && (tracks.isEmpty || tracks.length > 8))) {
       _invalid();
     }
-    final seen = {...exclude, if (seed != null) seed.mbid};
-    final page = await _recommend({
-      'mode': 'radio',
-      if (seed != null) 'seedMbid': seed.mbid,
-      if (tracks != null) 'seedTrackIds': tracks.map(_id).toList()
-    }, exclude, current, cancel);
-    return [
-      for (final e in page.results)
-        if (e.trackId == null &&
-            e.sourceId != null &&
-            allows(e) &&
-            seen.add(e.mbid))
-          e
-    ];
+    final saved = <String>{};
+    void observe() {
+      final change = changes.value;
+      if (change?.entry.trackId != null) saved.add(change!.entry.mbid);
+    }
+
+    changes.addListener(observe);
+    try {
+      final picks = await RadioRecommendations(client).page(
+          context: RadioContext.song,
+          sources: RadioSources.catalog,
+          mode: SongRadioMode.playlist,
+          seedMbid: seed?.mbid,
+          seeds: tracks ?? const [],
+          excludeMbids: exclude.toSet(),
+          window: window,
+          limit: 8,
+          stillCurrent: () => current() && isCurrent,
+          cancel: cancel);
+      return [
+        for (final pick in picks.whereType<StreamPick>())
+          if (!saved.contains(pick.recording.mbid) &&
+              !exclude.contains(pick.recording.mbid))
+            pick.recording
+      ];
+    } finally {
+      changes.removeListener(observe);
+    }
   }
 
-  Future<CatalogPage> _recommend(
-      Map<String, dynamic> seed,
-      Iterable<String> exclude,
-      bool Function() current,
-      CancelToken? cancel) async {
-    final ids = exclude.map(_uuidOf).toSet().toList();
-    final data = _json('/catalog/recommendations',
-        body: {
-          ...seed,
-          'limit': 8,
-          if (ids.isNotEmpty)
-            'excludeMbids':
-                ids.length > 100 ? ids.sublist(ids.length - 100) : ids
-        },
-        current: current,
-        cancel: cancel);
-    final page = await _page(data, 8, CatalogKind.song,
-        playlistId: seed['playlistId'] as int?);
-    _check(current());
-    return page;
+  static bool validRecordingId(String value) =>
+      _uuid.hasMatch(value) && value != '00000000-0000-0000-0000-000000000000';
+  CatalogEntry radioRecording(Object? raw) {
+    if (raw is! Map<String, dynamic> ||
+        raw.containsKey('url') ||
+        raw.containsKey('streamUrl')) {
+      _invalid();
+    }
+    try {
+      final entry = CatalogEntry._parse(this, raw);
+      if (entry.kind != CatalogKind.song ||
+          entry.trackId != null ||
+          entry.sourceId == null) {
+        _invalid();
+      }
+      return entry;
+    } catch (_) {
+      _invalid();
+    }
   }
 
   Future<Track> ownedTrack(CatalogEntry song,

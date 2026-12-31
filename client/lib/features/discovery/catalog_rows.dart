@@ -7,6 +7,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/api/api_client.dart' show ApiException;
 import '../../core/api/catalog_api.dart';
+import '../../core/api/recommendation_page.dart';
 import '../../core/audio/playback_state.dart';
 import '../../core/audio/playback_media_item_source.dart';
 import '../../shared/formatters/byte_formatter.dart';
@@ -110,11 +111,21 @@ class _CatalogSaveButtonState extends State<CatalogSaveButton> {
         (widget.current?.call() ?? true) &&
         (route?.isCurrent ?? true);
     if (!current() || _saving || catalog.writing(entry.mbid)) return;
+    final page = target == null
+        ? null
+        : RecommendationPage.existing(catalog, target.playlist.id);
     setState(() => _saving = true);
     try {
       final result =
           await catalog.save(entry, target: target, current: current);
-      if (!current()) return;
+      // Determine feedback ownership before publishing the new membership:
+      // the receipt itself retires the originating suggestion.
+      final showReceipt = current();
+      if (result.playlist case final playlist?) {
+        if (page?.current != true) return;
+        RecommendationPage.playlist(catalog, playlist);
+      }
+      if (!showReceipt) return;
       _confirmed = entry;
       // Keep already changes the transport icon. Do not cover Skip or Exit.
       if (mounted && target != null) {

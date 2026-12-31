@@ -41,13 +41,14 @@ The files, provider IDs, play times and search history stay out of the SoundQ re
 
 ## Find and add songs
 
-- **For you** suggests songs related to the import. SoundQ leaves out matching imported titles and recordings it can identify in your Library. A different edition or a song you heard elsewhere can still appear.
-- **Release radar** shows recent recordings with a full first-release date in the last 90 days, newest first. **New releases** stays separate. On servers with a published catalog, it lists albums across the catalog, not just artists from your import.
+SoundQ combines the preferences you saved with what you play and favorite here. Repeated skips soften the signal from your plays. You don’t need to reimport to use radio.
+
+- **For you** suggests songs by artists you like and related artists. SoundQ filters out recognized Library recordings and matching titles from your profile. A different edition can still appear.
+- **Release radar** shows recent recordings with a full first-release date in the last 90 days, newest first. **New releases** lists albums across a published catalog, not just artists you listen to.
 - **+** on an eligible Discover song saves a permitted copy to your Library. **Sources** lets you check a recording without saving or downloading anything.
-- In an empty private playlist, try **Recommended songs**. If there’s no catalog or it has no eligible suggestions, **From your Library** offers matching songs you already own. Tap **Add** for the one to start with. This works without MusicBrainz.
-- With songs in the playlist, open **Similar songs** from its menu. **Add** uses a Library copy. **Save and add** both saves the permitted copy and adds it to that playlist. Dismiss catalog suggestions or refresh for another selection.
-- **Song radio → Playlist** uses your preferences to reorder similar songs already in your Library. On Android, **Queue → Radio after queue** uses the same ranking once your own picks and the list you started finish. To see suggestions without turning on autoplay, open **Queue actions → Browse similar songs**.
-- **Mix** looks for a transition from the last song, without using your listening imports. Choose **Add to playlist** on Mac or **+** on Android. Once the new song is confirmed at the end of your private playlist, it becomes the next starting point. Mix requires a tempo within 5% and favors similar energy and genre where available. Key has very little weight. Without usable tempo data or a close enough track, Mix can be empty. Switch to Playlist for broader matches.
+- In your private playlist, scroll past the last song to **Recommended songs**. Songs that fit the playlist come first. Your profile fills gaps, including when you’re starting a playlist. Add a song to keep it in the list. With radio on, the suggestions can play in order after your queued songs and playlist finish. Listening alone never adds them.
+- Choose **Song similarity** for the broader selection. **Mix compatibility** uses your preferences too, but looks for a transition from the last track. It needs a tempo within 5% and favors compatible energy and key. If nothing fits, switch to **Song similarity**.
+- When listening from your Library, radio can draw from more of your taste, including other songs by favorite artists. It can play unsaved songs only when your server already has permission to stream them.
 
 ## If the server has no catalog
 

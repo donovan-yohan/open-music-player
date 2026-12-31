@@ -94,7 +94,9 @@ class ApiClient {
                               (path == '/catalog/search' ||
                                   path == '/catalog/releases')) ||
                           (method == 'POST' &&
-                              path == '/catalog/recommendations'))
+                              path == '/radio/recommendations' &&
+                              data is Map &&
+                              data['sources'] == 'catalog'))
                   ? (status) => status == 200 || status == 404
                   : null,
               extra: extra));

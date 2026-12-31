@@ -145,12 +145,11 @@ class BorrowedMixPreviewQueue {
 }
 
 class QueueTimelineController {
-  QueueTimelineController(this._engine,
-      {math.Random? shuffleRandom, int radioSeedCapacity = 0})
+  QueueTimelineController(this._engine, {math.Random? shuffleRandom})
       : _shuffleRandom = shuffleRandom ?? math.Random() {
     _bind();
-    _subscriptions.add(_engine.ordinaryPlaybackAdvances
-        .listen((advance) => _recordRadioAdvance(advance, radioSeedCapacity)));
+    _subscriptions
+        .add(_engine.ordinaryPlaybackAdvances.listen(_recordRadioAdvance));
   }
 
   final PlaybackEngine _engine;
@@ -227,6 +226,39 @@ class QueueTimelineController {
       !_engine.hasSignedQueueLease &&
       !_engine.usesNativeBackend;
 
+  /// Transfer a natural stream end only to the exact paused, exhausted Queue
+  /// that lent it the renderer. A plain Exit can never mint this callback.
+  Object? Function() captureRadioReturn(
+      Object event, BorrowedMixPreviewQueue borrowed) {
+    if (!isCurrentDiscoveryExhaustion(event) ||
+        !_isMixPreviewQueue ||
+        !borrowed._replayAtEnd ||
+        borrowed._wasPreviewQueue ||
+        borrowed._owner != this) {
+      return () => null;
+    }
+    final incarnation = _queueIncarnation;
+    var spent = false;
+    return () {
+      if (spent ||
+          _disposed ||
+          _isMixPreviewQueue ||
+          _engine.isPlaying ||
+          _queueIncarnation != incarnation + 1 ||
+          snapshot.currentCueId != borrowed._cursor.currentCueId ||
+          !borrowed.signedSourcesCurrent ||
+          _playOrder.lastOrNull != _currentIndex ||
+          _loopMode != LoopMode.off ||
+          !_session.continuationAllowed) {
+        return null;
+      }
+      spent = true;
+      _discoveryEnd = _session;
+      return _exhaustion = _QueueExhaustion(
+          _currentCue()?.queueItemId, _selectionRevision, true, false);
+    };
+  }
+
   void beginContinuation(Object event, {bool radio = false}) {
     if (!isCurrentExhaustion(event)) return;
     _exhaustion!.radio = radio;
@@ -273,9 +305,6 @@ class QueueTimelineController {
   // In-place ordinary row edits supersede a pending loan without replacing the
   // Queue. Source renewal and edits inside an installed preview do not.
   int _ordinaryEditRevision = 0;
-  int? _radioSeedIncarnation;
-  // Ordered by most recent advancing playback; retain the exact occurrence.
-  final Map<String, String> _radioSeedOccurrences = {};
   int _queueSourceGeneration = 0;
   int _playAlongQueueLifetime = 0;
   String _sessionId = 'session_0';
@@ -754,25 +783,14 @@ class QueueTimelineController {
   /// Increments on replacement, not ordinary edits or descriptor renewals.
   int get queueIncarnation => _queueIncarnation;
 
-  List<String> radioSeedsNewestFirst() =>
-      _radioSeedIncarnation != _queueIncarnation
-          ? const []
-          : [
-              for (final seed
-                  in _radioSeedOccurrences.entries.toList().reversed)
-                if (_cueTimeline.cueForQueueItemId(seed.value) != null)
-                  seed.key,
-            ];
-
-  void _recordRadioAdvance(({int fromMs, int toMs}) advance, int capacity) {
+  void _recordRadioAdvance(({int fromMs, int toMs}) advance) {
     if (_disposed ||
         _positionSyncSuppressed ||
         _engine.usesNativeBackend ||
         _engine.isPreparingQueueContinuation) {
       return;
     }
-    final atEnd = advance.toMs == _engine.durationMs;
-    if (capacity <= 0 && !atEnd) return;
+    if (advance.toMs != _engine.durationMs) return;
     // Credit the occurrence sounding at the start of the sampled interval only.
     // A coarse tick can cross other cues without identifying their playback.
     final clip = _engine.model.dominantClipAt(advance.fromMs);
@@ -784,23 +802,12 @@ class QueueTimelineController {
             clip.sourcePositionAt(advance.fromMs)) {
       return;
     }
-    if (atEnd &&
-        clip.timelineEndMs == advance.toMs &&
+    if (clip.timelineEndMs == advance.toMs &&
         _cueTimeline.cues.lastOrNull?.queueItemId == occurrence &&
         _loopMode == LoopMode.off &&
         !_engine.hasSignedQueueLease &&
         _engine.pool.startedForAdvance(clip)) {
       _discoveryEnd = _session;
-    }
-    if (capacity <= 0) return;
-    if (_radioSeedIncarnation != _queueIncarnation) {
-      _radioSeedOccurrences.clear();
-      _radioSeedIncarnation = _queueIncarnation;
-    }
-    _radioSeedOccurrences.remove(clip.trackId);
-    _radioSeedOccurrences[clip.trackId] = occurrence;
-    if (_radioSeedOccurrences.length > capacity) {
-      _radioSeedOccurrences.remove(_radioSeedOccurrences.keys.first);
     }
   }
 
@@ -2209,13 +2216,14 @@ class QueueTimelineController {
         final pendingId =
             pending == null ? null : _session.clipAt(pending)?.queueItemId;
         final oldLength = _queue.length;
-        // Radio excluded the queue at fetch time. A manual enqueue can land
-        // during signing; honor it without appending a duplicate occurrence.
+        // A manual request admitted during signing owns this turn. Leave the
+        // unused pick on the page instead of queuing a second successor.
         final List<MediaItem> additions;
         if (radio) {
           final existingIds = _queue.map((item) => item.id).toSet();
-          additions =
-              items.where((item) => !existingIds.contains(item.id)).toList();
+          additions = pending != null
+              ? const []
+              : items.where((item) => !existingIds.contains(item.id)).toList();
         } else {
           additions = items;
         }
@@ -2223,7 +2231,7 @@ class QueueTimelineController {
           final accepted = await _insertAllIntoQueue(oldLength, additions,
               appendOnly: true,
               stagedContinuation: (
-                nextIndex: pending ?? oldLength,
+                nextIndex: oldLength,
                 canPublish: ownsRadioCandidate,
               ));
           if (!accepted) return;

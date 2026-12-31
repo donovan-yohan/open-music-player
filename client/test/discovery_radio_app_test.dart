@@ -49,7 +49,7 @@ void main() {
     String? jam;
     final held = <int, Completer<void>>{};
     final f = CatalogPlaybackFixture(override: (o) async {
-      if (o.path == '/catalog/recommendations') {
+      if (o.path == '/radio/recommendations') {
         await held[o.data['seedTrackIds'].single]?.future;
       }
       if (o.path == '/auth/login') {
@@ -106,7 +106,7 @@ void main() {
     }
 
     final requests =
-        f.wire.requests.where((o) => o.path == '/catalog/recommendations');
+        f.wire.requests.where((o) => o.path == '/radio/recommendations');
     try {
       expect(p.endOfQueueMode, EndOfQueueMode.discoveryRadio);
       await play(1);

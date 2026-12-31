@@ -507,12 +507,15 @@ void _playlistAfterDjJourney(
           expect(request.url.path, '/api/v1/radio/recommendations');
           expect(request.headers['authorization'], 'Bearer fixture-A');
           expect(jsonDecode(request.body), {
-            'seedTrackIds': [32, 27],
+            'context': 'song',
+            'sources': 'library',
+            'mode': 'playlist',
+            'seedTrackIds': [19],
             'excludeTrackIds': [32, 27, 19],
-            'limit': 2,
+            'limit': 5,
           });
           expect(radio.signingBatches, [
-            [91, 90]
+            [91]
           ]);
           expect(radio.signingRequests.single.headers['authorization'],
               'Bearer fixture-A');
@@ -521,7 +524,7 @@ void _playlistAfterDjJourney(
             await tester.runAsync(() =>
                 state.enqueue({'id': 90, 'title': 'Manual 90', 'duration': 5}));
             expect(radio.signingBatches, [
-              [91, 90],
+              [91],
               [90]
             ]);
             expect(cueOrder().take(4), order);
@@ -547,18 +550,22 @@ void _playlistAfterDjJourney(
           expect(state.snapshot.cues.take(4).map((cue) => cue.cueId),
               [harbor.cueId, savedEcho.cueId, manualEcho.cueId, close.cueId]);
           expect(state.queue.map((item) => item.id),
-              ['19', '27', '27', '32', nextTrackId, manualWins ? '91' : '90']);
+              ['19', '27', '27', '32', nextTrackId]);
           expect(state.queue.skip(4).map(itemOrigin), [
             manualWins ? queueOriginManual : queueOriginContinuation,
-            queueOriginContinuation,
           ]);
+          expect(
+              state.recommendations!.rows!
+                  .cast<OwnedPick>()
+                  .map((p) => p.track.id),
+              [if (manualWins) 91, 90]);
           if (manualCue != null) {
             expect(state.snapshot.currentCueId, manualCue.cueId);
             expect(cueOrder()[4], manualCue.queueItemId);
           }
           expect(radio.radioRequests, hasLength(1));
           expect(radio.signingBatches, [
-            [91, 90],
+            [91],
             if (manualWins) [90],
           ]);
           expect(wire.calls, nativeCalls,

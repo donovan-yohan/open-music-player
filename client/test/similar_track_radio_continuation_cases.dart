@@ -25,18 +25,23 @@ void _testSimilarTrackRadio() {
       expect(request.url.path, '/api/v1/radio/recommendations');
       expect(request.headers['authorization'], 'Bearer fixture-A');
       expect(jsonDecode(request.body), {
-        'seedTrackIds': [2, 1],
+        'context': 'song',
+        'sources': 'library',
+        'mode': 'playlist',
+        'seedTrackIds': [1],
         'excludeTrackIds': [2, 1, 7],
-        'limit': 2,
+        'limit': 5,
       });
       expect(fixture.signingBatches, [
         [7],
         [1, 2],
-        [91, 90]
+        [91]
       ]);
-      expect(h.playback.queue.map((item) => item.id), ['1', '2', '91', '90']);
-      expect(h.playback.queue.skip(2).map(itemOrigin),
-          [queueOriginContinuation, queueOriginContinuation]);
+      expect(h.playback.queue.map((item) => item.id), ['1', '2', '91']);
+      expect(
+          h.playback.queue.skip(2).map(itemOrigin), [queueOriginContinuation]);
+      expect(
+          (h.playback.recommendations!.rows!.single as OwnedPick).track.id, 90);
       expect(h.playback.currentItem?.title, 'Ranked 91');
       expect(h.playback.currentItem?.id, '91');
       expect(h.playback.isPlaying, isTrue);
@@ -45,6 +50,32 @@ void _testSimilarTrackRadio() {
       h.tick();
       await pumpEventQueue();
       expect(fixture.radioRequests, hasLength(1));
+    });
+
+    test('a cached preview cannot replay a recent track from the prior queue',
+        () async {
+      final fixture = RadioRequestFixture(
+          radioReply: () async => radioReplyWithRanks([
+                rankedRadioTrack(7),
+                rankedRadioTrack(91),
+                rankedRadioTrack(90)
+              ]));
+      final h = fixture.ordinaryHarness();
+      addTearDown(h.dispose);
+      await h.playback.playTrack(_track(7, seconds: 5));
+      await h.playback.playTrack(_track(1, seconds: 5));
+      final page = h.playback.recommendations!;
+      await page.read();
+      expect(page.rows!.cast<OwnedPick>().map((p) => p.track.id), [7, 91, 90]);
+      await h.playToEndOfQueue();
+      expect(fixture.radioRequests, hasLength(1));
+      expect(fixture.signingBatches, [
+        [7],
+        [1],
+        [91]
+      ]);
+      expect(h.playback.currentItem?.id, '91');
+      expect((page.rows!.single as OwnedPick).track.id, 90);
     });
 
     test('deliberate Next at the tail does not produce Radio; natural EOF does',
@@ -95,19 +126,27 @@ void _testSimilarTrackRadio() {
       });
     }
 
-    for (final outcome in ['empty', '503', 'malformed', 'unavailable']) {
+    for (final outcome in [
+      'empty',
+      '503',
+      'malformed',
+      'hex id',
+      'padded id',
+      'unavailable'
+    ]) {
       test('$outcome settles silently without falling back to Shuffle',
           () async {
         final fixture = RadioRequestFixture(
           radioReply: () async => switch (outcome) {
             'empty' => radioReplyWithRanks([]),
             '503' => http.Response('{"code":"RADIO_UNAVAILABLE"}', 503),
+            'hex id' => radioReplyWithRanks([rankedRadioTrack('0x5')]),
+            'padded id' => radioReplyWithRanks([rankedRadioTrack('025')]),
             'malformed' => radioReplyWithRanks(
                 [rankedRadioTrack(91), rankedRadioTrack('90')]),
-            _ =>
-              radioReplyWithRanks([rankedRadioTrack(91), rankedRadioTrack(90)]),
+            _ => radioReplyWithRanks([rankedRadioTrack(91)]),
           },
-          unavailableId: outcome == 'unavailable' ? 90 : null,
+          unavailableId: outcome == 'unavailable' ? 91 : null,
         );
         final shuffle = _RecordingContinuationSource(batches: [
           [_track(80, seconds: 5)]
@@ -116,14 +155,19 @@ void _testSimilarTrackRadio() {
         addTearDown(h.dispose);
         await h.playback.playTrack(_track(1, seconds: 5));
         await h.playToEndOfQueue();
-        expect(fixture.radioRequests, hasLength(1));
+        expect(
+            fixture.radioRequests, hasLength(outcome == 'unavailable' ? 2 : 1));
+        if (outcome == 'unavailable') {
+          expect(jsonDecode(fixture.radioRequests.last.body)['excludeTrackIds'],
+              [91, 1]);
+        }
         expect(shuffle.calls, isEmpty);
         expect(
             fixture.signingBatches,
             outcome == 'unavailable'
                 ? [
                     [1],
-                    [91, 90]
+                    [91]
                   ]
                 : [
                     [1]
@@ -139,12 +183,16 @@ void _testSimilarTrackRadio() {
     for (final ownerChange in [
       'replace queue',
       'replace auth A → B → A',
+      'replace catalog',
+      'change account',
       'disable Radio',
     ]) {
       test('held recommendation cannot sign after $ownerChange', () async {
         final reply = Completer<http.Response>();
         final fixture = RadioRequestFixture(radioReply: () => reply.future);
-        final h = fixture.ordinaryHarness();
+        var account = 'same-account';
+        final h =
+            fixture.ordinaryHarness(accountIdProvider: () async => account);
         addTearDown(h.dispose);
         await h.playback.playTrack(_track(1, seconds: 5));
         await h.playToEndOfQueue();
@@ -154,6 +202,11 @@ void _testSimilarTrackRadio() {
         if (ownerChange == 'replace queue') {
           // Reuse the same track ID to exercise the actual occurrence fence.
           await h.playback.playTrack(_track(1, seconds: 5));
+        } else if (ownerChange == 'replace catalog') {
+          h.playback.setDiscoveryRadioSource(null);
+          h.playback.setDiscoveryRadioSource(CatalogApi(fixture.api));
+        } else if (ownerChange == 'change account') {
+          account = 'different-account';
         } else if (ownerChange == 'replace auth A → B → A') {
           await fixture.storage
               .saveTokens(accessToken: 'fixture-B', refreshToken: 'B');
@@ -206,7 +259,7 @@ void _testSimilarTrackRadio() {
       await h.playToEndOfQueue();
       expect(fixture.signingBatches, [
         [1],
-        [91, 90]
+        [91]
       ]);
       expect(fixture.signingRequests.last.headers['authorization'],
           'Bearer fixture-A');
@@ -220,6 +273,72 @@ void _testSimilarTrackRadio() {
           isNot(contains('https://example.com/91.mp3')));
     });
 
+    test('a manual row admitted during ranking takes the turn before signing',
+        () async {
+      final reply = Completer<http.Response>();
+      final fixture = RadioRequestFixture(radioReply: () => reply.future);
+      final h = fixture.ordinaryHarness();
+      addTearDown(h.dispose);
+      await h.playback.playTrack(_track(1, seconds: 5));
+      await h.playToEndOfQueue();
+      expect(fixture.radioRequests, hasLength(1));
+      final page = h.playback.recommendations!;
+      await h.playback.playNext(_track(90, seconds: 5));
+      reply.complete(radioReplyWithRanks([rankedRadioTrack(91)]));
+      await pumpEventQueue();
+      expect(fixture.signingBatches, [
+        [1],
+        [90]
+      ]);
+      expect(h.playback.queue.map((item) => item.id), ['1', '90']);
+      expect(h.playback.currentItem?.id, '90');
+      expect(h.playback.isPlaying, isTrue);
+      expect((page.rows!.single as OwnedPick).track.id, 91);
+      await h.playToEndOfQueue();
+      expect(h.playback.currentItem?.id, '91');
+      expect(fixture.radioRequests, hasLength(1));
+      expect(fixture.signingBatches, [
+        [1],
+        [90],
+        [91]
+      ]);
+    });
+
+    test('a pending manual signature blocks a held page from starting Radio',
+        () async {
+      final reply = Completer<http.Response>();
+      final signing = Completer<void>();
+      final fixture = RadioRequestFixture(
+          radioReply: () => reply.future, signingGate: signing);
+      final h = fixture.ordinaryHarness();
+      addTearDown(h.dispose);
+      await h.playback.playTrack(_track(1, seconds: 5));
+      await h.playToEndOfQueue();
+      expect(fixture.radioRequests, hasLength(1));
+      final pending = h.playback.enqueue(_track(91, seconds: 5));
+      await pumpEventQueue();
+      try {
+        expect(fixture.signingBatches, [
+          [1],
+          [91]
+        ]);
+        reply.complete(radioReplyWithRanks([rankedRadioTrack(90)]));
+        await pumpEventQueue();
+        expect(h.playback.queue.map((item) => item.id), ['1']);
+        expect(h.playback.isPlaying, isFalse);
+      } finally {
+        signing.complete();
+        await pending;
+      }
+      expect(fixture.signingBatches, [
+        [1],
+        [91]
+      ]);
+      expect(h.playback.queue.map((item) => item.id), ['1', '91']);
+      expect(itemOrigin(h.playback.queue.last), queueOriginManual);
+      expect(h.playback.isPlaying, isFalse);
+    });
+
     test('manual enqueue during signing wins without a duplicate Radio row',
         () async {
       final signing = Completer<void>();
@@ -230,16 +349,37 @@ void _testSimilarTrackRadio() {
       await h.playToEndOfQueue();
       expect(fixture.signingBatches, [
         [1],
-        [91, 90]
+        [91]
       ]);
+      final page = h.playback.recommendations!;
       await h.playback.enqueue(_track(90, seconds: 5));
       signing.complete();
       await pumpEventQueue();
       expect(h.playback.currentItem?.id, '90');
       expect(h.playback.isPlaying, isTrue);
-      expect(h.playback.queue.map((item) => item.id), ['1', '90', '91']);
+      expect(h.playback.queue.map((item) => item.id), ['1', '90']);
       expect(h.playback.queue.map(itemOrigin),
-          [queueOriginContext, queueOriginManual, queueOriginContinuation]);
+          [queueOriginContext, queueOriginManual]);
+      expect(h.playback.recommendations, same(page));
+      expect(page.seeds, [1]);
+      expect(page.rows!.cast<OwnedPick>().map((p) => p.track.id), [91, 90]);
+      await h.playToEndOfQueue();
+      expect(fixture.radioRequests, hasLength(1));
+      expect(h.playback.queue.map((item) => item.id), ['1', '90', '91']);
+      expect(h.playback.currentItem?.id, '91');
+      expect(itemOrigin(h.playback.queue.last), queueOriginContinuation);
+      expect(fixture.signingBatches, [
+        [1],
+        [91],
+        [90],
+        [91]
+      ]);
+      await h.playToEndOfQueue();
+      expect(h.playback.isPlaying, isFalse);
+      expect(h.playback.queue.map((item) => item.id), ['1', '90', '91']);
+      expect(jsonDecode(fixture.radioRequests.last.body)['seedTrackIds'], [1]);
+      expect(jsonDecode(fixture.radioRequests.last.body)['excludeTrackIds'],
+          [90, 91, 1]);
     });
 
     test('wire bounds and numeric IDs do not weaken local exclusions',
@@ -248,47 +388,33 @@ void _testSimilarTrackRadio() {
         radioReply: () async => radioReplyWithRanks(
             [rankedRadioTrack(1000), rankedRadioTrack(900)]),
       );
-      final source = SimilarTrackRadioContinuationSource(fixture.api);
-      final result = await source.inRequestAuthSession((valid) => source.fetch(
-            finalTrackId: '5',
-            earlierTrackIdsNewestFirst: [
-              '9',
-              '5',
-              'not-id',
-              '0x10',
-              '-7',
-              '1e2',
-              '9223372036854775808',
-              '8',
-              '7',
-              '6',
-              '4',
-              '3',
-              '2',
-              '1'
-            ],
-            queueTrackIds: [for (var id = 2000; id > 1800; id--) '$id', '1000'],
-            recentTrackIdsNewestFirst: ['25', '9', '025'],
-            limit: 20,
-            stillCurrent: valid,
-          ));
+      final h = fixture.ordinaryHarness();
+      addTearDown(h.dispose);
+      final tracks = [
+        _track(1000, seconds: 5),
+        for (var id = 1801; id <= 2000; id++) _track(id, seconds: 5),
+        _track(5, seconds: 5),
+      ];
+      await h.playback.playQueue(tracks, startIndex: tracks.length - 1);
+      final page = h.playback.recommendations!;
+      await h.playToEndOfQueue();
       final request = fixture.radioRequests.single;
       expect(request.bodyBytes.length, lessThanOrEqualTo(4096));
       final body = jsonDecode(request.body) as Map;
-      expect(body['seedTrackIds'], [5, 9, 8, 7, 6, 4, 3, 2]);
-      expect(body['limit'], 10);
-      expect(body['excludeTrackIds'],
-          [5, 9, 8, 7, 6, 4, 3, 2, 25, for (var i = 0; i < 119; i++) 2000 - i]);
-      expect(result.map((track) => track['id']), [900]);
-      final invalid = await source.inRequestAuthSession((valid) => source.fetch(
-            finalTrackId: '0x5',
-            earlierTrackIdsNewestFirst: ['9'],
-            queueTrackIds: ['9'],
-            recentTrackIdsNewestFirst: ['9'],
-            limit: 1,
-            stillCurrent: valid,
-          ));
-      expect(invalid, isEmpty);
+      expect(body['seedTrackIds'], [5]);
+      expect(body['limit'], 5);
+      expect(
+          body['excludeTrackIds'], [5, for (var i = 0; i < 127; i++) 2000 - i]);
+      expect(h.playback.currentItem?.id, '900');
+      expect(fixture.signingBatches.last, [900]);
+      expect(page.rows, isEmpty);
+      for (final invalid in ['not-id', '-7', '1e2', '9223372036854775808']) {
+        await expectLater(
+            h.playback.playTrack({..._track(5, seconds: 5), 'id': invalid}),
+            throwsA(isA<SignedAudioUrlException>()
+                .having((e) => e.code, 'code', 'INVALID_TRACK_ID')));
+        expect(h.playback.playbackError, isNotNull);
+      }
       expect(fixture.radioRequests, hasLength(1));
     });
   });
@@ -296,7 +422,7 @@ void _testSimilarTrackRadio() {
 
 void _testRadioReviewRegressions() {
   test(
-      'review: removing the exact EOF row retires held rank without retargeting',
+      'review: removing the exact EOF row retires playback, not the shared page',
       () async {
     final heldRank = Completer<http.Response>();
     var first = true;
@@ -313,8 +439,8 @@ void _testRadioReviewRegressions() {
     late final TimelineModel incumbent;
     try {
       await h.playToEndOfQueue();
-      expect(jsonDecode(fixture.radioRequests.single.body)['seedTrackIds'],
-          [2, 1]);
+      expect(
+          jsonDecode(fixture.radioRequests.single.body)['seedTrackIds'], [1]);
       final finalRow =
           h.playback.snapshot.cues.singleWhere((c) => c.trackId == '2');
       await h.playback.removeFromQueueByQueueItemId(finalRow.queueItemId);
@@ -332,7 +458,13 @@ void _testRadioReviewRegressions() {
     ]);
     expect(h.voices.expand((v) => v.playedSources),
         isNot(contains('https://example.com/91.mp3')));
+    final page = h.playback.recommendations!;
+    expect((page.rows!.single as OwnedPick).track.id, 91);
     await h.playback.play();
+    await h.playToEndOfQueue();
+    expect(h.playback.currentItem?.id, '91');
+    expect(h.playback.recommendations, same(page));
+    expect(fixture.radioRequests, hasLength(1));
     await h.playToEndOfQueue();
     expect(fixture.radioRequests, hasLength(2));
     expect(jsonDecode(fixture.radioRequests.last.body)['seedTrackIds'], [1]);
@@ -494,8 +626,7 @@ void _testRadioReviewRegressions() {
     });
   }
 
-  test(
-      'review: an earlier advancing row seeds Radio but immediate Next does not',
+  test('review: Next preserves the chosen seed and excludes skipped rows',
       () async {
     final fixture = RadioRequestFixture();
     final h = fixture.ordinaryHarness();
@@ -515,7 +646,7 @@ void _testRadioReviewRegressions() {
     expect(h.playback.currentItem?.id, '3');
     await h.playToEndOfQueue();
     final body = jsonDecode(fixture.radioRequests.single.body);
-    expect(body['seedTrackIds'], [3, 1]);
+    expect(body['seedTrackIds'], [1]);
     expect(body['excludeTrackIds'], contains(2));
     expect(h.playback.currentItem?.id, '91');
   });
@@ -525,12 +656,14 @@ extension on RadioRequestFixture {
   _Harness ordinaryHarness(
           {EndOfQueueMode mode = EndOfQueueMode.similarRadio,
           QueueContinuationSource? shuffle,
+          Future<String?> Function()? accountIdProvider,
           Future<void> Function(Uri)? beforeVoiceLoad}) =>
       _Harness(
         continuationSource: shuffle,
-        radioContinuationSource: SimilarTrackRadioContinuationSource(api),
         signedAudioUrlService: SignedAudioUrlService(api),
-        accountIdProvider: () async => 'same-account',
+        accountIdProvider: accountIdProvider ?? () async => 'same-account',
         beforeVoiceLoad: beforeVoiceLoad,
-      )..playback.setEndOfQueueMode(mode);
+      )
+        ..playback.setDiscoveryRadioSource(CatalogApi(api))
+        ..playback.setEndOfQueueMode(mode);
 }

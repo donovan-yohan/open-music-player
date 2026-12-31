@@ -12,6 +12,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart' as riverpod;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:open_music_player/core/download/download_state.dart';
 import 'package:open_music_player/core/storage/secure_storage.dart';
+import 'package:open_music_player/core/api/api_client.dart';
 import 'package:open_music_player/core/audio/playback_context.dart';
 import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
 import 'package:open_music_player/core/audio/playback_source_resolver.dart';
@@ -38,10 +39,15 @@ const _longName =
     'Night ferry — quiet recordings for the long journey home across the harbour';
 
 void main() {
-  setUp(() => FlutterSecureStorage.setMockInitialValues({}));
+  setUp(() async {
+    FlutterSecureStorage.setMockInitialValues({});
+    await SecureStorage()
+        .saveTokens(accessToken: 'fixture-A', refreshToken: 'fixture-R');
+  });
   tearDown(() => HttpOverrides.global = null);
 
-  testWidgets('Song radio uses the tail without DJ or automatic changes',
+  testWidgets(
+      'Song radio uses the full playlist without DJ or automatic changes',
       (tester) async {
     final http =
         await _pump(tester, width: 1200, empty: false, djModeEnabled: false);
@@ -55,17 +61,17 @@ void main() {
     await tester.pumpAndSettle();
     expect(jsonDecode(http.requests.last.body), {
       'mode': 'playlist',
-      'seedTrackIds': [102, 101],
-      'excludeTrackIds': [102, 101],
+      'context': 'playlist',
+      'sources': 'all',
+      'playlistId': 7,
       'limit': 5,
     });
-    expect(
-        find.textContaining('Based on Harbour recording 102'), findsOneWidget);
+    expect(find.text('Recommended songs'), findsOneWidget);
     expect(tester.getTopLeft(find.text('Night crossing')).dy,
         lessThan(tester.getTopLeft(find.text('Tide pools')).dy));
     expect(find.textContaining('Similar vibe'), findsOneWidget);
     await _save(tester, 'song-radio-playlist');
-    await tester.tap(find.text('Mix'));
+    await tester.tap(find.text('Mix compatibility'));
     await tester.pumpAndSettle();
     expect(jsonDecode(http.requests.last.body)['mode'], 'mix');
     expect(find.text('Night crossing'), findsNothing);
@@ -82,8 +88,9 @@ void main() {
     await tester.tap(find.text('Add to playlist'));
     await tester.pumpAndSettle();
     expect(http.ids, [101, 102, 105]);
-    expect(http.requests.last.uri.path, '/api/v1/playlists/7');
-    expect(http.requests.last.method, 'GET');
+    expect(http.requests.reversed.elementAt(1).uri.path, '/api/v1/playlists/7');
+    expect(http.requests.reversed.elementAt(1).method, 'GET');
+    expect(jsonDecode(http.requests.last.body)['mode'], 'mix');
     expect(find.text('Harbour recording 105'), findsOneWidget);
     expect(playback.plays, isEmpty);
     expect(playback.inserts, isEmpty);
@@ -116,7 +123,7 @@ void main() {
     http.radio = (mode) => mode == 'playlist'
         ? _radioReply(mode)
         : {
-            'algorithmVersion': 'owned-radio-mix-v2',
+            'algorithmVersion': 'context-radio-v3',
             'recommendations': [
               {
                 'track': {
@@ -136,7 +143,7 @@ void main() {
           };
     await tester.tap(find.text('Song radio'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Mix'));
+    await tester.tap(find.text('Mix compatibility'));
     await tester.pumpAndSettle();
     expect(find.text('Eastbound'), findsOneWidget);
     expect(find.text('121 BPM • Similar vibe'), findsOneWidget);
@@ -146,15 +153,17 @@ void main() {
 
   testWidgets('Song radio ignores late mode results and closed requests',
       (tester) async {
-    final http = await _pump(tester, empty: false);
     final first = Completer<Object>();
-    http.radio =
-        (mode) => mode == 'playlist' ? first.future : _radioReply(mode);
+    final http = await _pump(tester,
+        empty: false,
+        heldRadio: true,
+        initialRadio: (mode) =>
+            mode == 'playlist' ? first.future : _radioReply(mode));
     await tester.tap(find.text('Song radio'));
     await _waitForRadio(tester, http, 2);
     expect(find.byType(LinearProgressIndicator), findsOneWidget);
     expect(jsonDecode(http.requests.last.body)['mode'], 'playlist');
-    await tester.tap(find.text('Mix'));
+    await tester.tap(find.text('Mix compatibility'));
     await tester.pumpAndSettle();
     expect(find.text('Eastbound'), findsOneWidget);
     first.complete(_radioReply('playlist'));
@@ -163,11 +172,11 @@ void main() {
     expect(find.text('Night crossing'), findsNothing);
     final held = Completer<Object>();
     http.radio = (_) => held.future;
-    await tester.tap(find.text('Playlist'));
+    await tester.tap(find.text('Song similarity'));
     await _waitForRadio(tester, http, 4);
     expect(find.text('Add to playlist'), findsNothing);
     expect(jsonDecode(http.requests.last.body)['mode'], 'playlist');
-    await tester.tap(find.text('Song radio'));
+    await tester.tap(find.text('Recommended songs'));
     await tester.pumpAndSettle();
     held.complete(_radioReply('playlist'));
     await tester.pumpAndSettle();
@@ -176,9 +185,11 @@ void main() {
   }, variant: _macOS);
 
   testWidgets('Song radio retry, empty result and compact Add', (tester) async {
-    final http =
-        await _pump(tester, width: 390, empty: false, djModeEnabled: false);
-    http.radio = (_) => _radioReply('mix');
+    final http = await _pump(tester,
+        width: 390,
+        empty: false,
+        djModeEnabled: false,
+        initialRadio: (_) => _radioReply('mix'));
     await tester.tap(find.text('Song radio'));
     await tester.pumpAndSettle();
     expect(find.text('Could not load suggestions.'), findsOneWidget);
@@ -187,7 +198,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('No new matches found.'), findsOneWidget);
     http.radio = _radioReply;
-    await tester.tap(find.text('Mix'));
+    await tester.tap(find.text('Mix compatibility'));
     await tester.pumpAndSettle();
 
     await tester.tap(find.byTooltip('Add Eastbound to playlist'));
@@ -235,8 +246,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(http.requests.map((call) => call.uri.path), [
       '/api/v1/playlists/7',
+      '/api/v1/radio/recommendations',
       '/api/v1/playlists/7/tracks/batch-remove',
+      '/api/v1/radio/recommendations',
       '/api/v1/playlists/8',
+      '/api/v1/radio/recommendations',
     ]);
     expect(find.text('Harbour recording 202'), findsOneWidget);
   }, variant: _macOS);
@@ -262,7 +276,7 @@ void main() {
     final http = await _pump(tester, empty: false);
     http.holdMix = Completer<void>();
     await tester.tap(find.byKey(const ValueKey('mix_toggle')));
-    await _waitForPost(tester, http, 2, '/api/v1/playlists/7/auto-mix');
+    await _waitForPost(tester, http, 3, '/api/v1/playlists/7/auto-mix');
     await replacePlaylist(tester);
     http.holdMix!.complete();
     await tester.pumpAndSettle();
@@ -280,7 +294,12 @@ void main() {
         accessToken: 'replacement-fixture', refreshToken: 'fixture');
     await tester.tap(find.text('Undo'));
     await tester.pumpAndSettle();
-    expect(http.requests, hasLength(2));
+    expect(http.requests.map((c) => c.uri.path), [
+      '/api/v1/playlists/7',
+      '/api/v1/radio/recommendations',
+      '/api/v1/playlists/7/tracks/batch-remove',
+      '/api/v1/radio/recommendations'
+    ]);
     expect(http.ids, [102]);
   }, variant: _macOS);
 
@@ -304,7 +323,7 @@ void main() {
     await tester.pumpAndSettle();
     http.failSmartReorder = Completer<void>();
     await tester.tap(find.byKey(const ValueKey('mix_reorder_button')));
-    await _waitForPost(tester, http, 3, '/api/v1/playlists/7/smart-reorder');
+    await _waitForPost(tester, http, 4, '/api/v1/playlists/7/smart-reorder');
     await tester.tap(find.byType(PopupMenuButton<String>));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
@@ -348,15 +367,16 @@ void main() {
         await tester.pumpAndSettle();
       }
       expect(http.ids, [102, 101, 104]);
-      expect(http.requests.last.method, 'GET');
-      expect(http.requests.last.uri.path, '/api/v1/playlists/7');
+      expect(http.requests.reversed.elementAt(1).method, 'GET');
+      expect(
+          http.requests.reversed.elementAt(1).uri.path, '/api/v1/playlists/7');
+      expect(http.requests.last.uri.path, '/api/v1/radio/recommendations');
       expect(find.text('Harbour recording 104'), findsOneWidget);
       expect(tester.getTopLeft(find.text('Harbour recording 102')).dy,
           lessThan(tester.getTopLeft(find.text('Harbour recording 101')).dy));
       await tester.tap(find.text('Song radio'));
       await tester.pumpAndSettle();
-      expect(
-          jsonDecode(http.requests.last.body)['seedTrackIds'], [104, 101, 102]);
+      expect(jsonDecode(http.requests.last.body)['playlistId'], 7);
     }, variant: _macOS);
   }
 
@@ -366,7 +386,8 @@ void main() {
     await replacePlaylist(tester);
     http.holdAdd!.complete();
     await tester.pumpAndSettle();
-    expect(http.requests, hasLength(4));
+    expect(http.requests, hasLength(5));
+    expect(http.requests.last.uri.path, '/api/v1/radio/recommendations');
     expect(find.text('Harbour recording 202'), findsOneWidget);
     expect(find.text('Harbour recording 104'), findsNothing);
     expect(find.textContaining('Added to'), findsNothing);
@@ -435,9 +456,10 @@ void main() {
         .saveTokens(accessToken: 'renewed-fixture', refreshToken: 'fixture');
     await tester.tap(find.text('Retry'));
     await tester.pumpAndSettle();
-    expect(http.requests, hasLength(6));
-    expect(http.requests.last.method, 'GET');
-    expect(http.requests.last.uri.path, '/api/v1/playlists/7');
+    expect(http.requests, hasLength(7));
+    expect(http.requests.reversed.elementAt(1).method, 'GET');
+    expect(http.requests.reversed.elementAt(1).uri.path, '/api/v1/playlists/7');
+    expect(http.requests.last.uri.path, '/api/v1/radio/recommendations');
     expect(find.text('Harbour recording 104'), findsOneWidget);
   }, variant: _macOS);
 
@@ -454,12 +476,13 @@ void main() {
 
   testWidgets('Song radio retires on a routed playlist replacement',
       (tester) async {
-    final http = await _pump(tester, empty: false);
     final held = Completer<Object>();
-    http.radio = (_) => held.future;
+    final http = await _pump(tester,
+        empty: false, heldRadio: true, initialRadio: (_) => held.future);
+    http.radio = (_) => {..._radioReply('playlist'), 'recommendations': []};
     await tester.tap(find.text('Song radio'));
     await _waitForRadio(tester, http, 2);
-    expect(jsonDecode(http.requests.last.body)['seedTrackIds'], [102, 101]);
+    expect(jsonDecode(http.requests.last.body)['playlistId'], 7);
     final router =
         GoRouter.of(tester.element(find.byType(PlaylistDetailScreen)));
     router.go('/playlists/8');
@@ -469,9 +492,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Night crossing'), findsNothing);
     http.radio = _radioReply;
-    await tester.tap(find.text('Song radio'));
+    await tester.tap(find.text('Refresh suggestions'));
     await tester.pumpAndSettle();
-    expect(jsonDecode(http.requests.last.body)['seedTrackIds'], [202]);
+    expect(jsonDecode(http.requests.last.body)['playlistId'], 8);
     expect(find.text('Night crossing'), findsOneWidget);
   }, variant: _macOS);
 
@@ -556,8 +579,7 @@ void main() {
         hasLength(1));
     await tester.tap(find.text('Song radio'));
     await tester.pumpAndSettle();
-    expect(
-        jsonDecode(http.requests.last.body)['seedTrackIds'], [104, 102, 101]);
+    expect(jsonDecode(http.requests.last.body)['playlistId'], 7);
     expect(find.text('Night crossing'), findsNothing);
     expect(find.text('Tide pools'), findsOneWidget);
   }, variant: _macOS);
@@ -718,7 +740,9 @@ void main() {
       expect(add.hitTestable(), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
-      final post = http.requests.singleWhere((call) => call.method == 'POST');
+      final post = http.requests.singleWhere((call) =>
+          call.method == 'POST' &&
+          call.uri.path != '/api/v1/radio/recommendations');
       expect(post.uri.path, '/api/v1/playlists/7/tracks');
       expect(jsonDecode(post.body), {
         'trackIds': [103]
@@ -805,8 +829,9 @@ void main() {
         findsOneWidget);
     expect(
         tester.widget<SliverAppBar>(find.byType(SliverAppBar)).pinned, isTrue);
-    expect(http.requests, hasLength(3),
-        reason: 'only load, blend and smart reorder dispatch HTTP');
+    expect(http.requests, hasLength(4),
+        reason:
+            'only load, recommendations, blend and smart reorder dispatch HTTP');
     expect(tester.takeException(), isNull);
   }, variant: _macOS);
 
@@ -835,7 +860,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(http.requests.map((call) => '${call.method} ${call.uri.path}'),
-          ['GET /api/v1/playlists/7']);
+          ['GET /api/v1/playlists/7', 'POST /api/v1/radio/recommendations']);
       expect(find.text('Harbour recording 101'), findsOneWidget);
       expect(find.text('Harbour recording 102'), findsOneWidget);
 
@@ -988,6 +1013,8 @@ Future<PlaylistFixtureHttp> _pump(WidgetTester tester,
     bool djModeEnabled = true,
     Map<int, int?> durations = const {},
     String name = 'Night ferry',
+    Object Function(String)? initialRadio,
+    bool heldRadio = false,
     double? childWidth}) async {
   expect(defaultTargetPlatform, TargetPlatform.macOS);
   await loadFlightFonts(tester);
@@ -998,7 +1025,8 @@ Future<PlaylistFixtureHttp> _pump(WidgetTester tester,
   addTearDown(tester.view.resetDevicePixelRatio);
   final http = PlaylistFixtureHttp(
       empty: empty, name: name, durationOverrides: durations)
-    ..isPublic = isPublic;
+    ..isPublic = isPublic
+    ..radio = initialRadio ?? _radioReply;
   HttpOverrides.global = http;
   final playback = _Playback();
   final downloads = _Downloads();
@@ -1031,6 +1059,7 @@ Future<PlaylistFixtureHttp> _pump(WidgetTester tester,
       overrides: [sharedPreferencesProvider.overrideWithValue(prefs)],
       child: MultiProvider(
         providers: [
+          Provider<ApiClient>.value(value: ApiClient(storage: SecureStorage())),
           ListenableProvider<PlaybackState>.value(value: playback),
           ChangeNotifierProvider<DownloadState>.value(value: downloads),
         ],
@@ -1045,10 +1074,16 @@ Future<PlaylistFixtureHttp> _pump(WidgetTester tester,
           ),
         ),
       )));
-  await tester.pumpAndSettle();
+  if (heldRadio) {
+    await _waitForRadio(tester, http, 2);
+  } else {
+    await tester.pumpAndSettle();
+  }
   expect(router.routeInformationProvider.value.uri.path, '/playlists/7');
-  expect(http.requests.map((c) => '${c.method} ${c.uri.path}'),
-      ['GET /api/v1/playlists/7']);
+  expect(http.requests.map((c) => '${c.method} ${c.uri.path}'), [
+    'GET /api/v1/playlists/7',
+    if (!empty && !isPublic) 'POST /api/v1/radio/recommendations'
+  ]);
   return http;
 }
 
@@ -1145,7 +1180,7 @@ Map<String, Object> _radioReply(String mode) {
         'reason': reason,
       };
   return {
-    'algorithmVersion': 'owned-radio-$mode-v2',
+    'algorithmVersion': 'context-radio-v3',
     'recommendations': mode == 'mix'
         ? [
             {...song(105, 'Eastbound', 'close_tempo'), 'bpm': 121}
@@ -1184,6 +1219,7 @@ class PlaylistFixtureHttp extends HttpOverrides {
   Map<String, Object> get playlist => {
         'id': 7,
         'isPublic': isPublic,
+        'canManage': true,
         'name': name,
         'description': 'Field recordings and late-night sessions',
         'track_count': ids.length,

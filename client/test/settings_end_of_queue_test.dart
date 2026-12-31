@@ -144,7 +144,7 @@ void main() {
     final radio =
         find.byKey(const ValueKey('settings_end_of_queue_similarRadio'));
     expect(radio, findsOneWidget);
-    expect(find.byType(RadioListTile<EndOfQueueMode>), findsNWidgets(4));
+    expect(find.byType(RadioListTile<EndOfQueueMode>), findsNWidgets(5));
     await tester.tap(radio);
     await tester.pumpAndSettle();
     expect(storedMode(preferences)?.name, 'similarRadio');

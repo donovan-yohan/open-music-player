@@ -738,8 +738,10 @@ void _mountedReturnCase(TestWidgetsFlutterBinding binding, String probe,
             (source: Uri.parse('https://example.com/91.mp3'), at: 0));
         expect(radio!.radioRequests, hasLength(1));
         expect(radio.signingBatches, [
-          [91, 90]
+          [91]
         ]);
+        expect((state.recommendations!.rows!.single as OwnedPick).track.id, 90);
+        expect(state.queue.last.id, '91');
         debugPrint(
             'PASS saved playlist → Mix in B → Center, 10 role cuts/restores on stereo master, '
             'Original Mix → Continue A at ${slot['sourceFrame']}/${slot['sourceRateHz']} → ordinary Next B → Radio 91');

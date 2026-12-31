@@ -29,7 +29,7 @@ void _recommendationCases(TestWidgetsFlutterBinding binding) {
     await loadFlightFonts(tester);
     final playlist = PlaylistFixtureHttp(empty: false, name: 'Night ferry')
       ..radio = (mode) => {
-            'algorithmVersion': 'owned-radio-$mode-v2',
+            'algorithmVersion': 'context-radio-v3',
             'recommendations': [
               {
                 'track': {
@@ -45,12 +45,15 @@ void _recommendationCases(TestWidgetsFlutterBinding binding) {
     HttpOverrides.global = playlist;
     addTearDown(() => HttpOverrides.global = previous);
     FlutterSecureStorage.setMockInitialValues({});
+    await SecureStorage()
+        .saveTokens(accessToken: 'fixture-A', refreshToken: 'fixture-R');
     final f = (await tester
         .runAsync(() => _Fixture.create(binding, startPlaying: false)))!;
     try {
       final router = await _mountQueue(tester, f.state,
           location: '/queue',
           auth: _LibraryRouteAuth(),
+          api: ApiClient(storage: SecureStorage()),
           theme: AppTheme.darkTheme);
       Future<void> tap(String label) async {
         final target = find.text(label).hitTestable();
@@ -66,8 +69,7 @@ void _recommendationCases(TestWidgetsFlutterBinding binding) {
       expect(router.canPop(), isTrue);
       expect(GoRouterState.of(tester.element(find.text('Song radio'))).uri.path,
           '/playlists/7');
-      expect(
-          jsonDecode(playlist.requests.last.body)['seedTrackIds'], [102, 101]);
+      expect(jsonDecode(playlist.requests.last.body)['playlistId'], 7);
       expect(f.plays, isEmpty);
       expect(f.state.snapshot.cues, isEmpty);
       await _routeCapture(tester, 'desktop-playlist-song-radio');
@@ -93,7 +95,7 @@ void _recommendationCases(TestWidgetsFlutterBinding binding) {
       final radio = RadioRequestFixture(
           radioReply: () async => http.Response(
               jsonEncode({
-                'algorithmVersion': 'owned-radio-mix-v2',
+                'algorithmVersion': 'context-radio-v3',
                 'recommendations': []
               }),
               200));
@@ -150,6 +152,8 @@ void _recommendationCases(TestWidgetsFlutterBinding binding) {
           await _routeUntil(tester, () => empty.evaluate().isNotEmpty);
           expect(jsonDecode(radio.radioRequests.single.body), {
             'mode': 'mix',
+            'context': 'song',
+            'sources': 'library',
             'seedTrackIds': [19],
             'excludeTrackIds': [19],
             'limit': 5,
@@ -239,7 +243,7 @@ void _recommendationDeckCase(TestWidgetsFlutterBinding binding,
                     if (paired) ...[29, 30]
                   ];
             return ok({
-              'algorithmVersion': 'owned-radio-mix-v2',
+              'algorithmVersion': 'context-radio-v3',
               'recommendations': [
                 for (final id in ids)
                   {
@@ -414,6 +418,8 @@ void _recommendationDeckCase(TestWidgetsFlutterBinding binding,
       await _routeUntil(tester, () => requests.isNotEmpty);
       expect(requests.single, {
         'mode': 'mix',
+        'context': 'song',
+        'sources': 'library',
         'seedTrackIds': [19],
         'excludeTrackIds': [19],
         'limit': 5,
