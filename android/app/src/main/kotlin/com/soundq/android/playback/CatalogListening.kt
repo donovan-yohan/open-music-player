@@ -209,11 +209,10 @@ internal class CatalogListening(
     /** Only a confirmed natural end enters here. No selection or grant is made while browsing. */
     private fun advanceContext(route: Follow, from: CatalogNow?, ended: () -> Boolean) {
         val page = route.page
-        val mode = page.captureMode()
         val command = graph.contextStarts.observeIntent()
         val scope = page.scope
-        fun wire() = command() && route.enabled() && mode() && graph.session.discoveryCurrent(scope)
-        fun current() = wire() && graph.catalogListening === this && admitted(scope) && ended()
+        fun authorized() = command() && route.enabled() && graph.session.remoteCurrent(scope) && graph.session.discoveryCurrent(scope)
+        fun current() = authorized() && graph.catalogListening === this && admitted(scope) && ended()
         val previous = route.pending
         route.pending = jobs.launch(Dispatchers.Main) {
             try {
@@ -229,17 +228,20 @@ internal class CatalogListening(
                     val job = currentCoroutineContext().job
                     repeat(RADIO_PAGE_LIMIT) {
                         if (!job.isActive || !current()) return@withTimeoutOrNull
+                        val mode = page.captureMode()
+                        fun wire() = authorized() && mode()
                         val rows = page.load(page.continuation(), queued) { job.isActive && wire() }?.rows
+                        if (!mode()) return@repeat
                         if (rows.isNullOrEmpty()) return@withTimeoutOrNull
                         for (row in rows) {
                             val head = page.state.value
-                            fun live() = job.isActive && current() && page.current(head) && head.rows?.firstOrNull() === row
-                            if (!live()) return@withTimeoutOrNull
+                            fun live() = job.isActive && current() && mode() && page.current(head) && head.rows?.firstOrNull() === row
+                            if (!live()) return@repeat
                             val accepted = when (row) {
                                 is RadioRecommendation -> row.track.id !in queued && continueOwned(page, row, ::wire, ::live)
                                 is RadioPick.Stream -> install(scope, row.recording, null, null, ::wire, ::live, route)
                             }
-                            if (!accepted && !live()) return@withTimeoutOrNull
+                            if (!accepted && !live()) return@repeat
                             page.consume(head, row)
                             if (accepted) {
                                 if (row is RadioRecommendation) librarySelection = graph.contextStarts.observeSelection()
@@ -281,44 +283,58 @@ internal class CatalogListening(
         val previous = now?.takeIf { it.radio && selected(it) }
         cancelNext()
         if (previous != null) exhausted(previous)
-        val route = (request as? CatalogPlay.Radio)?.let {
-            fun song(key: RadioSourceKey, mode: SongRadioMode) = ContextRadio(scope, key, graph.api).also { cursor ->
-                val initial = cursor.restrict("catalog")
-                if (mode != initial.mode) cursor.change(initial, mode)
-            }
-            when (val seed = it.seed) {
-                is CatalogSeed.Song -> Station(song(RadioSourceKey(seedMbid = seed.id.value), SongRadioMode.Playlist), null)
-                is CatalogSeed.Library -> Station(song(RadioSourceKey(seeds = listOf(seed.track)), seed.mode), null)
-                is CatalogSeed.Page -> {
-                    val page = seed.cursor
-                    val valid = page.captureMode()
-                    if (!valid() || page.scope.epoch != scope.epoch) return false
-                    if (autoCurrent == null) Station(page.catalogStation(), null, valid)
-                    else if (page.state.value.sources == "catalog") Station(page, autoCurrent)
-                    else return false
-                }
+        val seed = when (request) {
+            is CatalogPlay.One -> return install(scope, request.song, null, null, lifetime.wireCurrent, ::current)
+            is CatalogPlay.Radio -> request.seed
+        }
+        fun song(key: RadioSourceKey, mode: SongRadioMode) = ContextRadio(scope, key, graph.api).also { cursor ->
+            val initial = cursor.restrict("catalog")
+            if (mode != initial.mode) cursor.change(initial, mode)
+        }
+        val route = when (seed) {
+            is CatalogSeed.Song -> Station(song(RadioSourceKey(seedMbid = seed.id.value), SongRadioMode.Playlist), null)
+            is CatalogSeed.Library -> Station(song(RadioSourceKey(seeds = listOf(seed.track)), seed.mode), null)
+            is CatalogSeed.Page -> {
+                val page = seed.cursor
+                val valid = page.captureMode()
+                if (!valid() || page.scope.epoch != scope.epoch) return false
+                if (autoCurrent == null) Station(page.catalogStation(), null, valid)
+                else if (page.state.value.sources == "catalog") Station(page, autoCurrent)
+                else return false
             }
         }
         val calls = DiscoveryCalls()
-        try {
-            val songs = when (request) {
-                is CatalogPlay.One -> listOf(request.song)
-                is CatalogPlay.Radio -> read(scope, requireNotNull(route), calls) { job.isActive && lifetime.wireCurrent() }
-            }
-            for (song in songs) {
-                if (!current()) return false
-                if (install(scope, song, route, null, lifetime.wireCurrent, ::current)) return true
-                route?.exclude(song)
-            }
-            return false
+        return try {
+            advanceStation(scope, route, null, calls, lifetime.wireCurrent, ::current)
         } finally { calls.cancel() }
     }
 
-    private suspend fun read(scope: AccountScope, route: Station, calls: DiscoveryCalls, valid: () -> Boolean): List<CatalogEntry> {
+    private suspend fun advanceStation(scope: AccountScope, route: Station, pending: Next?, calls: DiscoveryCalls,
+        wire: () -> Boolean, current: () -> Boolean): Boolean {
         val page = route.page
-        if (page.scope.epoch != scope.epoch || !route.enabled()) return emptyList()
-        val snapshot = page.load(page.state.value, emptySet(), calls) { valid() && route.enabled() }
-        return snapshot?.rows.orEmpty().map { (it as RadioPick.Stream).recording }
+        if (page.scope.epoch != scope.epoch) return false
+        val job = currentCoroutineContext().job
+        // An explicit start must not retry a failed station on its own over a playing queue.
+        val automaticStart = pending == null && route.autoCurrent != null
+        val limit = if (pending == null && !automaticStart) 1 else RADIO_PAGE_LIMIT
+        repeat(limit) {
+            val active = if (automaticStart) Station(page, route.autoCurrent) else route
+            fun live() = current() && active.enabled() && page.state.value.sources == "catalog"
+            if (!live()) return false
+            val rows = page.load(page.continuation(), emptySet(), calls) { job.isActive && wire() && active.enabled() }?.rows
+            if (automaticStart && !active.enabled()) return@repeat
+            if (rows.isNullOrEmpty()) return false
+            for (row in rows) {
+                val head = page.state.value
+                fun eligible() = live() && page.current(head) && head.rows?.firstOrNull() === row
+                if (!eligible()) return@repeat
+                val song = (row as? RadioPick.Stream)?.recording ?: return false
+                if (install(scope, song, active, pending, wire, ::eligible)) return true
+                if (!eligible()) return@repeat
+                page.consume(head, row)
+            }
+        }
+        return false
     }
 
     private suspend fun install(scope: AccountScope, song: CatalogEntry, route: Station?, pending: Next?,
@@ -389,12 +405,7 @@ internal class CatalogListening(
             fun wire() = worker.isActive && pending.command() && route.enabled() && graph.session.previewOwnerCurrent(item.scope)
             fun current() = next === pending && wire() && selected(item) && player.playWhenReady && admitted(item.scope)
             try {
-                val songs = read(item.scope, route, pending.calls, ::wire)
-                for (song in songs) {
-                    if (!current()) return@launch
-                    if (install(item.scope, song, route, pending, ::wire, ::current)) return@launch
-                    if (current()) route.exclude(song)
-                }
+                advanceStation(item.scope, route, pending, pending.calls, ::wire, ::current)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { /* A failed page is terminal, never a fallback to an excerpt. */ }
             finally {
@@ -403,7 +414,11 @@ internal class CatalogListening(
                     val canFinish = current()
                     next = null
                     if (canFinish && pending.requested) player.stop()
-                    else if (selected(item) && player.playWhenReady) exhausted(item)
+                    else if (selected(item) && player.playWhenReady) {
+                        val edited = pending.requested && worker.isActive && pending.command() && admitted(item.scope) &&
+                            route.autoCurrent?.invoke() == true && !route.enabled() && player.awaitingCatalog
+                        if (!edited || !ended(item.occurrence)) exhausted(item)
+                    }
                 }
             }
         }

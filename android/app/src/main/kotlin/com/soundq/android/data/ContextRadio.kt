@@ -36,8 +36,12 @@ internal class ContextRadio(val scope: AccountScope, val key: RadioSourceKey, pr
     private val tracks = linkedSetOf<TrackId>()
     private val recordings = linkedSetOf<String>()
     @Volatile private var retired = false
+    @set:Synchronized @Volatile internal var withdrawStandby: (() -> Unit)? = null
     @Volatile var revision = 0L
-        private set
+        private set(value) {
+            field = value
+            withdrawStandby?.invoke()
+        }
     fun captureMode(): () -> Boolean {
         val expected = revision
         return { !retired && revision == expected && api.session.remoteCurrent(scope) }
@@ -103,11 +107,11 @@ internal class ContextRadio(val scope: AccountScope, val key: RadioSourceKey, pr
         mutable.value = page.copy(ranked = remaining.takeIf { rows -> rows.any { it !in page.hidden } }, request = Any())
     }
 
-    /** Only playback exhausts a fully dismissed preview. A real empty reply stays terminal. */
+    /** Playback retries failed reads and fully dismissed previews. A real empty reply stays terminal. */
     @Synchronized fun continuation(): RadioPageState {
         val page = mutable.value
-        if (!retired && !page.ranked.isNullOrEmpty() && page.rows.isNullOrEmpty())
-            mutable.value = page.copy(ranked = null, request = Any())
+        if (!retired && (page.failed || !page.ranked.isNullOrEmpty() && page.rows.isNullOrEmpty()))
+            mutable.value = page.copy(ranked = null, failed = false, request = Any())
         return mutable.value
     }
 

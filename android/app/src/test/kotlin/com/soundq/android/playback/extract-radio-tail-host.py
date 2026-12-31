@@ -117,6 +117,7 @@ private class ContextRadios(private val api:SoundQApi) {
         pages.getOrPut(anchor) { ContextRadio(api,scope) }
 }
 private class ContextRadio(private val api:SoundQApi,val scope:AccountScope) {
+    var withdrawStandby:(()->Unit)?=null
     class Page(val rows:List<RadioRecommendation> = emptyList()) {val sources="library"}
     val state=MutableStateFlow(Page())
     val revision=0L
@@ -144,6 +145,7 @@ private class LibraryShuffleContinuationSource(val api:SoundQApi) {
 }
 private class NativeCallbackPlayer: Player() {
     fun takeClockAppendPublication():Any?=null
+    fun withdrawRecommendationFrame() {}
     data class NaturalSuccessorOwner(val occurrence:String,val topology:List<String>)
     data class AcceptedNaturalSuccessor(val outgoing:MediaItem,val incoming:MediaItem)
     var onNaturalSuccessorAccepted:((AcceptedNaturalSuccessor)->Unit)?=null
@@ -238,6 +240,21 @@ class RadioTailExtractedTest {
             withTimeout(4_000) {active.joinAll()}
         }
         override fun close() {runBlocking {owner.cancelAndJoin()}; main.close()}
+    }
+
+    @Test fun manualTailStillBindsTheSamePageAsQueue()=runBlocking {
+        Harness({_,_->listOf(Track(TrackId(500)))}).use {h->
+            val page=h.onMain {
+                h.player.items.forEach {it.mediaMetadata.extras!!.putString("origin", "Manual")}
+                val first=h.player.getMediaItemAt(0)
+                h.graph.radios.queue(h.graph.session.capture()!!,first.mediaId,null,listOf(TrackId(140L)))!!
+            }
+            h.tail();h.until {h.player.stageCalls==1}
+            h.onMain {
+                assertNotEquals(h.player.currentMediaItem!!.mediaId,h.player.getMediaItemAt(0).mediaId)
+                assertNotNull(page.withdrawStandby)
+            }
+        }
     }
 
     @Test fun stagesRankedEligibleResultWithoutPublishingAndNormalEofReleasesGrant()=runBlocking {

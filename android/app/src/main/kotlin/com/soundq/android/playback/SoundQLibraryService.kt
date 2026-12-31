@@ -401,7 +401,8 @@ class SoundQLibraryService : MediaLibraryService() {
     private interface RadioRecommendations {
         // Nonblocking and thread-safe: null unless the accepted preference enables radio.
         fun modeRevision(): Long?
-        fun bind(scope: AccountScope, anchor: MediaItem, track: TrackId): Boolean
+        fun bind(scope: AccountScope, anchor: MediaItem, track: TrackId, withdraw: () -> Unit): Boolean
+        fun unbind()
         fun onAccepted(row: RadioRecommendation): () -> Unit
         fun fetch(scope: AccountScope, request: RadioRequest, current: () -> Boolean): List<RadioRecommendation>
     }
@@ -432,17 +433,25 @@ class SoundQLibraryService : MediaLibraryService() {
             state.revision.takeIf { !graph.listeningPreferences.modeChangeInProgress && state.ready && !state.error && state.mode == EndOfQueue.SimilarTrackRadio }
                 ?.let { it + (cursor?.revision ?: 0L) }
         }
-        override fun bind(scope: AccountScope, anchor: MediaItem, track: TrackId): Boolean {
+        override fun unbind() {
+            cursor?.withdrawStandby = null
+            cursor = null
+        }
+        override fun bind(scope: AccountScope, anchor: MediaItem, track: TrackId, withdraw: () -> Unit): Boolean {
             if (modeRevision() == null) return false
             val page = graph.radios.queue(scope, anchor.mediaId, anchor.mediaMetadata.extras?.getString("radioToken"), listOf(track))
             if (page == null) {
                 val revoke = cursor != null
-                cursor = null
+                unbind()
                 return revoke
             }
             page.restrict("library")
             val changed = cursor !== page || bound != page.revision
-            cursor = page
+            if (cursor !== page) {
+                unbind()
+                cursor = page
+                page.withdrawStandby = withdraw
+            }
             bound = page.revision
             return changed
         }
@@ -521,11 +530,13 @@ class SoundQLibraryService : MediaLibraryService() {
                 }
         }
         continuation.onClose = {
+            recommendations.unbind()
             if (graph.listeningPreferences.beforeModeChange === beforeModeChange) graph.listeningPreferences.beforeModeChange = null
             native.onNaturalSuccessorAccepted = null
             native.onNaturalGrantRetired = null
         }
         var clock: Job? = null
+        val withdraw = native::withdrawRecommendationFrame
         var ordinaryOrder = ordinaryItems().map { it.mediaId }
         var ordinaryShuffle = native.queueShuffleEnabled
         fun observeClock() {
@@ -540,8 +551,8 @@ class SoundQLibraryService : MediaLibraryService() {
             // observation. Do not extrapolate from elapsed wall time or track metadata.
             if (recommendations.modeRevision() != null) {
                 val anchor = (0 until native.mediaItemCount).asSequence().map(native::getMediaItemAt)
-                    .firstOrNull { it.mediaMetadata.extras?.getString("origin") == "Context" } ?: item
-                if (recommendations.bind(scope, anchor, grant.track)) driver.retire()
+                    .firstOrNull { it.mediaMetadata.extras?.getString("origin") == "Context" } ?: native.getMediaItemAt(0)
+                if (recommendations.bind(scope, anchor, grant.track, withdraw)) driver.retire()
             }
             driver.observe(scope, item.mediaId, grant.track.value, native.currentPosition, native.duration)
         }

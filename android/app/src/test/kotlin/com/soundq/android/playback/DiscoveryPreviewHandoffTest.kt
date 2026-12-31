@@ -1736,7 +1736,7 @@ class DiscoveryPreviewHandoffTest {
         }
     }
 
-    private class Station(private val f: Fixture) {
+    private class Station(private val f: Fixture, private val pageSize: Int = 5) {
         val titles = listOf("First", "Second", "Third", "Fourth")
         val ids = titles.indices.map { "ca123456-1234-1234-1234-12345678901$it" }
         val sources = titles.indices.map { "ce123456-1234-1234-1234-12345678901$it" }
@@ -1756,7 +1756,7 @@ class DiscoveryPreviewHandoffTest {
                     "recommendations" -> {
                         val body = JSONObject(request.body!!.utf8()); ranked += body
                         val excluded = body.optJSONArray("excludeMbids")?.toString().orEmpty()
-                        val suggestions = ids.indices.filterNot { ids[it] in excluded }
+                        val suggestions = ids.indices.filterNot { ids[it] in excluded }.take(pageSize)
                         check(request.url.encodedPath == "/api/v1/radio/recommendations" && body.getString("sources") == "catalog")
                         check(body.getString("mode") == "playlist" && body.getInt("limit") == 5)
                         val rows = suggestions.joinToString(",") { """{"reason":"same_artist","recording":${entry(it)}}""" }
@@ -1925,6 +1925,54 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(3, ranks.size)
         assertEquals(queue.size, f.player.mediaItemCount)
         assertTrue(f.player.isPlaying)
+    }
+
+    @Test fun contextualDismissWhileOpeningOwnedSongAdvancesWithinSamePage() = Fixture().use { f ->
+        f.hw.publishNaturalEnd = true
+        f.app.radioReply = { contextReply("${ownedRank(28)},${ownedRank(17)}") }
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        val track = Track(TrackId(11), "First", durationMs = 6000)
+        f.graph.rememberTracks(listOf(track))
+        val page = f.graph.radios.library(f.scope, track.id)
+        f.projection.playContext(listOf(track), 0, radioToken = page.token)
+        f.drain("playing") { f.player.isPlaying && f.hw.isPlaying(0) }
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        val attempts = CopyOnWriteArrayList<Long>()
+        f.app.beforeOrdinary = {
+            attempts += it
+            if (it == 28L) { entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
+        }
+        try {
+            f.finishSong()
+            f.drain("first recommendation held") { entered.count == 0L }
+            val preview = page.state.value
+            page.dismiss(preview, preview.rows!!.first())
+        } finally { release.countDown() }
+        f.drain("next visible recommendation accepted") {
+            f.player.isPlaying && f.player.currentMediaItem?.mediaMetadata?.extras?.getLong("trackId") == 17L
+        }
+        assertEquals(listOf(28L, 17L), attempts.toList())
+        assertEquals(2, f.player.mediaItemCount)
+    }
+
+    @Test fun streamsOnlyDismissWhileOpeningContinuesWithTheVisibleStream() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val track = Track(TrackId(11), "First", durationMs = 6000)
+        f.graph.rememberTracks(listOf(track))
+        val page = f.graph.radios.library(f.scope, track.id)
+        f.projection.playContext(listOf(track), 0, radioToken = page.token)
+        f.drain("playing") { f.player.isPlaying && f.hw.isPlaying(0) }
+        f.hw.holdPreview = true
+        try {
+            f.finishSong()
+            f.drain("first stream held") { f.hw.previewOpened.contains(2) }
+            val snapshot = page.state.value
+            page.dismiss(snapshot, snapshot.rows!!.first())
+        } finally { f.hw.holdPreview = false }
+        f.drain("second stream plays") { f.player.isPlaying && f.graph.catalogNow.value?.song?.mbid == station.ids[1] }
+        assertEquals(1, station.ranked.size)
+        assertSame(page, f.graph.catalogNow.value?.automaticPage)
     }
 
     @Test fun contextualOffDuringOwnedPreparationCannotPublishOrAdvance() = Fixture().use { f ->
@@ -2253,6 +2301,52 @@ class DiscoveryPreviewHandoffTest {
         }))
     }
 
+    @Test fun streamsOnlyDismissedPreviewRefillsAtNaturalEnd() = Fixture().use { f ->
+        val station = Station(f, pageSize = 1)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val track = Track(TrackId(11), "First", durationMs = 6000)
+        f.graph.rememberTracks(listOf(track))
+        val page = f.graph.radios.library(f.scope, track.id)
+        val preview = f.await(f.jobs.async { page.load(page.restrict("catalog"), emptySet()) { true } })!!
+        page.dismiss(preview, preview.rows!!.single())
+        f.projection.playContext(listOf(track), 0, radioToken = page.token)
+        f.drain("playing") { f.player.isPlaying && f.hw.isPlaying(0) }
+        assertEquals(1, station.ranked.size)
+        f.finishSong()
+        f.drain("refill plays instead of the dismissed preview") {
+            f.player.isPlaying && f.graph.catalogNow.value?.song?.mbid == station.ids[1]
+        }
+        assertSame(page, f.graph.catalogNow.value?.automaticPage)
+        assertEquals(station.ids[0], station.ranked[1].getJSONArray("excludeMbids").getString(0))
+        assertEquals(1, station.streamed.first())
+    }
+
+    @Test fun streamsOnlyUnavailablePagesStopAtTheRefillLimit() = Fixture().use { f ->
+        val station = Station(f, pageSize = 1)
+        station.audio = { MockResponse.Builder().code(404).build() }
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        f.libraryQueue(); f.settleEnd()
+        assertEquals(listOf(0, 1, 2), station.streamed.toList())
+        assertEquals(3, station.ranked.size)
+        assertEquals(station.ids.take(2), List(2) { station.ranked.last().getJSONArray("excludeMbids").getString(it) })
+    }
+
+    @Test fun streamsOnlyRevokedStandbyRefillsWithoutReplayingTheCurrentSong() = Fixture().use { f ->
+        val station = Station(f, pageSize = 2)
+        station.revoked += 1
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        f.libraryQueue(); f.finishSong(); station.staged(0)
+        assertEquals(1, station.ranked.size)
+        f.hw.eof(2)
+        f.drain("an authorized replacement plays from the next page") {
+            f.player.isPlaying && f.graph.catalogNow.value?.song?.mbid == station.ids[2]
+        }
+        assertEquals(listOf(1, 2), station.checked.toList())
+        assertEquals(listOf(2, 3), f.hw.played.filter { it >= 2 })
+        assertEquals(2, station.ranked.size)
+        assertEquals(station.ids.take(2), List(2) { station.ranked.last().getJSONArray("excludeMbids").getString(it) })
+    }
+
     @Test fun automaticStationHonorsDismissalAfterStaging() = Fixture().use { f ->
         val station = Station(f)
         f.chooseEnd(EndOfQueue.DiscoveryRadio)
@@ -2287,6 +2381,30 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(rows.last(), f.player.currentMediaItem)
         assertFalse(f.player.playWhenReady)
         assertNull(f.graph.catalogNow.value)
+    }
+
+    @Test fun streamsOnlyDismissDuringRevalidationSkipsToNextVisibleSong() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        f.libraryQueue(); f.finishSong(); station.staged(0)
+        val page = requireNotNull(f.graph.catalogNow.value?.automaticPage)
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        try {
+            station.beforeCheck = { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+            f.hw.eof(2)
+            f.drain("waiting for second song authorization") { entered.count == 0L && f.player.awaitingCatalog }
+            val snapshot = page.state.value
+            val dismissed = snapshot.rows!!.first() as RadioPick.Stream
+            assertEquals(station.ids[1], dismissed.recording.mbid)
+            page.dismiss(snapshot, dismissed)
+            release.countDown()
+            f.drain("edited stream page continues under the same queue end") {
+                f.player.isPlaying && f.graph.catalogNow.value?.song?.mbid == station.ids[2]
+            }
+            assertSame(page, f.graph.catalogNow.value?.automaticPage)
+            assertEquals(listOf(1, 2), station.checked.toList())
+            assertEquals(1, station.ranked.size)
+        } finally { release.countDown() }
     }
 
     @Test fun automaticStationCannotAdvanceAfterOptOutDuringSourceCheck() = Fixture().use { f ->
@@ -2718,7 +2836,8 @@ class DiscoveryPreviewHandoffTest {
         station.audio = { MockResponse.Builder().code(404).build() }
         f.settleEnd()
         assertEquals(rows.last(), f.player.currentMediaItem)
-        assertEquals(1, station.ranked.size)
+        assertEquals(2, station.ranked.size)
+        assertEquals(4, station.ranked.last().getJSONArray("excludeMbids").length())
         assertEquals(listOf(0, 1, 2, 3), station.streamed.toList())
         assertTrue(f.app.previewRequests.isEmpty())
         assertTrue(f.hw.previewLoads.isEmpty())
@@ -3221,7 +3340,9 @@ class DiscoveryPreviewHandoffTest {
         f.drain("all alternatives unavailable") { f.graph.catalogNow.value == null && f.hw.empty() && !f.player.playWhenReady }
         assertEquals(listOf(0, 1, 2, 3), station.streamed.toList())
         assertEquals(listOf(1, 2, 3), station.checked.toList())
-        assertEquals(listOf(2), f.hw.played.filter { it >= 2 }); assertEquals(1, station.ranked.size)
+        assertEquals(listOf(2), f.hw.played.filter { it >= 2 })
+        assertEquals(2, station.ranked.size)
+        assertEquals(4, station.ranked.last().getJSONArray("excludeMbids").length())
         assertEquals(rows, (0 until f.player.mediaItemCount).map(f.player::getMediaItemAt))
         assertTrue(f.completed.isEmpty())
     }

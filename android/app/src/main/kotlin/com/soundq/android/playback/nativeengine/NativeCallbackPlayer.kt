@@ -594,6 +594,10 @@ internal class NativeCallbackPlayer(
         successor?.natural?.takeIf { it.destination == NaturalDestination.Queued }?.handoff?.revokeExact()
     }
 
+    internal fun withdrawRecommendationFrame() {
+        successor?.natural?.takeIf { it.destination == NaturalDestination.HiddenRecommendation }?.handoff?.revokeExact()
+    }
+
     init {
         graph.listeningPreferences.beforeQueuedFrameChange = withdrawQueuedNaturalFrame
         graph.crossfadePreferences.beforeChange = withdrawQueuedNaturalFrame

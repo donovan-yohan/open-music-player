@@ -88,7 +88,8 @@ internal class CatalogRowActions(private val model: ProductViewModel, private va
 
 @Composable internal fun CatalogRow(song: CatalogEntry, play: CatalogRowActions, valid: () -> Boolean,
     open: (() -> Unit)? = null, more: (() -> Unit)? = null, reason: Boolean = false,
-    modifier: Modifier = Modifier, compactFacts: Boolean = false, reasonLabel: String? = null) {
+    modifier: Modifier = Modifier, compactFacts: Boolean = false, reasonLabel: String? = null,
+    admit: () -> Boolean = { true }) {
     val kind = song.kind
     val preparing = play.loading === song
     val action = play.action(song, play.observed.value)
@@ -104,7 +105,7 @@ internal class CatalogRowActions(private val model: ProductViewModel, private va
     val facts = (listOfNotNull(song.version.takeIf(String::isNotBlank), why) + details).joinToString(" · ")
     val playable = kind == DiscoveryResultType.Song && (action.copy != null || action.trackId != null)
     SoundQMediaRow(song.title, subtitle, false, modifier = modifier, onActivate = {
-        if (valid() && play.action(song) === action) {
+        if (valid() && play.action(song) === action && admit()) {
             if (playable) play.play(song, CatalogPlay.One(action), { valid() && play.action(song) === action })
             else open?.invoke()
         }

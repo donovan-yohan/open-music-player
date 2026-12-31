@@ -1092,6 +1092,53 @@ class CatalogJourneyTest {
         return standby
     }
 
+    @Test fun dismissalRevokesAnArmedRecommendationBeforeTheNextClockObservation() = withApp(cut = true) {
+        libraryStandby()
+        val cut = app.renderer as HeldCut
+        waitFor("armed Library cut") { cut.armed }
+        ui.runOnIdle {
+            val scope = requireNotNull(app.graph.session.capture())
+            val page = checkNotNull(queueRadioPage(model, model.playback.value, scope))
+            val snapshot = page.state.value
+            val first = snapshot.rows!!.single() as RadioRecommendation
+            assertEquals(3L, first.track.id.value)
+            val other = app.graph.radios.library(scope, TrackId(12))
+            other.change(other.state.value)
+            assertTrue(cut.armed)
+            page.dismiss(snapshot, first)
+            assertFalse(cut.armed)
+        }
+        assertEquals("Member 7", model.playback.value.title)
+        assertFalse(cut.sawCommit)
+    }
+
+    @Test fun pausedTemporaryQueueReloadsTheSameRadioPageWhenSwitchingToMix() = withApp {
+        threeSongs = true
+        harborKept = true
+        val preferences = app.graph.listeningPreferences
+        preferences.load()
+        assertTrue(preferences.setMode(preferences.capture()!!, EndOfQueue.ContextRadio) { true })
+        tap("Playlists"); see("Field notes"); tap("Field notes"); see("Member 7"); tap("Member 7")
+        waitFor("playing the final playlist song") { model.playback.value.isPlaying && app.hardware.isPlaying(0) }
+        tap("Library")
+        ui.onNode(hasClickAction() and hasAnyDescendant(hasTestTag("compact-title")), useUnmergedTree = true).performClick()
+        see("Now playing"); openListeningQueue()
+        app.hardware.cursor(0, app.hardware.ordinaryDuration); app.hardware.eof(0)
+        waitFor("first suggested stream") { app.graph.catalogNow.value?.automaticPage != null && model.playback.value.isPlaying }
+        model.controller.pause()
+        waitFor("paused") { !model.playback.value.playRequested }
+        val initial = app.graph.catalogNow.value!!
+        see("Up next from radio")
+        tap("Mix compatibility")
+        waitFor("replacement Mix preview while still paused") {
+            libraryRanks.lastOrNull()?.optString("mode") == "mix" && initial.automaticPage!!.state.value.rows?.isNotEmpty() == true
+        }
+        see("Up next from radio"); see("Saved Harbor")
+        assertSame(initial.automaticPage, app.graph.catalogNow.value?.automaticPage)
+        assertEquals(initial.occurrence, app.graph.catalogNow.value?.occurrence)
+        assertFalse(model.playback.value.playRequested)
+    }
+
     @Test fun committedLibraryCutParksExactSuccessorBeforePlayingPreparedStation() = withApp(cut = true) {
         val standby = heldStation()
         val cut = app.renderer as HeldCut

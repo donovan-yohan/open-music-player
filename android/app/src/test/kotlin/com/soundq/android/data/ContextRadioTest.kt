@@ -102,6 +102,22 @@ class ContextRadioTest {
         Unit
     } }
 
+    @Test fun playbackCanRetryATransientPreviewFailureButNotAGenuineEmptyReply() = HttpsFixture().use { f -> runBlocking {
+        val account = session(f)
+        val page = ContextRadio(account.capture()!!, RadioSourceKey(playlistId = 41), SoundQApi(account, f.client))
+        f.server.enqueue(MockResponse.Builder().code(503).build())
+        val failed = checkNotNull(page.load(page.state.value, emptySet()) { true })
+        assertTrue(failed.failed)
+        assertSame(failed, page.load(failed, emptySet()) { true })
+        assertEquals(1, f.server.requestCount)
+        f.server.enqueue(response(""))
+        val available = checkNotNull(page.load(page.continuation(), emptySet()) { true })
+        assertFalse(available.failed)
+        assertTrue(available.rows!!.isEmpty())
+        assertSame(available, page.load(page.continuation(), emptySet()) { true })
+        assertEquals(2, f.server.requestCount)
+    } }
+
     @Test fun malformedStreamInvalidatesEntirePage() = HttpsFixture().use { f ->
         val account = session(f)
         val api = SoundQApi(account, f.client)

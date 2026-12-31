@@ -80,6 +80,13 @@ internal fun queueRadioPage(model: ProductViewModel, playback: PlaybackProjectio
     val preference by model.graph.listeningPreferences.state.collectAsStateWithLifecycle()
     val upcoming = if (page != null && preference.mode.radioSources != null) {
         val state by page.state.collectAsStateWithLifecycle()
+        LaunchedEffect(page, state.request, preference.mode) {
+            val snapshot = page.restrict(preference.mode.radioSources ?: return@LaunchedEffect)
+            if (snapshot.ranked == null && !snapshot.failed) {
+                val job = currentCoroutineContext().job
+                page.load(snapshot, emptySet()) { job.isActive }
+            }
+        }
         state.rows.orEmpty().takeIf { state.sources == preference.mode.radioSources }.orEmpty()
     } else emptyList()
     LazyColumn(Modifier.fillMaxSize()) {
@@ -239,7 +246,7 @@ internal fun queueRadioPage(model: ProductViewModel, playback: PlaybackProjectio
             }
             catalogRows.error?.let { com.soundq.android.product.discovery.CatalogNotice(it) }
             if (snapshot.hidden.isNotEmpty()) SongActionRow("Undo dismissal", {
-                if (request.current()) source.page.undo(snapshot)
+                if (!pending && request.current() && admit()) source.page.undo(snapshot)
             }, SoundQIcon.Retry, horizontalPadding = SoundQ.spacing.gutter)
             notice?.let { Text(it, inset.semantics { liveRegion = LiveRegionMode.Polite }, style = SoundQ.typography.caption) }
             if (management != null && managementState.kind == PlaylistManagementKind.Add &&
@@ -267,7 +274,8 @@ internal fun queueRadioPage(model: ProductViewModel, playback: PlaybackProjectio
                 val candidate = catalogRows.action(song, catalogRows.observed.value)
                 Row(Modifier.fillMaxWidth().mediaRowBottomRule(), verticalAlignment = Alignment.CenterVertically) {
                     com.soundq.android.product.discovery.CatalogRow(song, catalogRows, request::current,
-                        reason = true, modifier = Modifier.weight(1f), reasonLabel = row.reason.label)
+                        reason = true, modifier = Modifier.weight(1f), reasonLabel = row.reason.label,
+                        admit = { !pending && admit() })
                     SoundQIconButton(SoundQIcon.Close, "Dismiss ${song.title}", {
                         if (!pending && request.current() && admit()) source.page.dismiss(snapshot, row)
                     }, enabled = !pending, outlined = false)
