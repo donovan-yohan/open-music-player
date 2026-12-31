@@ -98,10 +98,15 @@ void main() {
     expect(
         f.wire.requests
             .where((o) => o.method != 'GET')
-            .every((o) => o.path == '/catalog/recommendations'),
+            .every((o) => o.path == '/radio/recommendations'),
         isTrue);
-    expect(f.wire.requests[1].data,
-        {'mode': 'radio', 'seedMbid': songId, 'limit': 8});
+    expect(f.wire.requests[1].data, {
+      'context': 'song',
+      'sources': 'catalog',
+      'mode': 'playlist',
+      'seedMbid': songId,
+      'limit': 8
+    });
   });
   test('deliberate endpoint positioning cannot consume a radio successor',
       () async {
@@ -150,9 +155,10 @@ void main() {
                 : jsonReply({}, 404);
           }
           if (o.path == '/library') return libraryTrack(18);
-          if (o.path == '/radio/recommendations') {
+          if (o.path == '/radio/recommendations' &&
+              o.data['sources'] == 'library') {
             return jsonReply({
-              'algorithmVersion': 'owned-radio-v1',
+              'algorithmVersion': 'context-radio-v3',
               'recommendations': [
                 {
                   'reason': 'same_artist',
@@ -163,8 +169,12 @@ void main() {
           }
           return null;
         });
+        if (mode == _Incumbent.libraryRadio) f.accountId = 'A';
         addTearDown(f.dispose);
         final p = f.player;
+        if (mode == _Incumbent.libraryRadio) {
+          p.setDiscoveryRadioSource(f.catalog);
+        }
         final preferred = mode == _Incumbent.library
             ? EndOfQueueMode.shuffleLibrary
             : EndOfQueueMode.similarRadio;
@@ -188,7 +198,8 @@ void main() {
         final pending = p.playCatalogSong(songs.first, current: () => true);
         final handoffs = f.wire.requests.where((o) =>
             o.path.endsWith('/sources') ||
-            o.path == '/radio/recommendations' ||
+            (o.path == '/radio/recommendations' &&
+                o.data['sources'] == 'library') ||
             o.path == '/library');
         try {
           await entered.future.timeout(const Duration(seconds: 2));

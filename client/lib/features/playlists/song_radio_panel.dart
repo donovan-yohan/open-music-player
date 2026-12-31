@@ -1,167 +1,175 @@
 import 'package:flutter/material.dart';
 
 import '../../core/api/radio_recommendations.dart';
-import '../../shared/models/track.dart';
+import '../../core/api/recommendation_page.dart';
+import '../../core/api/catalog_api.dart';
+import '../discovery/catalog_rows.dart';
 import '../../shared/widgets/song_list_item.dart';
 import '../../shared/widgets/song_metadata_chips.dart';
 
-/// Mounted for one accepted playlist snapshot. No playback or write on browse.
 class SongRadioPanel extends StatefulWidget {
   const SongRadioPanel(
       {super.key,
-      required this.tracks,
-      required this.radio,
-      required this.initialMode,
-      required this.stillCurrent,
-      required this.adding,
-      required this.onAdd});
-
-  final List<Track> tracks;
-  final RadioRecommendations radio;
-  final bool Function() stillCurrent;
+      required this.page,
+      this.target,
+      this.adding,
+      this.onAdd,
+      this.onSaved});
+  final RecommendationPage page;
+  final CatalogPlaylist? target;
   final int? adding;
-  final SongRadioMode initialMode;
-  final void Function(int id, SongRadioMode mode) onAdd;
-
+  final ValueChanged<int>? onAdd;
+  final ValueChanged<CatalogSave>? onSaved;
   @override
   State<SongRadioPanel> createState() => _SongRadioPanelState();
 }
 
 class _SongRadioPanelState extends State<SongRadioPanel> {
-  late SongRadioMode _mode;
-  int _request = 0;
-  final _hidden = <int>{};
-  late Future<List<RadioSuggestion>> _results;
+  final _changes = <String, CatalogChange>{};
+  void _observe() {
+    final change = widget.page.api.changes.value;
+    if (change != null && change.playlistId != widget.target?.playlist.id) {
+      _changes[change.entry.mbid] = change;
+    }
+  }
+
+  CatalogEntry _display(CatalogEntry entry) {
+    final change = _changes[entry.mbid];
+    return change == null ? entry : entry.withDisposition(change);
+  }
+
+  @override
+  void dispose() {
+    widget.page.api.changes.removeListener(_observe);
+    super.dispose();
+  }
 
   @override
   void initState() {
     super.initState();
-    _load(widget.initialMode);
+    widget.page.api.changes.addListener(_observe);
+    widget.page.read();
   }
 
-  bool _current(int request) =>
-      mounted && request == _request && widget.stillCurrent();
-
-  void _load(SongRadioMode mode) {
-    _hidden.clear();
-    final request = ++_request;
-    _mode = mode;
-    _results = widget.radio.forPlaylist(
-        mode: mode,
-        trackIdsNewestFirst: widget.tracks.reversed.map((track) => track.id),
-        stillCurrent: () => _current(request));
-  }
-
+  bool _current(Object revision) =>
+      mounted &&
+      widget.page.current &&
+      widget.page.revision == revision &&
+      (widget.target?.isCurrent ?? true);
   @override
   Widget build(BuildContext context) {
-    final seed = widget.tracks.last;
-    final count = widget.tracks.reversed
-        .map((track) => track.id)
-        .toSet()
-        .take(RadioRecommendations.maxSeedTrackIds)
-        .length;
-    final group = _mode == SongRadioMode.playlist && count > 1
-        ? ' and ${count - 1} earlier ${count == 2 ? 'song' : 'songs'}'
-        : '';
-    final request = _request;
-    final theme = Theme.of(context);
-    return ColoredBox(
-        color: theme.colorScheme.surface,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Padding(
-                padding: const EdgeInsets.all(16),
-                child: Wrap(
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  spacing: 16,
-                  runSpacing: 8,
-                  children: [
-                    SegmentedButton<SongRadioMode>(
-                      showSelectedIcon: false,
-                      segments: const [
-                        ButtonSegment(
-                            value: SongRadioMode.playlist,
-                            label: Text('Playlist')),
-                        ButtonSegment(
-                            value: SongRadioMode.mix, label: Text('Mix')),
-                      ],
-                      selected: {_mode},
-                      onSelectionChanged: widget.adding != null
-                          ? null
-                          : (modes) {
-                              if (_current(request) &&
-                                  widget.adding == null &&
-                                  modes.single != _mode) {
-                                setState(() => _load(modes.single));
-                              }
-                            },
-                    ),
-                    Text(
-                        'Based on ${seed.title}${seed.artist == null ? '' : ' • ${seed.artist}'}$group',
-                        style: theme.textTheme.titleMedium),
-                    if (_hidden.isNotEmpty)
-                      TextButton(
-                        onPressed: widget.adding == null
-                            ? () {
-                                if (_current(request)) setState(_hidden.clear);
-                              }
-                            : null,
-                        child: Text('Show hidden (${_hidden.length})'),
-                      ),
-                  ],
-                )),
-            FutureBuilder<List<RadioSuggestion>>(
-              key: ValueKey(request),
-              future: _results,
-              builder: (context, snapshot) {
-                if (snapshot.connectionState != ConnectionState.done) {
-                  return const LinearProgressIndicator(
-                      semanticsLabel: 'Finding songs');
-                }
-                if (snapshot.hasError) {
-                  return Padding(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 16, vertical: 8),
-                      child: Wrap(
-                        spacing: 12,
+    final page = widget.page;
+    return ListenableBuilder(
+        listenable:
+            Listenable.merge([page, page.api.changes, page.api.scope.changes]),
+        builder: (_, __) {
+          final request = page.revision;
+          if (!_current(request)) return const SizedBox.shrink();
+          final rows = page.rows;
+          final target = widget.target;
+          final empty = target != null && target.playlist.tracks!.isEmpty;
+          final busy = widget.adding != null ||
+              rows
+                      ?.whereType<StreamPick>()
+                      .any((p) => page.api.writing(p.recording.mbid)) ==
+                  true;
+          void refresh([SongRadioMode? mode]) {
+            if (_current(request) && !busy) {
+              page.refresh(mode: mode);
+            }
+          }
+
+          return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                    child: Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
-                          const Text('Could not load suggestions.'),
-                          TextButton(
-                              onPressed: () {
-                                if (_current(request)) {
-                                  setState(() => _load(_mode));
-                                }
-                              },
-                              child: const Text('Retry')),
-                        ],
-                      ));
-                }
-                final rows = snapshot.requireData;
-                if (rows.isEmpty) {
-                  return Padding(
-                      padding: const EdgeInsets.all(16),
-                      child: Text(_mode == SongRadioMode.mix
-                          ? 'No tempo matches found for this track.'
-                          : 'No new matches found.'));
-                }
-                return Column(children: [
-                  for (final (index, row)
-                      in rows.where((row) => !_hidden.contains(row.id)).indexed)
-                    _suggestion(request, index + 1, row),
-                ]);
-              },
-            ),
-          ],
-        ));
+                          for (final mode in SongRadioMode.values)
+                            ChoiceChip(
+                                label: Text(mode == SongRadioMode.playlist
+                                    ? 'Song similarity'
+                                    : 'Mix compatibility'),
+                                selected: page.mode == mode,
+                                showCheckmark: false,
+                                onSelected: busy
+                                    ? null
+                                    : (selected) {
+                                        if (selected) refresh(mode);
+                                      }),
+                          TextButton.icon(
+                              onPressed: busy ? null : refresh,
+                              icon: const Icon(Icons.refresh),
+                              label: const Text('Refresh suggestions')),
+                          if (page.hasDismissals)
+                            TextButton(
+                                onPressed: busy
+                                    ? null
+                                    : () => page.refresh(reset: true),
+                                child: const Text('Reset')),
+                          if (page.hiddenCount > 0)
+                            TextButton(
+                                onPressed: busy ? null : page.restoreHidden,
+                                child:
+                                    Text('Show hidden (${page.hiddenCount})')),
+                        ])),
+                if (page.unpublished)
+                  const CatalogNotice(
+                      'Radio beyond your Library isn’t available.')
+                else if (page.failed)
+                  CatalogNotice('Could not load suggestions.', retry: refresh)
+                else if (rows == null)
+                  const LinearProgressIndicator(semanticsLabel: 'Finding songs')
+                else if (rows.isEmpty && empty && page.hasDismissals)
+                  const CatalogNotice('No more suggestions')
+                else if (rows.isEmpty)
+                  const CatalogNotice('No new matches found.')
+                else
+                  for (final (index, pick) in rows.indexed)
+                    switch (pick) {
+                      OwnedPick(:final track) when !page.hidden(track.id) =>
+                        _suggestion(request, index + 1, track),
+                      StreamPick(:final recording)
+                          when !page.dismissed(recording.mbid) &&
+                              page.api.allows(recording) =>
+                        CatalogSongRow(
+                            key: ObjectKey(recording),
+                            entry: _display(recording),
+                            target: widget.target,
+                            current: () =>
+                                _current(request) &&
+                                widget.adding == null &&
+                                page.rows!.contains(pick) &&
+                                !page.dismissed(recording.mbid) &&
+                                !rows.whereType<StreamPick>().any((p) =>
+                                    p != pick &&
+                                    page.api.writing(p.recording.mbid)),
+                            onSaved: widget.onSaved,
+                            onDismiss: () {
+                              if (_current(request) &&
+                                  !page.api.writing(recording.mbid)) {
+                                page.dismissStream(recording.mbid);
+                              }
+                            }),
+                      _ => const SizedBox.shrink(),
+                    },
+              ]);
+        });
   }
 
-  Widget _suggestion(int request, int rank, RadioSuggestion row) {
+  Widget _suggestion(Object request, int rank, RadioSuggestion row) {
     final reason = switch (row.reason) {
       RadioReason.sameArtist => 'Same artist',
       RadioReason.harmonicTempo => 'Compatible key and tempo',
       RadioReason.similarVibe => 'Similar vibe',
+      RadioReason.yourTaste => 'For you',
+      RadioReason.newRelease => 'New release',
+      RadioReason.relatedSong => 'Related song',
       RadioReason.closeTempo => 'Close tempo',
     };
     final details = [
@@ -171,10 +179,14 @@ class _SongRadioPanelState extends State<SongRadioPanel> {
       row.album
     ].whereType<String>().where((s) => s.isNotEmpty).join(' • ');
     final adding = widget.adding == row.id;
-    final VoidCallback? add = widget.adding == null
+    final VoidCallback? add = widget.adding == null && widget.onAdd != null
         ? () {
-            if (_current(request) && !_hidden.contains(row.id)) {
-              widget.onAdd(row.id, _mode);
+            if (_current(request) &&
+                widget.page.rows!
+                    .whereType<OwnedPick>()
+                    .any((p) => p.track == row) &&
+                !widget.page.hidden(row.id)) {
+              widget.onAdd!(row.id);
             }
           }
         : null;
@@ -201,20 +213,21 @@ class _SongRadioPanelState extends State<SongRadioPanel> {
                   ? null
                   : () {
                       if (_current(request) && widget.adding == null) {
-                        setState(() => _hidden.add(row.id));
+                        widget.page.hide(row.id);
                       }
                     },
               icon: const Icon(Icons.close)),
-          if (compact)
-            IconButton(
-                tooltip: 'Add ${row.title} to playlist',
-                onPressed: add,
-                icon: Icon(adding ? Icons.hourglass_top : Icons.playlist_add))
-          else
-            TextButton.icon(
-                onPressed: add,
-                icon: const Icon(Icons.playlist_add),
-                label: Text(adding ? 'Adding…' : 'Add to playlist')),
+          if (widget.onAdd != null)
+            if (compact)
+              IconButton(
+                  tooltip: 'Add ${row.title} to playlist',
+                  onPressed: add,
+                  icon: Icon(adding ? Icons.hourglass_top : Icons.add))
+            else
+              TextButton.icon(
+                  onPressed: add,
+                  icon: const Icon(Icons.add),
+                  label: Text(adding ? 'Adding…' : 'Add to playlist')),
         ]),
       );
     });

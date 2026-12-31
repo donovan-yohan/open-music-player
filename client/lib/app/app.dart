@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import '../core/api/recommendation_page.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart'
     hide Provider, ChangeNotifierProvider;
 import 'package:go_router/go_router.dart';
@@ -110,13 +111,14 @@ class _OpenMusicPlayerAppState extends ConsumerState<OpenMusicPlayerApp>
     final routes = widget.router.routerDelegate.currentConfiguration.matches;
     const exclusive = {'/dj', '/dj-session', '/jam'};
     final available = _connectivity?.isOnline == true &&
-        ref.read(settingsProvider).endOfQueueMode ==
-            EndOfQueueMode.discoveryRadio &&
         widget.authState.isAuthenticated &&
         !widget.authState.isLoading &&
         !_hasJam &&
         !routes.any((route) => exclusive.contains(route.matchedLocation));
-    final source = available ? CatalogApi(widget.apiClient) : null;
+    final mode = ref.read(settingsProvider).endOfQueueMode;
+    final api = CatalogApi(widget.apiClient);
+    RecommendationPage.configure(api, mode);
+    final source = available && mode.radioSources != null ? api : null;
     if (identical(source, _discoveryRadio)) return;
     _discoveryRadio = source;
     widget.playbackState.setDiscoveryRadioSource(source);

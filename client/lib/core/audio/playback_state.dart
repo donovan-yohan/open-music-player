@@ -8,6 +8,9 @@ import 'package:just_audio/just_audio.dart';
 import 'package:rxdart/rxdart.dart';
 import '../api/api_client.dart';
 import '../api/catalog_api.dart';
+import '../api/radio_recommendations.dart';
+import '../api/recommendation_page.dart';
+import '../../models/playback_payload.dart';
 import '../cache/playback_cache_manager.dart';
 import '../engine/click_audition_projection.dart';
 import '../engine/click_auditioner.dart';
@@ -32,7 +35,6 @@ import '../../models/trim_range.dart';
 import '../models/settings_model.dart';
 import 'audio_focus_playback.dart';
 import 'queue_continuation.dart';
-import 'similar_track_radio_continuation.dart';
 import 'library_deck_source.dart';
 import 'local_audio_artifact_resolver.dart';
 import 'playback_analysis_origin.dart';
@@ -150,6 +152,42 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   final _ordinaryResumeRefusals = Expando<bool Function()>();
   bool _isResolvingSignedUrl = false;
   PlaybackContext? _playbackContext;
+  RecommendationPage? _songPage;
+  int? _originTrack;
+  bool get isQueueRadioLoan => _catalog?.page != null;
+  bool get allowsRadio => _queueController.session.continuationAllowed;
+
+  CatalogApi? get _availableRadioSource {
+    final api = _discoveryRadioSource;
+    return api != null && api.isCurrent && _endOfQueueMode.radioSources != null
+        ? api
+        : null;
+  }
+
+  bool get canStartLibraryRadio => _availableRadioSource != null;
+
+  RecommendationPage? get recommendations {
+    final api = _availableRadioSource;
+    if (api == null || !allowsRadio) return null;
+    final bound = _catalog?.page ?? _playbackContext?.recommendations;
+    if (bound != null) {
+      if (!bound.current || !identical(api, bound.api)) return null;
+      bound.restrict(_endOfQueueMode.radioSources!);
+      return bound;
+    }
+    if (_mixPreview != null ||
+        (_isResolvingSignedUrl && _originTrack == null)) {
+      return null;
+    }
+    final id = _originTrack ?? int.tryParse(currentItem?.id ?? '');
+    if (id == null || id <= 0) return null;
+    if (!identical(_songPage?.api, api)) {
+      _songPage = RecommendationPage.song(api, id,
+          library: _playbackContext?.kind == PlaybackContextKind.library);
+    }
+    _songPage!.restrict(_endOfQueueMode.radioSources!);
+    return _songPage;
+  }
 
   /// Monotonic user intent token for direct playback replacement.
   ///
@@ -173,6 +211,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   /// mutable token storage, or erase the retired account's resumable queue.
   Future<void> retireAccount() {
     _accountGeneration++;
+    _songPage = null;
+    _originTrack = null;
     _resolvingQueueEdits = 0;
     _releaseCatalog();
     _nextHeadphoneOutput = null;
@@ -224,9 +264,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     _persistQueue();
   }
 
-  /// Missing sources leave their respective end-of-queue modes inert.
+  /// Shuffle samples the Library independently of ranked radio pages.
   final QueueContinuationSource? _continuationSource;
-  final SimilarTrackRadioContinuationSource? _radioContinuationSource;
   final int _continuationBatchSize;
   EndOfQueueMode _endOfQueueMode = EndOfQueueMode.shuffleLibrary;
   QueueInsertMode _swipeQueueMode = QueueInsertMode.addToQueue;
@@ -1458,14 +1497,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     // credential store. A missing binding never falls back to track metadata.
     SecureStorage? signedQueuePlayedAuth,
     QueueContinuationSource? continuationSource,
-    SimilarTrackRadioContinuationSource? radioContinuationSource,
     int continuationBatchSize = defaultQueueContinuationBatchSize,
     Duration continuationTimeout = const Duration(seconds: 15),
     Duration persistenceDebounce = const Duration(milliseconds: 500),
-  })  : _queueController = QueueTimelineController(engine,
-            radioSeedCapacity: radioContinuationSource == null
-                ? 0
-                : SimilarTrackRadioContinuationSource.maxSeedTrackIds),
+  })  : _queueController = QueueTimelineController(engine),
         _signedQueueTransport = macosSignedQueueEnabled && cacheManager != null
             ? MacosSignedQueueTransport(cacheManager)
             : null,
@@ -1478,7 +1513,6 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         _persistenceReady = persistence == null,
         _persistenceDebounce = persistenceDebounce,
         _continuationSource = continuationSource,
-        _radioContinuationSource = radioContinuationSource,
         _continuationBatchSize = continuationBatchSize,
         _continuationTimeout = continuationTimeout,
         _accountIdProvider = accountIdProvider,
@@ -1608,6 +1642,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   void setEndOfQueueMode(EndOfQueueMode mode) {
     if (_endOfQueueMode != mode) _retireLibraryEnd();
     _endOfQueueMode = mode;
+    final api = _discoveryRadioSource;
+    if (api != null) RecommendationPage.configure(api, mode);
   }
 
   /// The app supplies the current account's Catalog only during ordinary
@@ -1615,7 +1651,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   void setDiscoveryRadioSource(CatalogApi? source) {
     if (identical(source, _discoveryRadioSource)) return;
     _discoveryRadioSource = source;
-    if (_endOfQueueMode == EndOfQueueMode.discoveryRadio) _retireLibraryEnd();
+    if (source != null) RecommendationPage.configure(source, _endOfQueueMode);
+    if (_endOfQueueMode.radioSources != null) {
+      _retireLibraryEnd();
+    }
   }
 
   void _retireLibraryEnd() {
@@ -1703,6 +1742,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     if (buffer != null) {
       bool current() => _queueController.isCurrentDiscoveryExhaustion(event);
       if (!current()) return;
+      if (buffer.page != null && !buffer.radio && !buffer.exhausted) {
+        await _resumeAfterStream(event, buffer);
+        return;
+      }
       if (!buffer.radio) return leaveCatalog();
       try {
         await _listen(buffer,
@@ -1713,19 +1756,16 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       return;
     }
     final mode = _endOfQueueMode;
-    if (mode == EndOfQueueMode.discoveryRadio) {
-      await _startQueueDiscovery(event);
+    if (mode.radioSources != null) {
+      await _continueRecommendations(event);
       return;
     }
     final shuffle =
         mode == EndOfQueueMode.shuffleLibrary ? _continuationSource : null;
-    final radio =
-        mode == EndOfQueueMode.similarRadio ? _radioContinuationSource : null;
     final finalItem = currentItem;
     if (_disposed ||
-        (shuffle == null && radio == null) ||
+        shuffle == null ||
         !_queueController.isCurrentExhaustion(event) ||
-        (radio != null && !_queueController.isCurrentRadioExhaustion(event)) ||
         !_queueController.session.continuationAllowed ||
         _mixPreview != null ||
         _continuationAttempt != null ||
@@ -1734,89 +1774,52 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     }
     final attempt = Object();
     _continuationAttempt = attempt;
-    _queueController.beginContinuation(event, radio: radio != null);
+    _queueController.beginContinuation(event);
     final playGeneration = _playRequestGeneration;
     final transportGeneration = _transportCommandGeneration;
     final accountGeneration = _accountGeneration;
     final queueIncarnation = _queueController.queueIncarnation;
-    final finalScope =
-        radio == null ? null : signedSourceBindingForItem(finalItem)?.authScope;
     final hardExcluded = <String>{finalItem.id};
-    if (shuffle != null) {
-      var next = currentIndex == null
-          ? null
-          : nextQueueIndexInPlayOrder(currentIndex!);
-      while (next != null) {
-        hardExcluded.add(queue[next].id);
-        next = nextQueueIndexInPlayOrder(next);
-      }
+    var next =
+        currentIndex == null ? null : nextQueueIndexInPlayOrder(currentIndex!);
+    while (next != null) {
+      hardExcluded.add(queue[next].id);
+      next = nextQueueIndexInPlayOrder(next);
     }
-    final queueIds =
-        radio == null ? const <String>[] : [for (final item in queue) item.id];
-    final radioSeeds = radio == null
-        ? const <String>[]
-        : _queueController.radioSeedsNewestFirst();
     final deadline = DateTime.now().add(_continuationTimeout);
     Duration remaining() => deadline.difference(DateTime.now());
-    Future<void> continuePlayback(bool Function() authCurrent) async {
+    try {
       bool stillCurrent() =>
           _isCurrentAccount(accountGeneration) &&
-          authCurrent() &&
-          (finalScope?.isCurrent ?? true) &&
           identical(_continuationAttempt, attempt) &&
           _endOfQueueMode == mode &&
           _queueController.isCurrentExhaustion(event) &&
           queueIncarnation == _queueController.queueIncarnation &&
           playGeneration == _playRequestGeneration &&
           transportGeneration == _transportCommandGeneration;
-      bool ownsExhaustion() =>
-          stillCurrent() &&
-          (radio == null || _queueController.isCurrentRadioExhaustion(event));
-      if (!ownsExhaustion()) return;
+      if (!stillCurrent()) return;
       final account = await _accountIdProvider?.call();
-      if (!ownsExhaustion() ||
-          (radio != null && _accountIdProvider != null && account == null)) {
-        return;
-      }
+      if (!stillCurrent()) return;
       Future<bool> sameAccount() async =>
           _accountIdProvider == null ||
           (account != null && account == await _accountIdProvider!.call());
-      final recent = List.of(_recentTrackIds);
-      final tracks = await (radio != null
-              ? radio.fetch(
-                  finalTrackId: finalItem.id,
-                  earlierTrackIdsNewestFirst: radioSeeds,
-                  queueTrackIds: queueIds.reversed,
-                  recentTrackIdsNewestFirst: recent.reversed,
-                  limit: _continuationBatchSize,
-                  stillCurrent: ownsExhaustion)
-              : shuffle!.fetch(
-                  excludeTrackIds: hardExcluded,
-                  recentTrackIds: recent,
-                  limit: _continuationBatchSize))
+      final tracks = await shuffle
+          .fetch(
+              excludeTrackIds: hardExcluded,
+              recentTrackIds: List.of(_recentTrackIds),
+              limit: _continuationBatchSize)
           .timeout(remaining());
-      if (tracks.isEmpty || !await sameAccount() || !ownsExhaustion()) return;
-      final resolved = await _sourceResolver
-          .resolveQueue(tracks,
-              stillCurrent: radio == null ? null : ownsExhaustion)
-          .timeout(remaining());
-      if (resolved.isEmpty || !await sameAccount() || !ownsExhaustion()) return;
+      if (tracks.isEmpty || !await sameAccount() || !stillCurrent()) return;
+      final resolved =
+          await _sourceResolver.resolveQueue(tracks).timeout(remaining());
+      if (resolved.isEmpty || !await sameAccount() || !stillCurrent()) return;
       await _queueController.continueExhaustedQueue(
           event,
           [
             for (final item in resolved)
               markOrigin(item, queueOriginContinuation),
           ],
-          radio: radio != null,
           stillCurrent: stillCurrent);
-    }
-
-    try {
-      if (radio != null) {
-        await radio.inRequestAuthSession(continuePlayback);
-      } else {
-        await continuePlayback(() => true);
-      }
     } catch (error) {
       if (kDebugMode) {
         debugPrint('End-of-queue continuation skipped (${error.runtimeType})');
@@ -1877,6 +1880,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       await _startWithRecovery(() async {
         final item = await _sourceResolver.resolveTrack(track);
         if (!_isCurrentPlayRequest(generation)) return;
+        _originTrack = int.tryParse(item.id);
         await _queueController.setQueue([item, ...carriedOver]);
         if (!_isCurrentPlayRequest(generation)) return;
         _persistAdmittedQueue();
@@ -1945,6 +1949,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         }
         resolvingSources = false;
         if (!current()) return;
+        if (resolved.isNotEmpty) {
+          _originTrack = int.tryParse(resolved[startAt].id);
+        }
         final items = withCarriedOverManualItems(
           resolved,
           carriedOver,
@@ -2395,6 +2402,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         _mixPreview = null;
         _editedMixPreviewLoan = null;
         _playbackContext = context;
+        _songPage = null;
+        _originTrack = null;
       }
 
       if (!replacingCatalog) claimSession();
@@ -2498,8 +2507,17 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
 
   // A queue edit can own the next slot before its source has been signed.
   // Keep that work off the transport lane without letting Discovery pass it.
-  Future<T> _resolveQueueEdit<T>(Future<T> Function() resolve) async {
-    if (_endOfQueueMode == EndOfQueueMode.discoveryRadio) _retireLibraryEnd();
+  Future<T> _resolveQueueEdit<T>(Future<T> Function() resolve,
+      {bool manual = false}) async {
+    // A signed Library pick can yield its turn to an admitted manual row.
+    // Discovery, Jam and a candidate already loading must still be cancelled.
+    final canYield = manual &&
+        _endOfQueueMode == EndOfQueueMode.similarRadio &&
+        _continuationAttempt != null &&
+        !_queueController.engine.isPreparingQueueContinuation;
+    if (_endOfQueueMode.radioSources != null && !canYield) {
+      _retireLibraryEnd();
+    }
     final account = _accountGeneration;
     _resolvingQueueEdits++;
     try {
@@ -2524,7 +2542,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       return;
     }
     final item = markOrigin(
-      await _resolveQueueEdit(() => _sourceResolver.resolveTrack(track)),
+      await _resolveQueueEdit(() => _sourceResolver.resolveTrack(track),
+          manual: true),
       queueOriginManual,
     );
     if (!_isCurrentAccount(accountGeneration)) return;
@@ -2626,8 +2645,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     }
     if (pending.isEmpty) return 0;
 
-    final resolved =
-        await _resolveQueueEdit(() => _sourceResolver.resolveQueue(pending));
+    final resolved = await _resolveQueueEdit(
+        () => _sourceResolver.resolveQueue(pending),
+        manual: origin == queueOriginManual);
     if (!_isCurrentAccount(accountGeneration)) return 0;
     final items = origin == queueOriginContext
         ? resolved
@@ -2658,7 +2678,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       return;
     }
     final item = markOrigin(
-      await _resolveQueueEdit(() => _sourceResolver.resolveTrack(track)),
+      await _resolveQueueEdit(() => _sourceResolver.resolveTrack(track),
+          manual: true),
       queueOriginManual,
     );
     if (!_isCurrentAccount(accountGeneration)) return;

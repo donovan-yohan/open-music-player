@@ -2,12 +2,53 @@ import 'dart:async';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:open_music_player/core/api/api_client.dart';
 import 'package:open_music_player/core/api/catalog_api.dart';
+import 'package:open_music_player/core/api/radio_recommendations.dart';
+import 'package:open_music_player/core/api/recommendation_page.dart';
 import 'package:open_music_player/shared/models/playlist.dart';
 
 import 'support/catalog_fixture.dart';
 
 void main() {
+  test('only a typed unpublished station can suppress catalog playback',
+      () async {
+    final wire = CatalogWire((o) {
+      expect(o.path, '/radio/recommendations');
+      return jsonReply({'code': 'CATALOG_NOT_PUBLISHED'}, 404);
+    });
+    final api = CatalogApi(wire.api);
+    await expectLater(
+        api.radio(tracks: [7], current: () => true),
+        throwsA(isA<ApiException>().having(
+            (e) => e.errorCode, 'specific absence', 'CATALOG_NOT_PUBLISHED')));
+    final page = RecommendationPage.song(api, 7)
+      ..restrict(RadioSources.catalog);
+    await page.read();
+    expect(page.rows, isEmpty);
+    expect(page.failed, isFalse);
+    page.restrict(RadioSources.library);
+    await page.read();
+    expect(page.failed, isTrue);
+    expect(wire.requests, hasLength(3));
+  });
+
+  test('router, proxy and oversize 404s keep radio retryable', () async {
+    for (final reply in [
+      oldCatalogRoute(),
+      jsonReply({'code': 'NOT_FOUND'}, 404),
+      jsonReply({'code': 'CATALOG_NOT_PUBLISHED', 'extra': 'x' * 512}, 404),
+    ]) {
+      final wire = CatalogWire((o) => reply);
+      final page = RecommendationPage.song(CatalogApi(wire.api), 7)
+        ..restrict(RadioSources.catalog);
+      await page.read();
+      expect(page.failed, isTrue);
+      expect(page.rows, isNull);
+      expect(wire.requests, hasLength(1));
+    }
+  });
+
   test('a held search and station cannot replace confirmed Library actions',
       () async {
     final start = Completer<void>();
@@ -32,7 +73,7 @@ void main() {
       }
       if (++pending == 2) start.complete();
       await release.future;
-      return page([
+      return (o.path == '/radio/recommendations' ? radioPage : page)([
         song(title: 'Panel'),
         song(id: nextId, source: nextCopy, title: 'Next'),
         song(id: lastId, source: lastCopy, title: 'Unchanged')
@@ -440,7 +481,8 @@ void main() {
         isNull);
     final target = api.privatePlaylist(p, api.scope, () => true)!;
     wire.storage.beginAuthIntent();
-    await expectLater(api.suggestions(target), throwsStateError);
+    expect(target.isCurrent, isFalse);
+    await expectLater(api.tasteStarters(target), throwsStateError);
     expect(wire.requests, isEmpty);
   });
   test(

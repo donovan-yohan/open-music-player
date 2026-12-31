@@ -18,8 +18,7 @@ Map<String, dynamic> song(Object id, String reason) => {
       'reason': reason,
     };
 
-http.Response reply(List<Object> rows,
-        {String version = 'owned-radio-playlist-v2'}) =>
+http.Response reply(List<Object> rows, {String version = 'context-radio-v3'}) =>
     http.Response(
         jsonEncode({'algorithmVersion': version, 'recommendations': rows}),
         200);
@@ -63,6 +62,8 @@ void main() {
     expect(request.headers['authorization'], 'Bearer fixture-A');
     expect(jsonDecode(request.body), {
       'mode': 'playlist',
+      'context': 'song',
+      'sources': 'library',
       'seedTrackIds': [140, 139, 138, 137, 136, 135, 134, 133],
       'excludeTrackIds': [for (int id = 140; id >= 13; id--) id],
       'limit': 5,
@@ -81,8 +82,7 @@ void main() {
   test('Only mix requests include a valid live BPM', () async {
     for (final mode in SongRadioMode.values) {
       final fixture = RadioRequestFixture(
-          radioReply: () async =>
-              reply([], version: 'owned-radio-${mode.name}-v2'));
+          radioReply: () async => reply([], version: 'context-radio-v3'));
       for (final bpm in [
         30.0,
         122.75,
@@ -99,6 +99,8 @@ void main() {
             stillCurrent: () => true);
         expect(jsonDecode(fixture.radioRequests.last.body), {
           'mode': mode.name,
+          'context': 'song',
+          'sources': 'library',
           'seedTrackIds': [19, 27],
           'excludeTrackIds': [19, 27],
           'limit': 5,
@@ -115,7 +117,7 @@ void main() {
               {...song(9, 'close_tempo'), 'bpm': 120},
               {...song(10, 'similar_vibe'), 'bpm': 120.25},
               {...song(11, 'harmonic_tempo'), 'bpm': 121},
-            ], version: 'owned-radio-mix-v2'));
+            ], version: 'context-radio-v3'));
     final rows = await RadioRecommendations(fixture.api).forPlaylist(
         mode: SongRadioMode.mix,
         trackIdsNewestFirst: [1],
@@ -128,6 +130,8 @@ void main() {
     expect(rows.map((r) => r.bpm), [120, 120.25, 121]);
     expect(jsonDecode(fixture.radioRequests.single.body), {
       'mode': 'mix',
+      'context': 'song',
+      'sources': 'library',
       'seedTrackIds': [1],
       'excludeTrackIds': [1],
       'limit': 5
@@ -143,11 +147,11 @@ void main() {
     ('wrong mode', SongRadioMode.mix, reply([song(9, 'close_tempo')])),
     ('unknown reason', SongRadioMode.playlist, reply([song(9, 'fallback')])),
     (
-      'mix artist fallback',
-      SongRadioMode.mix,
+      'tempo on similarity response',
+      SongRadioMode.playlist,
       reply([
         {...song(9, 'same_artist'), 'bpm': 120}
-      ], version: 'owned-radio-mix-v2')
+      ], version: 'context-radio-v3')
     ),
     for (final value in [null, 0, 301, '121'])
       (
@@ -155,7 +159,7 @@ void main() {
         SongRadioMode.mix,
         reply([
           {...song(9, 'close_tempo'), 'bpm': value}
-        ], version: 'owned-radio-mix-v2')
+        ], version: 'context-radio-v3')
       ),
     (
       'duplicate',

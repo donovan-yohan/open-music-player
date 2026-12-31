@@ -81,7 +81,7 @@ void main() {
         lessThan(tester.getTopLeft(find.text('Circuit · Montreal')).dy));
     expect(find.byType(Card), findsNothing);
     expect(wire.requests.map((r) => r.path),
-        ['/catalog/releases', '/catalog/search']);
+        ['/catalog/releases', '/me/discovery/picks', '/catalog/search']);
     expect(wire.requests.last.queryParameters,
         {'q': 'circuit', 'kind': 'all', 'limit': 20, 'offset': 0});
   });
@@ -93,16 +93,16 @@ void main() {
     final editor = find.byType(TextField);
     await tester.enterText(editor, 'sig');
     await tester.pump(const Duration(milliseconds: 30));
-    expect(wire.requests, hasLength(1));
+    expect(wire.requests, hasLength(2));
     await tester.enterText(editor, 'signal');
     // Let a fast response finish between frames. There should be no
     // intermediate frame with a placeholder for already accepted data.
     await tester.pump(const Duration(milliseconds: 70));
-    expect(wire.requests, hasLength(2));
+    expect(wire.requests, hasLength(3));
     expect(wire.requests.last.queryParameters['q'], 'signal');
     expect(find.text('Signal · Live'), findsOneWidget);
     await settleCatalog(tester);
-    expect(wire.requests, hasLength(2));
+    expect(wire.requests, hasLength(3));
   });
   testWidgets(
       'stable draft is debounced; late A, B, A and retired account cannot replace results',
@@ -118,10 +118,10 @@ void main() {
     final editor = find.byType(TextField);
     await tester.enterText(editor, 'A');
     await tester.pump(const Duration(milliseconds: 100));
-    expect(wire.requests, hasLength(1));
+    expect(wire.requests, hasLength(2));
     await tester.pump(const Duration(milliseconds: 100));
     await tester.pump();
-    expect(wire.requests, hasLength(2));
+    expect(wire.requests, hasLength(3));
     await tester.enterText(editor, 'B');
     await tester.pump();
     expect(wire.requests.last.cancelToken!.isCancelled, isTrue);
@@ -130,7 +130,7 @@ void main() {
     old.complete(page([song(title: 'Stale')]));
     await settleCatalog(tester);
     expect(find.text('Stale · Live'), findsNothing);
-    expect(wire.requests, hasLength(3));
+    expect(wire.requests, hasLength(4));
     wire.storage.beginAuthIntent();
     await settleCatalog(tester);
     expect(find.text('Fresh · Live'), findsNothing);
@@ -175,7 +175,7 @@ void main() {
     expect(tester.getTopLeft(find.text('Signal · Live')), first);
     await tester.tap(find.text('Songs'));
     await settleCatalog(tester);
-    expect(wire.requests.skip(1).map((o) => o.queryParameters['offset']),
+    expect(wire.requests.skip(2).map((o) => o.queryParameters['offset']),
         [0, 0, 1, 1, 3]);
   });
   testWidgets(
@@ -321,7 +321,7 @@ void main() {
     await tester.tap(find.byTooltip('Open YouTube'));
     await settleCatalog(tester);
     expect(opened.map((u) => u.toString()), [original]);
-    expect(wire.requests, hasLength(3));
+    expect(wire.requests, hasLength(4));
     await tester.tap(find.text('Find more'));
     await settleCatalog(tester);
     expect(find.text('SoundCloud · Possible match'), findsOneWidget);
@@ -378,7 +378,7 @@ void main() {
     expect(find.text('Signal · Live'), findsOneWidget);
     expect(find.text('Catalog as of 2020-01-02 UTC'), findsOneWidget);
     expect(wire.requests.map((o) => o.path),
-        ['/catalog/releases', '/catalog/search']);
+        ['/catalog/releases', '/me/discovery/picks', '/catalog/search']);
   });
   for (final status in [200, 404, 503, 500]) {
     testWidgets(
@@ -392,7 +392,7 @@ void main() {
           });
       await discover(tester, wire);
       await type(tester, 'rare');
-      expect(wire.requests, hasLength(2));
+      expect(wire.requests, hasLength(3));
       expect(find.text(status == 200 ? 'No matches' : 'Catalog unavailable'),
           findsOneWidget);
       await tester.tap(find.text('Other uploads'));
@@ -408,7 +408,7 @@ void main() {
     await discover(tester, wire);
     await type(tester, 'rare');
     expect(wire.requests.map((o) => o.path),
-        ['/catalog/releases', '/catalog/search']);
+        ['/catalog/releases', '/me/discovery/picks', '/catalog/search']);
     expect(find.text('Catalog unavailable'), findsOneWidget);
     expect(find.text('Other uploads'), findsOneWidget);
   });
@@ -428,7 +428,7 @@ void main() {
       await discover(tester, wire);
       await type(tester, 'rare');
       expect(wire.requests.map((o) => o.path),
-          ['/catalog/releases', '/catalog/search']);
+          ['/catalog/releases', '/me/discovery/picks', '/catalog/search']);
       expect(find.text('Catalog unavailable'), findsOneWidget);
       expect(find.text('Other uploads'), findsOneWidget);
     });
@@ -455,6 +455,7 @@ void main() {
         (tester) async {
       var attempts = 0;
       final wire = CatalogWire((o) {
+        if (o.path == '/me/discovery/picks') return oldCatalogRoute();
         if (o.path.startsWith('/catalog/')) {
           return jsonReply({'code': 'CATALOG_NOT_PUBLISHED'}, 404);
         }
@@ -567,6 +568,7 @@ void main() {
       (tester) async {
     var attempts = 0;
     final wire = CatalogWire((o) {
+      if (o.path == '/me/discovery/picks') return oldCatalogRoute();
       if (o.path.startsWith('/catalog/')) {
         return jsonReply({'code': 'CATALOG_NOT_PUBLISHED'}, 404);
       }
@@ -633,6 +635,7 @@ void main() {
         (tester) async {
       var failed = false;
       final wire = CatalogWire((o) {
+        if (o.path == '/me/discovery/picks') return oldCatalogRoute();
         if (o.path.startsWith('/catalog/')) {
           return jsonReply({'code': 'CATALOG_NOT_PUBLISHED'}, 404);
         }
@@ -651,7 +654,7 @@ void main() {
       await tester.tap(find.text('Retry'));
       await settleCatalog(tester);
       expect(
-          wire.requests.last.queryParameters, wire.requests[2].queryParameters);
+          wire.requests.last.queryParameters, wire.requests[3].queryParameters);
       expect(find.text('Retry'), findsNothing);
       expect(find.text('No results'), findsOneWidget);
     });

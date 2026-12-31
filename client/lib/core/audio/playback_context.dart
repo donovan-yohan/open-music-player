@@ -1,3 +1,5 @@
+import '../api/recommendation_page.dart';
+
 /// The kind of collection a listening session was launched from, so the player
 /// can attribute playback with a "Playing from <label>" line.
 enum PlaybackContextKind { playlist, album, artist, library, queue, search }
@@ -11,11 +13,13 @@ class PlaybackContext {
   final PlaybackContextKind kind;
   final String label;
   final String? id;
+  final RecommendationPage? recommendations;
 
   const PlaybackContext({
     required this.kind,
     required this.label,
     this.id,
+    this.recommendations,
   });
 
   @override

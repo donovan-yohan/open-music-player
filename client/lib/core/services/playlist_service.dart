@@ -1,4 +1,6 @@
 import '../api/api_client.dart';
+import '../api/catalog_api.dart';
+import '../api/recommendation_page.dart';
 import '../../shared/models/playlist.dart';
 import '../../features/playlists/mix/mix_models.dart';
 
@@ -165,6 +167,7 @@ class PlaylistService {
     String? coverUrl,
     bool? isPublic,
   }) async {
+    final page = _page(id);
     final response = await _api.put<Map<String, dynamic>>(
       '/playlists/$id',
       data: {
@@ -174,36 +177,73 @@ class PlaylistService {
         if (isPublic != null) 'isPublic': isPublic,
       },
     );
-    return Playlist.fromJson(response.data!);
+    final updated = Playlist.fromJson(response.data!);
+    if (updated.id == id && updated.isPublic) page?.retirePlaylist();
+    return updated;
   }
 
+  RecommendationPage? _page(int id) =>
+      RecommendationPage.existing(CatalogApi.existing(_api), id);
+
   Future<void> deletePlaylist(int id) async {
+    final page = _page(id);
     await _api.delete('/playlists/$id');
+    page?.retirePlaylist();
   }
 
   /// Adds [trackIds] and returns the backend's added/skipped report so callers
   /// can show duplicate feedback ("Already in this playlist").
-  Future<AddTracksResult> addTracks(int playlistId, List<int> trackIds) async {
-    final response = await _api.post<Map<String, dynamic>>(
-      '/playlists/$playlistId/tracks',
-      data: {'trackIds': trackIds},
-    );
-    final data = response.data;
-    if (data == null) {
-      return AddTracksResult(added: trackIds, skipped: const []);
-    }
-    return AddTracksResult.fromJson(data);
-  }
+  Future<AddTracksResult> addTracks(int playlistId, List<int> trackIds) =>
+      _add(playlistId, trackIds, privateOnly: false);
 
   /// The server checks visibility under the playlist lock, even if another
   /// device published the playlist after suggestions loaded.
   Future<AddTracksResult> addPrivateTracks(
-      int playlistId, List<int> trackIds) async {
+          int playlistId, List<int> trackIds) =>
+      _add(playlistId, trackIds, privateOnly: true);
+
+  Future<AddTracksResult> _add(int playlistId, List<int> trackIds,
+      {required bool privateOnly}) async {
+    final page = _page(playlistId);
+    final requested = <int, int>{};
+    for (final id in trackIds) {
+      requested[id] = (requested[id] ?? 0) + 1;
+    }
+    final endpoint = privateOnly ? 'private-tracks' : 'tracks';
     final response = await _api.post<Map<String, dynamic>>(
-      '/playlists/$playlistId/private-tracks',
+      '/playlists/$playlistId/$endpoint',
       data: {'trackIds': trackIds},
     );
-    return AddTracksResult.fromJson(response.data!);
+    final data = response.data;
+    if (data == null && !privateOnly && page == null) {
+      return AddTracksResult(added: trackIds, skipped: const []);
+    }
+    if (data == null) throw const FormatException('Missing playlist receipt');
+    final result = AddTracksResult.fromJson(data);
+    if (!privateOnly && page == null) return result;
+    final added = data['added'];
+    final skipped = data['skipped'];
+    if ((result.playlist != null && data['playlist']['id'] != playlistId) ||
+        added is! List ||
+        skipped is! List ||
+        added.length + skipped.length != trackIds.length ||
+        result.added.toSet().length != added.length) {
+      throw const FormatException('Invalid playlist add receipt');
+    }
+    // A repeated request can report one occurrence added and another skipped.
+    for (final id in added.followedBy(skipped)) {
+      if (id is! int || id <= 0 || (requested[id] ?? 0) == 0) {
+        throw const FormatException('Unexpected playlist track');
+      }
+      requested[id] = requested[id]! - 1;
+    }
+    if (result.playlist?.isPublic == true) {
+      page?.retirePlaylist();
+    } else {
+      // Skips are existing members or repeated IDs in this same Add.
+      page?.added(result.added.followedBy(result.skipped));
+    }
+    return result;
   }
 
   Future<void> removeTrack(int playlistId, int trackId) async {
@@ -216,11 +256,20 @@ class PlaylistService {
     int playlistId,
     List<int> trackIds,
   ) async {
+    final page = _page(playlistId);
+    final revision = page?.membershipRevision;
     final response = await _api.post<Map<String, dynamic>>(
       '/playlists/$playlistId/tracks/batch-remove',
       data: {'trackIds': trackIds},
     );
-    return Playlist.fromJson(response.data!);
+    final updated = Playlist.fromJson(response.data!);
+    if (page != null &&
+        page.current &&
+        page.membershipRevision == revision &&
+        updated.id == playlistId) {
+      RecommendationPage.playlist(page.api, updated);
+    }
+    return updated;
   }
 
   /// Runs the server-side auto-mix pass for [playlistId] and returns the
@@ -247,6 +296,7 @@ class PlaylistService {
     String? mixPlanId,
     bool regeneratePlan = true,
   }) async {
+    final page = _page(playlistId);
     final response = await _api.withServerError(
       'Could not reorder this playlist. Try again.',
       () => _api.post<Map<String, dynamic>>(
@@ -257,6 +307,7 @@ class PlaylistService {
         },
       ),
     );
+    page?.playlistChanged();
     return SmartReorderResult.fromJson(response.data ?? const {});
   }
 
@@ -265,6 +316,7 @@ class PlaylistService {
     required int trackId,
     required int newPosition,
   }) async {
+    final page = _page(playlistId);
     await _api.put(
       '/playlists/$playlistId/tracks/reorder',
       data: {
@@ -272,5 +324,6 @@ class PlaylistService {
         'newPosition': newPosition,
       },
     );
+    page?.playlistChanged();
   }
 }

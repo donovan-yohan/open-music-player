@@ -6,11 +6,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:open_music_player/core/api/catalog_api.dart';
+import 'package:open_music_player/core/api/radio_recommendations.dart'
+    show OwnedPick;
 import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
 import 'package:open_music_player/core/audio/playback_session.dart';
 import 'package:open_music_player/core/audio/playback_state.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
-import 'package:open_music_player/core/audio/similar_track_radio_continuation.dart';
 import 'package:open_music_player/core/cache/playback_cache_entry.dart';
 import 'package:open_music_player/core/cache/playback_cache_manager.dart';
 import 'package:open_music_player/core/engine/playback_engine.dart';
@@ -171,6 +172,21 @@ void main() {
         }
       ]);
       expect(radio.radioRequests, hasLength(1));
+      expect(radio.radioRequests.single.headers['authorization'],
+          'Bearer fixture-A');
+      expect(radio.signingRequests.single.headers['authorization'],
+          'Bearer fixture-A');
+      expect(jsonDecode(radio.radioRequests.single.body), {
+        'context': 'song',
+        'sources': 'library',
+        'mode': 'playlist',
+        'seedTrackIds': [1],
+        'excludeTrackIds': [1],
+        'limit': 5,
+      });
+      expect(radio.signingBatches, [
+        [91]
+      ]);
       expect(f.plays, [(source: f.files.first.uri, at: 0)]);
       signing.complete();
       await _until(() => f.plays.length == 2, 'one ordinary Radio Play');
@@ -503,15 +519,14 @@ void main() {
     expect(f.engine.isPlaying, isTrue);
   }, skip: enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT');
 
-  test('a signed DJ tail cannot start Discovery radio after the lease drains',
-      () async {
+  Future<void> verifyNoStreams(EndOfQueueMode mode) async {
     final catalog = CatalogWire((_) => page([]));
     final radio = RadioRequestFixture();
     final f = await _fixture(messenger,
         count: 1, radio: radio, signedUrls: SignedAudioUrlService(catalog.api));
     final state = f.state
       ..setDiscoveryRadioSource(CatalogApi(catalog.api))
-      ..setEndOfQueueMode(EndOfQueueMode.discoveryRadio);
+      ..setEndOfQueueMode(mode);
     final cue = state.snapshot.cues.single;
     expect(await state.activateSignedQueueTransport(() => true), isTrue);
     f.wire.atEnd = true;
@@ -529,7 +544,14 @@ void main() {
     expect(f.plays, hasLength(1));
     expect(catalog.requests, isEmpty);
     expect(radio.radioRequests, isEmpty);
-  }, skip: enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT');
+  }
+
+  test('a signed DJ tail cannot start Discovery radio after the lease drains',
+      () => verifyNoStreams(EndOfQueueMode.discoveryRadio),
+      skip: enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT');
+  test('a signed DJ tail cannot start mixed-source radio after lease drain',
+      () => verifyNoStreams(EndOfQueueMode.contextRadio),
+      skip: enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT');
 
   for (final mode in _Tail.values) {
     test('signed natural EOF at Queue tail: ${mode.name}', () async {
@@ -589,14 +611,17 @@ void main() {
         final rank = radio.radioRequests.single;
         expect(rank.headers['authorization'], 'Bearer fixture-A');
         expect(jsonDecode(rank.body), {
+          'context': 'song',
+          'sources': 'library',
+          'mode': 'playlist',
           'seedTrackIds': [1],
           'excludeTrackIds': [1],
-          'limit': 2,
+          'limit': 5,
         });
         expect(radio.signingRequests.single.headers['authorization'],
             'Bearer fixture-A');
         expect(radio.signingBatches, [
-          [91, 90]
+          [91]
         ]);
         final nativeCalls = List<String>.of(f.wire.calls);
         final initial = (source: f.files[0].uri, at: 0);
@@ -620,14 +645,18 @@ void main() {
         expect(f.plays, [initial, nextPlay]);
         expect(f.engine.isPlaying, isTrue);
         expect(state.snapshot.cues.first.cueId, cue.cueId);
-        expect(state.queue.map((item) => item.id),
-            ['1', '$nextId', manual ? '91' : '90']);
+        expect(state.queue.map((item) => item.id), ['1', '$nextId']);
+        expect(
+            state.recommendations!.rows!
+                .cast<OwnedPick>()
+                .map((p) => p.track.id),
+            [if (manual) 91, 90]);
         if (manual) expect(state.snapshot.currentCueId, manualCue);
         expect(f.wire.calls, nativeCalls,
             reason: 'Radio must stay on the ordinary engine');
         expect(radio.radioRequests, hasLength(1));
         expect(radio.signingBatches, [
-          [91, 90],
+          [91],
           if (manual) [90]
         ]);
       } finally {
@@ -701,9 +730,6 @@ Future<
               throw StateError('No network download in signed EOF fixture')),
       localResolver: _Paths(files, remote),
       accountIdProvider: radio == null ? null : () async => 'same-account',
-      radioContinuationSource:
-          radio == null ? null : SimilarTrackRadioContinuationSource(radio.api),
-      continuationBatchSize: 2,
       signedAudioUrlService: signedUrls ??
           (radio == null
               ? SignedAudioUrlService.withRequester((_) async =>
@@ -723,7 +749,10 @@ Future<
     await clock.dispose();
   });
   await state.restore();
-  if (radio != null) state.setEndOfQueueMode(EndOfQueueMode.similarRadio);
+  if (radio != null) {
+    state.setDiscoveryRadioSource(CatalogApi(radio.api));
+    state.setEndOfQueueMode(EndOfQueueMode.similarRadio);
+  }
   await state.playQueue([
     for (var i = 0; i < count; i++)
       {'id': i + 1, 'title': 'Track ${i + 1}', 'duration': 1},

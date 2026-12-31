@@ -321,7 +321,7 @@ void main() {
       await pumpEventQueue();
       expect(wire.requests.map((o) => o.path), [
         '/playback/urls',
-        if (started) '/catalog/recommendations',
+        if (started) '/radio/recommendations',
       ]);
     });
   }

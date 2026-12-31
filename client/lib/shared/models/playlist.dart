@@ -117,6 +117,10 @@ class Playlist {
       description: description ?? this.description,
       coverUrl: coverUrl ?? this.coverUrl,
       isPublic: isPublic ?? this.isPublic,
+      canManage: canManage &&
+          (id ?? this.id) == this.id &&
+          (userId ?? this.userId) == this.userId &&
+          (isPublic ?? this.isPublic) == this.isPublic,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
       tracks: tracks ?? this.tracks,

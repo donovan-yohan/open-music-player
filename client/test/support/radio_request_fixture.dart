@@ -16,8 +16,10 @@ Map<String, dynamic> rankedRadioTrack(Object id) => {
 
 http.Response radioReplyWithRanks(List<Map<String, dynamic>> ranked) =>
     http.Response(
-        jsonEncode(
-            {'algorithmVersion': 'owned-radio-v1', 'recommendations': ranked}),
+        jsonEncode({
+          'algorithmVersion': 'context-radio-v3',
+          'recommendations': ranked
+        }),
         200);
 
 class RadioRequestFixture {

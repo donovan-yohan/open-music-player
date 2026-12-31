@@ -1,4 +1,6 @@
 import '../shared/widgets/app_snack_bar.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart' as riverpod;
+import '../features/playlists/song_radio_panel.dart';
 
 import 'dart:async';
 
@@ -29,6 +31,7 @@ import '../core/engine/click_auditioner.dart';
 import '../core/engine/tempo_automation.dart';
 import '../core/engine/timeline_model.dart';
 import '../core/models/settings_model.dart';
+import '../core/api/recommendation_page.dart';
 import '../core/providers/settings_provider.dart';
 import '../core/services/playlist_service.dart';
 import '../features/desktop/desktop_queue_dj_timing.dart';
@@ -325,6 +328,8 @@ class _QueueScreenState extends State<QueueScreen> {
                         actions: [
                           CatalogTransportActions(item: item, showNext: true)
                         ]),
+                    if (playbackView.playback.isQueueRadioLoan)
+                      _radioFooter(playbackView.playback),
                   ]);
                 }
                 if (playbackView.queue.isEmpty) {
@@ -454,6 +459,37 @@ class _QueueScreenState extends State<QueueScreen> {
         ],
       ),
     );
+  }
+
+  Widget _radioFooter(PlaybackState playback) {
+    if (_settingsContainer(context) == null ||
+        context.read<ApiClient?>() == null ||
+        !playback.allowsRadio) {
+      return const SizedBox.shrink();
+    }
+    return riverpod.Consumer(builder: (context, ref, _) {
+      final mode = ref.watch(settingsProvider.select((s) => s.endOfQueueMode));
+      final enabled = mode.radioSources != null;
+      final page =
+          enabled ? context.watch<PlaybackState>().recommendations : null;
+      return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        SwitchListTile(
+            title: const Text('Radio after queue'),
+            subtitle: Text(switch (mode) {
+              EndOfQueueMode.similarRadio => 'Library only',
+              EndOfQueueMode.discoveryRadio => 'Available streams only',
+              EndOfQueueMode.contextRadio => 'Library and authorized streams',
+              _ =>
+                '${mode.displayName} · Turn on for Library and authorized streams',
+            }),
+            value: enabled,
+            onChanged: (on) => ref
+                .read(settingsProvider.notifier)
+                .setEndOfQueueMode(
+                    on ? EndOfQueueMode.contextRadio : EndOfQueueMode.off)),
+        if (page != null) SongRadioPanel(key: ObjectKey(page), page: page),
+      ]);
+    });
   }
 
   Widget _buildPlaybackQueueView(
@@ -693,6 +729,7 @@ class _QueueScreenState extends State<QueueScreen> {
         buildDefaultDragHandles: false,
         padding: const EdgeInsets.only(bottom: 100),
         itemCount: entries.length,
+        footer: _radioFooter(playback),
         onReorderStart: (_) => _beginPlaybackQueueReorder(),
         onReorderEnd: (_) => _endPlaybackQueueReorder(),
         onReorderItem: (oldIndex, newIndex) {

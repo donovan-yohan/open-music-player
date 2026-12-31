@@ -1,4 +1,8 @@
-# Continuous own-library radio (reactive MVP)
+# Shuffle library in the Flutter player
+
+These notes describe the local **Shuffle library** setting. For personalized
+radio, including Library-only recommendations, see the [radio API](../backend/docs/radio-api.md).
+The player uses the same queue for both settings.
 
 ADR 0001 authority is unchanged: PlaybackState owns intent/IO, the existing
 QueueTimelineController commits queue mutation and next occurrence atomically.

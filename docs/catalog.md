@@ -37,30 +37,13 @@ song to compare copies. A link opens the provider; it does not mean that
 SoundQ can play or save the recording. **Other uploads** searches outside
 the published catalog. These searches do not populate your Library.
 
-* On Android, turn on **Queue → Radio after queue** for similar songs from
-  your Library. **Queued by you** marks your picks. SoundQ plays those first,
-  resumes the list you started, then finds songs similar to what you just heard.
-  [Listening imports](youtube-music.md) help rank those matches.
-  Turning radio off lets the current song and remaining queue finish. If no
-  eligible match is ready, playback stops. To choose a song yourself, open
-  **Queue actions → Browse similar songs**.
-* For a station now, use **Play beyond Library** in Android's song suggestions
-  or recording actions, or **Start discovery radio** on a song in the web or
-  desktop player. This requires a published catalog and an approved full song.
-  Skip advances without saving. **Keep** is available only for a copy that can
-  be saved.
-* For automatic listening outside your Library, select **Settings → End of
-  queue → Discovery radio**. When the last eligible Library track finishes naturally online,
-  SoundQ uses that track as the seed. If no approved match is available it
-  stops. It does not silently start shuffle or a provider search. The existing
-  Library-only modes are separate. Upgrading keeps the current setting;
-  new installations still default to **Shuffle library**.
-* **Exit** on Android or **Leave radio** on desktop returns to the previous
-  queue, paused. If it had already finished, Play starts the last song again.
-* For a private playlist you manage, open **Similar songs** (under playlist
-  actions on Android). Dismiss or refresh to see other choices. **Add** uses
-  a saved track. **Save and add** changes both the Library and this playlist
-  together. Neither operation starts a download job.
+* On a private playlist, **Recommended songs** follows the saved tracks. SoundQ looks for songs like the playlist before turning to your other favorites and listening history. **Add** uses a saved track. **Save and add** keeps an approved copy and adds it to this playlist in one action. Neither starts a download job.
+* With radio on, the playlist and Queue use the same suggestions in the same order. Manual requests play before the rest of your selection. Turning radio off stops future continuation, not the song you’re listening to. Dismiss a suggestion or refresh the list without changing your playlist.
+* **Song similarity** uses the music you chose and your listening profile. **Mix compatibility** adds a tempo requirement and favors a smoother transition. It doesn’t edit your mix. When you start from the Library, radio can draw on a wider range of familiar artists and recent releases.
+* A Library-only choice restricts the same ranking to saved tracks. When both sources are allowed, an unavailable catalog leaves Library matches in place. A discovery station uses only authorized unsaved recordings and stops if none are available. **Keep** is available only for copies you can save.
+* Leaving a discovery station returns to your previous queue, paused. If the queue had already finished, Play starts the last song again.
+
+See the [radio API](../backend/docs/radio-api.md) for playlist, song and Library inputs, eligibility and playback checks.
 
 The server can be upgraded before the clients. Existing clients still use
 Library search, signed playback, playlists and Library-only radio. A recording
@@ -325,14 +308,17 @@ adds a track to a listener's Library.
 
 ## Radio and playlists
 
-`POST /api/v1/catalog/recommendations` accepts a recording seed, verified
-owned track IDs, or a private playlist ID. The server samples across the
-playlist, excludes all its existing recordings and applies artist blocks and
-negative feedback. Evidence includes related recordings, shared albums and
-artists, similar artists and, where available, tempo and key. The response
-explains the match. Radio requires an unsaved, authorized **full** recording.
-Playlist suggestions require ownership or a savable copy. Neither returns a
-candidate upload or a short preview as an automatic next song.
+Use [`POST /api/v1/radio/recommendations`](../backend/docs/radio-api.md)
+for playlist suggestions, Queue, song radio and Library listening. A choice
+is either a saved track or an authorized **full** recording. The server
+excludes playlist members, considers related recordings, artists and albums,
+and uses tempo and key when available. Automatic playback never uses a
+candidate upload, short preview or metadata-only result. Playing a song
+does not require permission to save it.
+
+Older clients can still call `POST /api/v1/catalog/recommendations`. On that
+route radio returns only unsaved recordings and playlist suggestions require
+ownership or permission to save.
 
 For cross-artist matches the operator can run `catalog-admin neighbors -mbid
 "$RECORDING_ID"` for a public recording already in the catalog. This explicitly
@@ -340,8 +326,7 @@ sends that MBID, not a user ID, playlist or listening history, to
 [ListenBrainz Labs](https://labs.api.listenbrainz.org/similar-recordings).
 The command pins a model and stores ranked IDs for up to 30 days. It does not
 fetch music. Do not submit a whole mirror to the public API. Radio also works
-without this optional data. For the original owned-only route see
-[Library radio](../backend/docs/radio-api.md).
+without this optional data.
 
 Clients request an exact recording and source, keep the current song and at
 most one pending successor in memory, and recheck the source before a

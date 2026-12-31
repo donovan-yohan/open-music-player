@@ -949,23 +949,18 @@ class _LibraryScreenState extends State<LibraryScreen> {
     }
   }
 
-  /// Plays the library from the tapped row, queueing the rows as they are
-  /// listed rather than the tapped track alone.
-  ///
-  /// The queue is the tracks currently loaded, in the order the current filter
-  /// and sort put them on screen, so what plays next is what the listener can
-  /// see coming. Rows loaded later by infinite scroll are deliberately not
-  /// appended to an already-playing queue: growing a queue underneath someone
-  /// is a surprise, and the end-of-queue continuation setting already covers
-  /// "keep going once this runs out".
+  /// Keep the visible list when a saved radio preference cannot run offline.
   Future<void> _playFrom(int index) async {
     if (index < 0 || index >= _tracks.length) return;
     final playback = context.read<PlaybackState>();
     final messenger = ScaffoldMessenger.of(context);
     try {
+      final radio = playback.canStartLibraryRadio;
       await playback.playQueue(
-        _tracks.map((track) => track.toPlaybackJson()).toList(),
-        startIndex: index,
+        (radio ? [_tracks[index]] : _tracks)
+            .map((track) => track.toPlaybackJson())
+            .toList(),
+        startIndex: radio ? 0 : index,
         context: const PlaybackContext(
           kind: PlaybackContextKind.library,
           label: 'Library',

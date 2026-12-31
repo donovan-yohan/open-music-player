@@ -7,7 +7,6 @@ import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart'
 import 'package:open_music_player/core/audio/playback_state.dart';
 import 'package:open_music_player/core/audio/queue_persistence.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
-import 'package:open_music_player/core/audio/similar_track_radio_continuation.dart';
 import 'package:open_music_player/core/engine/playback_engine.dart';
 import 'package:open_music_player/core/engine/timeline_clock.dart';
 import 'package:open_music_player/core/services/library_service.dart';
@@ -71,8 +70,8 @@ class CatalogPlaybackFixture {
     }
     if (o.path == '/catalog/releases') return page([album]);
     if (o.path == '/catalog/search') return page([song()]);
-    if (o.path == '/catalog/recommendations') {
-      return page([
+    if (o.path == '/radio/recommendations') {
+      return radioPage([
         song(id: nextId, source: nextCopy, title: 'Pulse'),
         song(id: lastId, source: lastCopy, title: 'Relay'),
         song(id: artistId, source: albumId, title: 'Echo')
@@ -96,7 +95,6 @@ class CatalogPlaybackFixture {
       signedAudioUrlService: SignedAudioUrlService(wire.api),
       continuationSource:
           LibraryShuffleContinuationSource(LibraryService(wire.api)),
-      radioContinuationSource: SimilarTrackRadioContinuationSource(wire.api),
       accountIdProvider: accountId == null ? null : () async => accountId,
       localResolver: remote ? null : _Downloads(),
       persistence: store,

@@ -715,8 +715,10 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
         await _waitStraight(() => p.f.plays.length == 2, seen);
         expect(radio!.radioRequests, hasLength(1));
         expect(radio.signingBatches, [
-          [91, 90]
+          [91]
         ]);
+        expect((state.recommendations!.rows!.single as OwnedPick).track.id, 90);
+        expect(state.queue.last.id, '91');
         expect(p.f.plays.last.source, Uri.parse('https://example.com/91.mp3'));
       } else if (mode == 'tail returned A') {
         await _waitStraight(

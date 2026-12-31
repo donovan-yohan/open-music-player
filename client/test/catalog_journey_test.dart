@@ -129,20 +129,39 @@ void main() {
           override: (o) => switch (o.path) {
                 '/playlists/14' =>
                   jsonReply(playlistDetail(tracks: [7, 8, if (saved) 16])),
-                '/catalog/recommendations' => page([
-                    {
-                      ...song(
-                          trackId: owned ? 16 : null,
-                          source: owned ? null : copyId),
-                      'reason': 'Shared artist'
-                    },
-                    song(
-                        id: nextId,
-                        source: null,
-                        trackId: 7,
-                        title: 'Already here'),
-                    song(id: lastId, source: lastCopy, title: 'Second'),
-                  ]),
+                '/radio/recommendations' => jsonReply({
+                    'algorithmVersion': 'context-radio-v3',
+                    'recommendations': [
+                      {
+                        'reason': 'same_artist',
+                        if (owned)
+                          'track': {
+                            'id': 16,
+                            'title': 'Signal',
+                            'durationMs': 35000
+                          }
+                        else
+                          'recording': {...song(), 'reason': 'Same artist'}
+                      },
+                      {
+                        'reason': 'similar_vibe',
+                        'track': {
+                          'id': 7,
+                          'title': 'Already here',
+                          'durationMs': 35000
+                        }
+                      },
+                      {
+                        'reason': 'related_song',
+                        'recording':
+                            song(id: lastId, source: lastCopy, title: 'Second')
+                      },
+                    ]
+                  }),
+                '/playlists/14/private-tracks' => jsonReply({
+                    'added': [if (saved = true) 16],
+                    'skipped': []
+                  }),
                 '/catalog/recordings/$songId/save' => jsonReply({
                     'trackId': 16,
                     'mbid': songId,
@@ -156,37 +175,58 @@ void main() {
       await mount(tester, f, playlist: true);
       try {
         expect(find.text('Song radio'), findsOneWidget);
-        expect(f.wire.requests, hasLength(1));
-        await tap(tester, find.text('Similar songs'));
+        expect(f.wire.requests, hasLength(2));
         if (!owned) await capture(tester, 'private-playlist');
-        expect(find.textContaining('Shared artist'), findsOneWidget);
+        expect(find.textContaining('Same artist'), findsOneWidget);
         expect(find.textContaining('Already here'), findsNothing);
-        expect(f.wire.requests.last.data,
-            {'mode': 'playlist', 'playlistId': 14, 'limit': 8});
+        expect(f.wire.requests.last.data, {
+          'context': 'playlist',
+          'sources': 'all',
+          'mode': 'playlist',
+          'playlistId': 14,
+          'limit': 5
+        });
         await tap(tester, find.byTooltip('Dismiss suggestion').last);
         expect(find.text('Second · Live'), findsNothing);
         expect(f.wire.requests, hasLength(2));
         await tap(tester, find.text('Refresh suggestions'));
         expect(f.wire.requests.last.data, {
+          'context': 'playlist',
+          'sources': 'all',
           'mode': 'playlist',
           'playlistId': 14,
-          'limit': 8,
-          'excludeMbids': [lastId, songId]
+          'limit': 5,
+          'excludeMbids': [lastId],
+          'variation': isA<int>()
         });
-        expect(find.text('Signal · Live'), findsNothing);
+        expect(find.text('Second · Live'), findsNothing);
         await tap(tester, find.text('Reset'));
+        expect(find.text('Second · Live'), findsOneWidget);
         expect(saved, isFalse);
         expect(f.player.queue, isEmpty);
-        await tap(tester,
-            find.byTooltip(owned ? 'Add to playlist' : 'Save and add').first);
-        final save =
-            f.wire.requests.where((r) => r.path.endsWith('/save')).single;
-        expect(save.method, 'POST');
-        expect(save.data, {
-          'playlistId': 14,
-          if (owned) 'trackId': 16 else 'sourceId': copyId
-        });
-        expect(f.wire.requests.last.path, '/playlists/14');
+        await tap(
+            tester,
+            owned
+                ? find.text('Add to playlist')
+                : find.byTooltip('Save and add').first);
+        final save = f.wire.requests
+            .where(
+                (r) => r.method == 'POST' && r.path != '/radio/recommendations')
+            .single;
+        expect(
+            save.path,
+            owned
+                ? '/playlists/14/private-tracks'
+                : '/catalog/recordings/$songId/save');
+        expect(
+            save.data,
+            owned
+                ? {
+                    'trackIds': [16]
+                  }
+                : {'playlistId': 14, 'sourceId': copyId});
+        expect(f.wire.requests.map((o) => o.path).toList().reversed.take(2),
+            ['/radio/recommendations', '/playlists/14']);
         expect(find.text('Track 16'), findsOneWidget);
         expect(f.player.queue, isEmpty);
       } finally {
@@ -204,12 +244,12 @@ void main() {
       await mount(tester, f, playlist: true);
       try {
         if (reason == 'retired') {
-          expect(find.text('Similar songs'), findsOneWidget);
+          expect(find.text('Recommended songs'), findsOneWidget);
           f.wire.storage.beginAuthIntent();
           await settleCatalog(tester);
         }
-        expect(find.text('Similar songs'), findsNothing);
-        expect(f.wire.requests, hasLength(1));
+        expect(find.text('Recommended songs'), findsNothing);
+        expect(f.wire.requests, hasLength(reason == 'retired' ? 2 : 1));
       } finally {
         await finish(tester, f);
       }
@@ -327,7 +367,8 @@ void main() {
           expect(f.catalog.isCurrent, isFalse);
           expect(f.wire.api.captureAuthSession().isCurrent, isTrue);
           // Discover reloads for the new session before the old reply arrives.
-          expect(f.wire.requests.skip(before).single.path, '/catalog/releases');
+          expect(f.wire.requests.skip(before).map((r) => r.path),
+              unorderedEquals(['/catalog/releases', '/me/discovery/picks']));
         }
         final atRelease = f.wire.requests.length;
         release.complete();
@@ -372,7 +413,7 @@ void main() {
               owner: !release.isCompleted || owned,
               tracks: [7, 8, if (release.isCompleted) 16]));
         }
-        if (o.path.endsWith('/recommendations')) return page([song()]);
+        if (o.path.endsWith('/recommendations')) return radioPage([song()]);
         if (o.path.endsWith('/save')) {
           await release.future;
           return jsonReply({
@@ -388,18 +429,18 @@ void main() {
       });
       await mount(tester, f, playlist: true);
       try {
-        await tap(tester, find.text('Similar songs'));
+        expect(find.text('Song similarity'), findsOneWidget);
         await tester.tap(find.byTooltip('Save and add'));
         await tester.idle();
         expect(
             f.wire.requests.last.data, {'sourceId': copyId, 'playlistId': 14});
-        await tap(tester, find.text('Similar songs'));
+        await tap(tester, find.text('Recommended songs'));
         expect(find.byTooltip('Save and add'), findsNothing);
         release.complete();
         await settleCatalog(tester);
         expect(f.wire.requests.map((r) => r.path), [
           '/playlists/14',
-          '/catalog/recommendations',
+          '/radio/recommendations',
           '/catalog/recordings/$songId/save',
           '/library',
           '/playlists/14'
@@ -548,7 +589,7 @@ void main() {
     final release = Completer<void>();
     final f = CatalogPlaybackFixture(override: (o) async {
       if (o.path == '/playlists/14') return jsonReply(playlistDetail());
-      if (o.path.endsWith('/recommendations')) return page([song()]);
+      if (o.path.endsWith('/recommendations')) return radioPage([song()]);
       if (o.path.endsWith('/save')) {
         await release.future;
         return jsonReply({
@@ -563,7 +604,7 @@ void main() {
     });
     await mount(tester, f, playlist: true);
     try {
-      await tap(tester, find.text('Similar songs'));
+      expect(find.text('Song similarity'), findsOneWidget);
       await tester.tap(find.byTooltip('Save and add'));
       await tester.pump(const Duration(milliseconds: 20));
       expect(f.wire.requests.last.path, '/catalog/recordings/$songId/save');
@@ -599,11 +640,13 @@ void main() {
         await tap(tester, action('Start discovery radio'));
         expect(
             f.wire.requests
-                .where((r) => r.path == '/catalog/recommendations')
+                .where((r) => r.path == '/radio/recommendations')
                 .single
                 .data,
             {
-              'mode': 'radio',
+              'context': 'song',
+              'sources': 'catalog',
+              'mode': 'playlist',
               'seedTrackIds': [7],
               'limit': 8
             });
@@ -625,7 +668,7 @@ void main() {
         expect(
             f.wire.requests
                 .where((o) => o.method == 'POST')
-                .every((o) => o.path == '/catalog/recommendations'),
+                .every((o) => o.path == '/radio/recommendations'),
             isTrue);
       } finally {
         await finish(tester, f);
@@ -640,7 +683,7 @@ void main() {
         override: (o) => switch (o.path) {
               '/playlists/14' =>
                 jsonReply(playlistDetail(tracks: [7, 8, if (added) 11])),
-              '/catalog/recommendations' => page([song()]),
+              '/radio/recommendations' => radioPage([song()]),
               '/catalog/recordings/$songId/sources' =>
                 copies(song(), [authorized(copyId), authorized(nextCopy)]),
               '/catalog/recordings/$songId/save' => jsonReply({
@@ -655,12 +698,12 @@ void main() {
             });
     await mount(tester, f, playlist: true);
     try {
-      await tap(tester, find.text('Similar songs'));
       await tap(tester, find.byTooltip('Sources'));
       await tap(tester, find.byTooltip('Save and add').last);
       expect(f.wire.requests.where((r) => r.path.endsWith('/save')).single.data,
           {'sourceId': nextCopy, 'playlistId': 14});
-      expect(f.wire.requests.last.path, '/playlists/14');
+      expect(f.wire.requests.map((o) => o.path).toList().reversed.take(2),
+          ['/radio/recommendations', '/playlists/14']);
       expect(find.text('Track 11'), findsOneWidget);
       expect(f.streamed, isEmpty);
     } finally {

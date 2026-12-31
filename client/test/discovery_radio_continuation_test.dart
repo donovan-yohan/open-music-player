@@ -103,7 +103,7 @@ void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
   test(
-      'only the final Library song seeds Discovery radio and returns paused at its end',
+      'the selected Library context seeds Discovery radio and returns paused at its end',
       () async {
     final store = QueuePersistenceStore(accountIdProvider: () async => 'A');
     final f = CatalogPlaybackFixture(remote: true, store: store);
@@ -120,14 +120,17 @@ void main() {
     final cue = p.snapshot.currentCueId;
     final session = p.snapshot.sessionId;
     f.advance(60001);
-    await pumpEventQueue();
+    await pumpEventQueue(times: 50);
     final radio =
-        f.wire.requests.where((o) => o.path == '/catalog/recommendations');
+        f.wire.requests.where((o) => o.path == '/radio/recommendations');
     expect(radio, hasLength(1));
     expect(radio.single.data, {
-      'mode': 'radio',
-      'seedTrackIds': [8],
-      'limit': 8
+      'context': 'library',
+      'variation': isA<int>(),
+      'sources': 'catalog',
+      'mode': 'playlist',
+      'seedTrackIds': [7],
+      'limit': 5
     });
     expect(p.currentItem?.id, 'catalog:$nextId');
     expect(p.isPlaying, isTrue);
@@ -146,9 +149,12 @@ void main() {
     await pumpEventQueue();
     expect(p.currentItem?.id, 'catalog:$artistId');
     expect(radio.last.data, {
-      'mode': 'radio',
-      'seedTrackIds': [8],
-      'limit': 8,
+      'context': 'library',
+      'variation': isA<int>(),
+      'sources': 'catalog',
+      'mode': 'playlist',
+      'seedTrackIds': [7],
+      'limit': 5,
       'excludeMbids': [nextId, lastId, artistId],
     });
     final last = catalogAudioForItem(p.currentItem)!;
@@ -166,13 +172,14 @@ void main() {
     expect(f.clock.isPlaying, isFalse);
     expect(f.wire.requests.map((o) => '${o.method} ${o.path}'), [
       'POST /playback/urls',
-      'POST /catalog/recommendations',
+      'POST /radio/recommendations',
       'GET /catalog/recordings/$nextId/stream',
+      'GET /catalog/recordings/$nextId/sources',
       'GET /catalog/recordings/$lastId/stream',
       'GET /catalog/recordings/$lastId/sources',
       'GET /catalog/recordings/$artistId/stream',
       'GET /catalog/recordings/$artistId/sources',
-      'POST /catalog/recommendations',
+      'POST /radio/recommendations',
     ]);
   });
 
@@ -188,7 +195,7 @@ void main() {
       } else {
         f.advance(60001);
       }
-      await pumpEventQueue();
+      await pumpEventQueue(times: 50);
       expect(p.currentItem?.id, 'catalog:$nextId');
       expect(f.streamed, [nextCopy, lastCopy]);
       expect(f.plays.last.scheme, 'soundq-catalog');
@@ -197,7 +204,10 @@ void main() {
       await p.pause();
       await pumpEventQueue();
       expect(
-          f.wire.requests.where((o) => o.path.endsWith('/sources')), isEmpty);
+          f.wire.requests
+              .where((o) => o.path.endsWith('/sources'))
+              .map((o) => o.path),
+          manual ? isEmpty : ['/catalog/recordings/$nextId/sources']);
       expect(f.plays, hasLength(starts));
       expect(p.currentItem?.id, 'catalog:$nextId');
       expect(p.isPlaying, isFalse);
@@ -218,7 +228,7 @@ void main() {
         }
 
         final f = CatalogPlaybackFixture(override: (o) async {
-          if (!atDecoder && o.path == '/catalog/recommendations') await hold();
+          if (!atDecoder && o.path == '/radio/recommendations') await hold();
           return null;
         });
         if (atDecoder) f.loadGate = hold;
@@ -299,8 +309,11 @@ void main() {
         expect(p.snapshot.continuationDisposition,
             isNot(ContinuationDisposition.waiting));
         expect(f.wire.requests.map((o) => o.path), [
-          '/catalog/recommendations',
-          if (atDecoder) '/catalog/recordings/$nextId/stream'
+          '/radio/recommendations',
+          if (atDecoder) ...[
+            '/catalog/recordings/$nextId/stream',
+            '/catalog/recordings/$nextId/sources'
+          ]
         ]);
         if (action == _Override.pause) {
           expect(p.position, p.duration);
@@ -351,11 +364,11 @@ void main() {
     test('$response cannot start playback or fall back after an earned end',
         () async {
       final f = CatalogPlaybackFixture(override: (o) {
-        if (o.path == '/catalog/recommendations') {
+        if (o.path == '/radio/recommendations') {
           return switch (response) {
-            'empty' => page([]),
+            'empty' => radioPage([]),
             'unavailable' => jsonReply({}, 503),
-            'already owned' => page([song(trackId: 7)]),
+            'already owned' => radioPage([song(trackId: 7)]),
             _ => null,
           };
         }
@@ -375,9 +388,9 @@ void main() {
       await p.playTrack(local(7));
       final cue = p.snapshot.currentCueId;
       f.advance(60001);
-      await pumpEventQueue();
+      await pumpEventQueue(times: 50);
       f.advance(1);
-      await pumpEventQueue();
+      await pumpEventQueue(times: 50);
       expect(p.snapshot.currentCueId, cue);
       expect(p.position, const Duration(seconds: 60));
       expect(p.currentItem?.id, '7');
@@ -387,15 +400,21 @@ void main() {
       expect(p.isPlaying, isFalse);
       expect(f.plays.where((u) => u.scheme == 'soundq-catalog'), isEmpty);
       expect(f.wire.requests.map((o) => o.path), [
-        '/catalog/recommendations',
+        '/radio/recommendations',
         if (response == 'excerpt' ||
             response == 'rejected' ||
             response == 'decoder') ...[
-          '/catalog/recordings/$nextId/stream',
-          '/catalog/recordings/$lastId/stream',
-          '/catalog/recordings/$artistId/stream',
+          for (final id in [nextId, lastId, artistId]) ...[
+            '/catalog/recordings/$id/stream',
+            if (response == 'decoder') '/catalog/recordings/$id/sources'
+          ],
+          '/radio/recommendations',
         ]
       ]);
+      if (f.wire.requests.length > 1) {
+        expect(f.wire.requests.last.data['excludeMbids'],
+            [nextId, lastId, artistId]);
+      }
     });
   }
 
@@ -508,7 +527,7 @@ void main() {
     await p.playTrack(local(7));
     final pending = p.playCatalogSong(await f.seed(), current: () => true);
     final requests =
-        f.wire.requests.where((o) => o.path == '/catalog/recommendations');
+        f.wire.requests.where((o) => o.path == '/radio/recommendations');
     try {
       await entered.future.timeout(const Duration(seconds: 2));
       f.advance(60001);
@@ -520,7 +539,7 @@ void main() {
       release.complete();
       expect(await pending, isFalse);
     }
-    await pumpEventQueue();
+    await pumpEventQueue(times: 50);
     expect(requests.single.data['seedTrackIds'], [7]);
     expect(f.streamed, [copyId, nextCopy, lastCopy]);
     expect(p.currentItem?.id, 'catalog:$nextId');
@@ -576,7 +595,7 @@ void main() {
     final p = _optIn(f);
     await p.playQueue([local(7), local(8)], startIndex: 1);
     f.advance(60001);
-    await pumpEventQueue();
+    await pumpEventQueue(times: 50);
     expect(p.currentItem?.id, 'catalog:$nextId');
     await p.leaveCatalog();
     expect(p.currentItem?.id, '8');
@@ -612,7 +631,7 @@ void main() {
           await p.startLibraryDiscoveryRadio(f.catalog, [8],
               current: () => true),
           isTrue);
-      await pumpEventQueue();
+      await pumpEventQueue(times: 50);
       expect(p.currentItem?.id, 'catalog:$nextId');
       expect(f.streamed, [nextCopy, lastCopy]);
       await p.leaveCatalog();
@@ -633,7 +652,7 @@ void main() {
         await _expectReplay(f, 8, offsetMs: seek == 'none' ? 0 : 11000);
       }
       expect(f.wire.requests.map((o) => o.path), [
-        '/catalog/recommendations',
+        '/radio/recommendations',
         '/catalog/recordings/$nextId/stream',
         '/catalog/recordings/$lastId/stream',
       ]);
@@ -653,7 +672,7 @@ void main() {
     });
     addTearDown(sub.cancel);
     f.advance(60001);
-    await pumpEventQueue();
+    await pumpEventQueue(times: 50);
     expect(p.endOfQueueMode, EndOfQueueMode.off);
     expect(f.streamed, [nextCopy]);
     expect(f.plays.where((u) => u.scheme == 'soundq-catalog'), isEmpty);
@@ -683,7 +702,7 @@ void main() {
       expect(f.clock.positionMs, 120000);
       await pumpEventQueue();
       final radio =
-          f.wire.requests.where((o) => o.path == '/catalog/recommendations');
+          f.wire.requests.where((o) => o.path == '/radio/recommendations');
       if (rejected) {
         expect(radio, isEmpty);
         expect(f.streamed, isEmpty);
@@ -754,7 +773,7 @@ void main() {
       } else {
         f.advance(60001);
       }
-      await pumpEventQueue();
+      await pumpEventQueue(times: 50);
       expect(f.streamed, [nextCopy, lastCopy]);
       expect(p.currentItem?.id, 'catalog:$nextId');
       f.advance(2401);
@@ -781,7 +800,7 @@ void main() {
     final p = _optIn(f);
     await p.playTrack(local(7));
     f.advance(60001);
-    await pumpEventQueue();
+    await pumpEventQueue(times: 50);
     final first = catalogAudioForItem(p.currentItem)!;
     final entered = Completer<void>(), release = Completer<void>();
     f.loadGate = () async {
@@ -1099,7 +1118,7 @@ void main() {
       () async {
     final entered = Completer<void>(), release = Completer<void>();
     final f = CatalogPlaybackFixture(override: (o) async {
-      if (o.path == '/catalog/recommendations') {
+      if (o.path == '/radio/recommendations') {
         entered.complete();
         await release.future;
       }
@@ -1132,7 +1151,7 @@ void main() {
     final p = _optIn(f);
     await p.playTrack(local(7));
     f.advance(60001);
-    await pumpEventQueue();
+    await pumpEventQueue(times: 50);
     expect(f.streamed, [nextCopy, lastCopy]);
     p.setDiscoveryRadioSource(null);
     p.setDiscoveryRadioSource(f.catalog);
@@ -1141,7 +1160,11 @@ void main() {
     expect(p.isPlaying, isTrue);
     f.advance(2401);
     await pumpEventQueue();
-    expect(f.wire.requests.where((o) => o.path.endsWith('/sources')), isEmpty);
+    expect(
+        f.wire.requests
+            .where((o) => o.path.endsWith('/sources'))
+            .map((o) => o.path),
+        ['/catalog/recordings/$nextId/sources']);
     expect(f.plays.where((u) => u.scheme == 'soundq-catalog'), hasLength(1));
     expect(p.currentItem?.id, '7');
     expect(p.isPlaying, isFalse);
@@ -1156,8 +1179,9 @@ void main() {
         if (o.path == '/catalog/search') {
           return page([song(id: lastId, source: lastCopy)]);
         }
-        if (o.path == '/catalog/recommendations' && action == 'exhaust') {
-          return page([
+        if (o.path == '/radio/recommendations' && action == 'exhaust') {
+          if (o.data['excludeMbids'] != null) return radioPage([]);
+          return radioPage([
             song(id: nextId, source: nextCopy),
             song(id: lastId, source: lastCopy),
           ]);
@@ -1177,7 +1201,7 @@ void main() {
       expect(source.id, lastCopy);
       await p.playTrack(local(7));
       f.advance(60001);
-      await pumpEventQueue();
+      await pumpEventQueue(times: 50);
       final first = catalogAudioForItem(p.currentItem)!;
       expect(first.song.mbid, nextId);
       expect(f.streamed, [nextCopy, lastCopy]);
@@ -1240,11 +1264,15 @@ void main() {
           f.streamed, [nextCopy, lastCopy, if (action == 'advance') albumId]);
       expect(
           f.wire.requests.where((o) => o.method == 'POST').map((o) => o.path), [
-        '/catalog/recommendations',
+        '/radio/recommendations',
         '/catalog/recordings/$lastId/reject',
+        // Advance prefetches. Exhaustion confirms there is no other playable page.
         if (action == 'advance' || action == 'exhaust')
-          '/catalog/recommendations',
+          '/radio/recommendations',
       ]);
+      if (action == 'exhaust') {
+        expect(f.wire.requests.last.data['excludeMbids'], [nextId, lastId]);
+      }
     });
   }
 
@@ -1300,7 +1328,7 @@ void main() {
     addTearDown(recorder.dispose);
     await p.playTrack(local(7));
     f.advance(60001);
-    await pumpEventQueue();
+    await pumpEventQueue(times: 50);
     expect(p.currentItem?.id, 'catalog:$nextId');
     f.advance(2401);
     await pumpEventQueue();

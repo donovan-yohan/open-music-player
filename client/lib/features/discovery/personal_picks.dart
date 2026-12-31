@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../core/api/api_client.dart';
 import '../../core/api/catalog_api.dart';
 import '../settings/listening_imports_screen.dart';
+import '../../core/discovery/takeout.dart';
 import 'catalog_rows.dart';
 
 /// A blank Discover visit owns both shelves, even when an absent catalog
@@ -95,6 +96,7 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
       return CatalogNotice('Could not load recommendations', retry: _load);
     }
     final setup = picks.status == PickStatus.noProfile;
+    if (!supportsTakeout && setup) return const SizedBox.shrink();
     final message = switch (picks.status) {
       PickStatus.noProfile =>
         'Tune recommendations with YouTube Music or Spotify.',
@@ -128,10 +130,11 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
               else
                 _heading(picks.songs.isEmpty ? 'Release radar' : 'For you'),
               Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
-                TextButton(
-                    onPressed: _manage,
-                    child: Text(
-                        setup ? 'Import preferences' : 'Manage preferences')),
+                if (supportsTakeout)
+                  TextButton(
+                      onPressed: _manage,
+                      child: Text(
+                          setup ? 'Import preferences' : 'Manage preferences')),
                 IconButton(
                     tooltip: 'Refresh recommendations',
                     onPressed: () {

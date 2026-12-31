@@ -84,14 +84,8 @@ void main() {
       } else {
         headers.set('content-type', 'application/json');
       }
-      final body = media
-          ? silence().toJS
-          : jsonEncode({
-              'sequence': 12,
-              'asOf': '2026-12-24T08:00:00Z',
-              'hasMore': false,
-              'results': [song()]
-            }).toJS;
+      final body =
+          media ? silence().toJS : jsonEncode(radioPageJson([song()])).toJS;
       return Future.value(web.Response(
               body, web.ResponseInit(headers: headers, status: 200)))
           .toJS;
@@ -113,11 +107,14 @@ void main() {
       expect((options.headers as web.Headers).get('authorization'),
           'Bearer catalog-fixture');
     }
+    expect(calls.first.$1.path, '/api/v1/radio/recommendations');
     expect(calls.first.$2.method, 'POST');
     expect(
         jsonDecode(utf8.decode((calls.first.$2.body! as JSUint8Array).toDart)),
         {
-          'mode': 'radio',
+          'context': 'song',
+          'sources': 'catalog',
+          'mode': 'playlist',
           'limit': 8,
           'seedTrackIds': [8]
         });

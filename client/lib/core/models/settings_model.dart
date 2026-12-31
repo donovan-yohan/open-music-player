@@ -38,12 +38,14 @@ enum EndOfQueueMode {
   off,
   shuffleLibrary,
   similarRadio,
+  contextRadio,
   discoveryRadio;
 
   String get displayName => switch (this) {
         EndOfQueueMode.off => 'Off',
         EndOfQueueMode.shuffleLibrary => 'Shuffle library',
         EndOfQueueMode.similarRadio => 'Similar tracks radio',
+        EndOfQueueMode.contextRadio => 'Library and available streams',
         EndOfQueueMode.discoveryRadio => 'Discovery radio',
       };
 
@@ -52,6 +54,8 @@ enum EndOfQueueMode {
         EndOfQueueMode.shuffleLibrary =>
           'Keep playing shuffled tracks from your library',
         EndOfQueueMode.similarRadio => 'Play similar tracks from your library',
+        EndOfQueueMode.contextRadio =>
+          'Play recommendations from your Library and authorized streams',
         EndOfQueueMode.discoveryRadio =>
           'Play similar songs beyond your Library',
       };
@@ -352,6 +356,7 @@ EndOfQueueMode _endOfQueueModeFromJson(Object? value) {
   final normalized = value.toString().trim().toLowerCase();
   return switch (normalized) {
     'shufflelibrary' || 'shuffle_library' => EndOfQueueMode.shuffleLibrary,
+    'contextradio' => EndOfQueueMode.contextRadio,
     'similarradio' => EndOfQueueMode.similarRadio,
     'discoveryradio' => EndOfQueueMode.discoveryRadio,
     _ => EndOfQueueMode.off,
