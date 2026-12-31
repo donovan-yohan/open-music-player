@@ -164,6 +164,7 @@ func (s *RadarService) readDaily(ctx context.Context, user uuid.UUID, now time.T
 		}
 		finished = true
 		if !failed {
+			page.JustPublished = true
 			return s.filterMembership(ctx, user, page, policy)
 		}
 		state.phase = "failed"

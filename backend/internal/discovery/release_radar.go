@@ -25,6 +25,7 @@ type RadarDate struct {
 	Precision string `json:"precision"`
 }
 type RadarSong struct {
+	DurationMS              int       `json:"-"` // Only available on the publishing read.
 	RecordingMbid           string    `json:"recordingMbid"`
 	Title                   string    `json:"title"`
 	Artist                  string    `json:"artist"`
@@ -72,6 +73,7 @@ type RadarCoverage struct {
 	DeviceLocalCoverage   string   `json:"deviceLocalCoverage"`
 }
 type RadarPage struct {
+	JustPublished       bool          `json:"-"` // Only available on the publishing read.
 	PolicyVersion       string        `json:"policyVersion"`
 	GeneratedAt         time.Time     `json:"generatedAt"`
 	CalendarZone        string        `json:"calendarZone"`
@@ -275,7 +277,7 @@ func (s *RadarService) collect(ctx context.Context, user uuid.UUID, now time.Tim
 			}
 			continue
 		}
-		song := RadarSong{RecordingMbid: id, Title: row.Title, Artist: row.Artist, CreditedSeedArtistMbids: credits, FirstRelease: date}
+		song := RadarSong{RecordingMbid: id, DurationMS: row.Duration, Title: row.Title, Artist: row.Artist, CreditedSeedArtistMbids: credits, FirstRelease: date}
 		// Optional search-result associations are metadata, never eligibility or
 		// audio authority. Do not enrich or substitute the edition's date.
 		if radarID(row.ReleaseGroupMBID) {

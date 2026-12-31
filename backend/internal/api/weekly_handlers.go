@@ -27,12 +27,13 @@ func (r *Router) withWeeklyAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 type WeeklyHandlers struct {
-	service *weekly.Service
-	now     func() time.Time
+	WarmPreset PresetWarm
+	service    *weekly.Service
+	now        func() time.Time
 }
 
 func NewWeeklyHandlers(store weekly.Store, catalog weekly.Catalog) *WeeklyHandlers {
-	return &WeeklyHandlers{weekly.NewService(store, catalog), time.Now}
+	return &WeeklyHandlers{service: weekly.NewService(store, catalog), now: time.Now}
 }
 func (h *WeeklyHandlers) actor(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 	w.Header().Set("Cache-Control", "private, no-store")
@@ -143,6 +144,9 @@ func (h *WeeklyHandlers) Weekly(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v, e := h.service.Read(r.Context(), u, h.now)
+	if e == nil && v.JustPublished && h.WarmPreset.Enqueue != nil {
+		h.WarmPreset.weekly(r.Context(), u, v.Items)
+	}
 	weeklyResult(w, v, e)
 }
 func (h *WeeklyHandlers) Preferences(w http.ResponseWriter, r *http.Request) {
