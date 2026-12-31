@@ -169,19 +169,21 @@ internal class MusicCatalog(private val api: SoundQApi) {
         MusicCatalogJson.restoration(reply, hidden)
     }
 
-    fun save(scope: AccountScope, song: CatalogEntry, playlist: PlaylistId?, dispatch: () -> Boolean,
+    fun save(scope: AccountScope, song: CatalogEntry, playlist: PlaylistId?, like: Boolean = false, dispatch: () -> Boolean,
         valid: () -> Boolean): CatalogSave {
+        require(!like || (playlist == null && song.trackId == null))
         val body = buildJsonObject {
             if (song.trackId != null) {
                 require(playlist != null); put("trackId", song.trackId.value)
             } else {
                 require(song.canSave); put("sourceId", requireNotNull(song.copy).sourceId)
+                if (like) put("like", true)
             }
             playlist?.let { put("playlistId", it.value) }
         }
         val reply = api.indexExchange(scope, "/catalog/recordings/${song.recording.value}/save", body,
             dispatch = dispatch, valid = valid)
-        return MusicCatalogJson.saved(reply, song, playlist)
+        return MusicCatalogJson.saved(reply, song, playlist, like)
     }
 
     fun owned(scope: AccountScope, id: TrackId, recording: RecordingMbid, valid: () -> Boolean): Track? =

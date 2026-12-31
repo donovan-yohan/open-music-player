@@ -106,10 +106,10 @@ class MusicCatalogTest {
         val track = catalogSong(ENTRY.replace(""""sourceId":"$COPY","canSave":true""", """"trackId":11,"canSave":false"""))
         for (bad in listOf(ack.replace("20", "19"), ack.replace(SONG, GROUP), ack.replace("11", "12"))) {
             f.server.enqueue(catalogJSON(bad))
-            assertThrows(SafeFailure::class.java) { api.music.save(scope, track, PlaylistId(20), { true }) { true } }
+            assertThrows(SafeFailure::class.java) { api.music.save(scope, track, PlaylistId(20), dispatch = { true }) { true } }
         }
         f.server.enqueue(catalogJSON(ack))
-        assertFalse(api.music.save(scope, track, PlaylistId(20), { true }) { true }.added)
+        assertFalse(api.music.save(scope, track, PlaylistId(20), dispatch = { true }) { true }.added)
         val requests = List(f.server.requestCount) { f.server.takeRequest() }
         assertEquals(4, requests.count { it.method == "POST" })
         assertTrue(requests.takeLast(4).all { it.body!!.utf8() == """{"trackId":11,"playlistId":20}""" })

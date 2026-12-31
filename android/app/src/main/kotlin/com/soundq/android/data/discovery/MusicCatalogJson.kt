@@ -131,10 +131,11 @@ internal object MusicCatalogJson {
             o.text("rejectionId") == hidden.rejectionId && !o.flag("rejected"))
     }
 
-    fun saved(o: JsonObject, song: CatalogEntry, playlist: PlaylistId?) = parse {
+    fun saved(o: JsonObject, song: CatalogEntry, playlist: PlaylistId?, like: Boolean) = parse {
         val track = requireNotNull(o.track())
         require(o.text("mbid") == song.recording.value && (song.trackId == null || song.trackId == track))
         require(o["playlistId"]?.number() == playlist?.value && (playlist != null || !o.flag("added")))
+        if (like) require(o.flag("liked"))
         CatalogSave(song.recording, track, o.flag("saved"), o.flag("added"))
     }
 }
