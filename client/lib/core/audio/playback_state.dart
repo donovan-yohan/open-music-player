@@ -156,14 +156,19 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   int? _originTrack;
   bool get isQueueRadioLoan => _catalog?.page != null;
   bool get allowsRadio => _queueController.session.continuationAllowed;
-  RecommendationPage? get recommendations {
+
+  CatalogApi? get _availableRadioSource {
     final api = _discoveryRadioSource;
-    if (api == null ||
-        !api.isCurrent ||
-        _endOfQueueMode.radioSources == null ||
-        !_queueController.session.continuationAllowed) {
-      return null;
-    }
+    return api != null && api.isCurrent && _endOfQueueMode.radioSources != null
+        ? api
+        : null;
+  }
+
+  bool get canStartLibraryRadio => _availableRadioSource != null;
+
+  RecommendationPage? get recommendations {
+    final api = _availableRadioSource;
+    if (api == null || !allowsRadio) return null;
     final bound = _catalog?.page ?? _playbackContext?.recommendations;
     if (bound != null) {
       if (!bound.current || !identical(api, bound.api)) return null;

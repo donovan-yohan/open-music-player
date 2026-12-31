@@ -1,4 +1,3 @@
-import '../../core/models/settings_model.dart';
 import '../../shared/widgets/app_snack_bar.dart';
 import '../../shared/widgets/adaptive_desktop_app_bar.dart';
 
@@ -950,17 +949,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
     }
   }
 
-  /// A radio start names one song. Other starts retain the visible order.
+  /// Keep the visible list when a saved radio preference cannot run offline.
   Future<void> _playFrom(int index) async {
     if (index < 0 || index >= _tracks.length) return;
     final playback = context.read<PlaybackState>();
     final messenger = ScaffoldMessenger.of(context);
     try {
-      final radio = const {
-        EndOfQueueMode.contextRadio,
-        EndOfQueueMode.discoveryRadio,
-        EndOfQueueMode.similarRadio
-      }.contains(playback.endOfQueueMode);
+      final radio = playback.canStartLibraryRadio;
       await playback.playQueue(
         (radio ? [_tracks[index]] : _tracks)
             .map((track) => track.toPlaybackJson())
