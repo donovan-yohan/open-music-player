@@ -20,10 +20,17 @@ type Download struct {
 
 func downloadTolerance(ms int) int { return min(ms/50, 2000) }
 
-// A recording and a provider listing must have overlapping acceptable lengths.
-// This cheap rejection cannot replace measuring the complete file.
-func CompatibleLengths(a, b int) bool {
-	return a > 0 && b > 0 && max(a, b)-min(a, b) <= downloadTolerance(a)+downloadTolerance(b)
+// CompatibleLengths rejects disjoint recording and listing intervals before a
+// transfer. A whole-second listing rounded up can be less than one second
+// longer than the audio. The recording tolerance itself does not change.
+func CompatibleLengths(recording, listing int, roundedUp bool) bool {
+	if recording <= 0 || listing <= 0 {
+		return false
+	}
+	if roundedUp && listing > recording && listing-recording < 1000+downloadTolerance(recording) {
+		return true
+	}
+	return max(recording, listing)-min(recording, listing) <= downloadTolerance(recording)+downloadTolerance(listing)
 }
 
 func (d Download) Matches(ms int) bool {

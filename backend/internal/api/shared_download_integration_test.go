@@ -207,10 +207,24 @@ func TestSharedDownloadDifferentUploadsWithIdenticalTags(t *testing.T) {
 
 func TestSharedDownloadUnsupportedRenditionsStayDistinct(t *testing.T) {
 	// Mono is a valid Discover import but is not a stereo Radio master.
+	checkUnsharedUploads(t, 36, "1")
+}
+
+func TestSharedDownloadLongUploadsStayDistinct(t *testing.T) {
+	// Over ten minutes is permitted by Discover, but rejected by Radio
+	// before a shared input is selected. Both originals must still survive.
+	checkUnsharedUploads(t, 601, "2")
+}
+
+func checkUnsharedUploads(t *testing.T, seconds int, channels string) {
+	t.Helper()
 	f, store, dir, _ := sharedDownloads(t)
+	for _, name := range []string{"info", "yt-dlp"} {
+		changeSharedFixture(t, dir, name, `"duration":36`, fmt.Sprintf(`"duration":%d`, seconds))
+	}
 	p := downloadProcessor(f, store)
 	ctx := t.Context()
-	first := generateAudioChannels(t, dir, "d=36:seed=7", "1")
+	first := generateAudioChannels(t, dir, fmt.Sprintf("d=%d:seed=7", seconds), channels)
 	a, err := manualDownload(ctx, p, f.account, sharedSource)
 	if err != nil {
 		t.Fatal(err)
@@ -220,20 +234,22 @@ func TestSharedDownloadUnsupportedRenditionsStayDistinct(t *testing.T) {
 	for _, name := range []string{"info", "yt-dlp"} {
 		changeSharedFixture(t, dir, name, "ABCDEFGHIJK", "ZYXWVUTSRQP")
 	}
-	second := generateAudioChannels(t, dir, "d=36:seed=11", "1")
+	second := generateAudioChannels(t, dir, fmt.Sprintf("d=%d:seed=11", seconds), channels)
 	b, err := manualDownload(ctx, p, f.other, other)
 	if err != nil || b == a {
-		t.Fatalf("different mono uploads collapsed: sameTrack=%t err=%v", a == b, err)
+		t.Fatalf("different unshared uploads collapsed: sameTrack=%t err=%v", a == b, err)
 	}
 	again, err := manualDownload(ctx, p, f.other, other)
 	if err != nil || again != b {
 		t.Fatalf("same exact rendition did not deduplicate: %v", err)
 	}
-	if d, err := p.AcquireRadio(ctx, other, 36000); !errors.Is(err, catalog.ErrInvalid) || d.Key != "" {
+	if d, err := p.AcquireRadio(ctx, other, seconds*1000); err == nil || d.Key != "" || (channels == "1" && !errors.Is(err, catalog.ErrInvalid)) {
 		t.Fatal("unsupported rendition became a Radio master")
 	}
 	f.count("song_downloads", 0)
 	f.count("user_library", 2)
+	f.count("user_library WHERE user_id=$1 AND track_id=$2", 1, f.account, a)
+	f.count("user_library WHERE user_id=$1 AND track_id=$2", 1, f.other, b)
 	f.count("tracks WHERE id=$1 AND storage_key=$2", 1, a, key)
 	f.count("tracks WHERE id=$1 AND source_file_hash=$2 AND file_size_bytes=$3", 1, b, fmt.Sprintf("sha256:%x", sha256.Sum256(second)), len(second))
 	if len(store.data) != 2 || store.deletes != 1 || !bytes.Equal(store.data[key], first) {
@@ -241,30 +257,81 @@ func TestSharedDownloadUnsupportedRenditionsStayDistinct(t *testing.T) {
 	}
 }
 
+func TestSharedDownloadDirectImportWithoutID(t *testing.T) {
+	f, store, dir, _ := sharedDownloads(t)
+	// Neither a Radio grant nor an upload ID is available. Both URLs deliver
+	// the same file initially; later the second link changes rendition.
+	changeSharedFixture(t, dir, "info", `"license":"cc-zero"`, `"license":"unknown"`)
+	changeSharedFixture(t, dir, "yt-dlp", `"id":"ABCDEFGHIJK",`, "")
+	p := downloadProcessor(f, store)
+	get := func(source string) int64 {
+		t.Helper()
+		id, err := manualDownload(t.Context(), p, f.account, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	const other = "https://www.youtube.com/watch?v=ZYXWVUTSRQP"
+	a, b := get(sharedSource), get(other)
+	changed := generateSharedAudio(t, dir, "d=36:seed=17")
+	c := get(other)
+	if a == b || b == c || a == c || c != get(other) {
+		t.Fatal("direct import did not retain each distinct input and rendition")
+	}
+	f.count("tracks WHERE id=$1 AND source_file_hash=$2", 1, c, fmt.Sprintf("sha256:%x", sha256.Sum256(changed)))
+	f.count("user_library WHERE user_id=$1", 3, f.account)
+	f.count("song_downloads", 0)
+}
+
+func TestSharedDownloadDisjointRoundedListing(t *testing.T) {
+	f, store, dir, _ := sharedDownloads(t)
+	changeSharedFixture(t, dir, "info", `"duration":36`, `"duration":21`)
+	// 19,608 + 392 = 20,000: the upper bound touches, but does not enter,
+	// the open interval for a 21-second listing.
+	d, err := downloadProcessor(f, store).AcquireRadio(t.Context(), sharedSource, 19608)
+	if !errors.Is(err, catalog.ErrChanged) || d.Key != "" {
+		t.Fatalf("disjoint lengths passed preflight: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "pulls")); !os.IsNotExist(err) {
+		t.Fatal("fetched a recording with disjoint lengths")
+	}
+}
+
 func TestSharedDownloadPreciseMediaDuration(t *testing.T) {
-	checkSharedDuration(t, true)
+	checkSharedDuration(t, 36, 35100, 35100, true)
 }
 
 func TestSharedDownloadRoundedMediaDuration(t *testing.T) {
-	checkSharedDuration(t, false)
+	checkSharedDuration(t, 36, 35100, 35100, false)
 }
 
-func checkSharedDuration(t *testing.T, precise bool) {
+func TestSharedDownloadShortRoundedListing(t *testing.T) {
+	// Measured audio is within both the recording tolerance and the
+	// rounding interval, even though the listing is a full second longer.
+	checkSharedDuration(t, 21, 20100, 20000, false)
+}
+
+func checkSharedDuration(t *testing.T, listing, measuredMS, recordingMS int, precise bool) {
 	t.Helper()
 	for _, start := range []string{"radio", "discover"} {
 		t.Run(start, func(t *testing.T) {
 			f, store, dir, _ := sharedDownloads(t)
-			if precise {
-				changeSharedFixture(t, dir, "info", "/fixture\"", "/fixture?dur=35.100\"")
+			for _, name := range []string{"info", "yt-dlp"} {
+				changeSharedFixture(t, dir, name, `"duration":36`, fmt.Sprintf(`"duration":%d`, listing))
 			}
-			audio := generateSharedAudio(t, dir, "d=35.1:seed=7")
+			seconds := float64(measuredMS) / 1000
+			if precise {
+				changeSharedFixture(t, dir, "info", "/fixture\"", fmt.Sprintf("/fixture?dur=%.3f\"", seconds))
+			}
+			audio := generateSharedAudio(t, dir, fmt.Sprintf("d=%.3f:seed=7", seconds))
 			p := downloadProcessor(f, store)
 			ctx := t.Context()
-			wantedMS := 35100
+			wantedMS := measuredMS
 			radio := func() {
 				t.Helper()
-				d, err := p.AcquireRadio(ctx, sharedSource, 35100)
-				if err != nil || !d.Matches(35100) {
+				d, err := p.AcquireRadio(ctx, sharedSource, recordingMS)
+				if err != nil || !d.Matches(recordingMS) {
 					t.Fatalf("Radio rejected the matching recording: %v", err)
 				}
 				if !precise {

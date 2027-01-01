@@ -1123,7 +1123,7 @@ func WithDownloadStorage(key, digest string, size int64) TrackOption {
 	}
 }
 
-// WithUnsharedUpload identifies a checked Discover import without issuing
+// WithUnsharedUpload identifies a direct Discover import without issuing
 // a Radio receipt. Its stored digest distinguishes different renditions.
 func WithUnsharedUpload(upload uuid.UUID) TrackOption {
 	return func(t *Track) { t.unsharedUpload = upload }

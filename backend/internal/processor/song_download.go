@@ -75,13 +75,12 @@ type downloadClaim struct {
 
 func (p *Processor) acquireSelected(ctx context.Context, job *download.DownloadJob, m *TrackMetadata, source *preview.DownloadSource, requiredMS int) error {
 	advertisedMS := int(floatValue(source.Metadata(), "duration") * 1000)
-	roundedMatch := source.RoundedDuration() && requiredMS < advertisedMS && advertisedMS-requiredMS < 1000
-	if requiredMS != 0 && !roundedMatch && !catalog.CompatibleLengths(requiredMS, advertisedMS) {
+	if requiredMS != 0 && !catalog.CompatibleLengths(requiredMS, advertisedMS, source.RoundedDuration()) {
 		return catalog.ErrChanged
 	}
 	// Identity is the provider's exact upload, not the mutable permalink,
 	// title, fingerprint, user or recording that led to it.
-	upload := uuid.NewSHA1(uuid.NameSpaceURL, []byte("soundq:download:v1:"+job.SourceType+":"+source.UploadID()))
+	upload := providerUpload(job.SourceType, source.UploadID())
 	d, writer, err := p.trackRepo.ClaimDownload(ctx, upload)
 	if err != nil {
 		return fmt.Errorf("claim full download: %w", err)
@@ -106,12 +105,21 @@ func (p *Processor) acquireSelected(ctx context.Context, job *download.DownloadJ
 		}
 	}()
 	_, err = p.transfer(ctx, job, m, claim)
-	if err == nil && m.shared.Key == "" {
-		// This rendition cannot be offered through Radio. Discover still
-		// knows exactly which upload was selected, not just its tags.
-		m.unsharedUpload = upload
-	}
 	return err
+}
+
+func providerUpload(provider, id string) uuid.UUID {
+	return uuid.NewSHA1(uuid.NameSpaceURL, []byte("soundq:download:v1:"+provider+":"+id))
+}
+
+// Every explicit network import needs a rendition identity, even when the
+// recording was ineligible for Radio before selection. With no provider ID,
+// reuse only the exact input and digest. Neither grants shared playback.
+func (m *TrackMetadata) importIdentity() uuid.UUID {
+	if id := stringValue(m.Raw, "id"); id != "" {
+		return providerUpload(m.SourceType, id)
+	}
+	return uuid.NewSHA1(uuid.NameSpaceURL, []byte("soundq:import-url:v1:"+m.SourceType+":"+m.SourceURL))
 }
 
 func (p *Processor) abandonDownload(ctx context.Context, key string, attempted, acknowledged bool) {

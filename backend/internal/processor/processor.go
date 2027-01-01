@@ -295,7 +295,7 @@ type TrackMetadata struct {
 	publicLyricProof *providerLyricProof // set only from the successful yt-dlp info file
 	shared           catalog.Download    // managed by the shared sweeper, never a private discard
 	pendingImport    bool                // publish this first write with its track
-	unsharedUpload   uuid.UUID           // exact selection, unsupported for Radio
+	importUpload     uuid.UUID           // rendition identity only; a shared receipt takes precedence
 }
 
 func (p *Processor) downloadAndStore(ctx context.Context, job *download.DownloadJob) (*TrackMetadata, error) {
@@ -667,6 +667,7 @@ func collectYTDLPOutput(ctx context.Context, dir string, metadata *TrackMetadata
 		return "", "", err
 	}
 	populateMetadataFromInfo(filepath.Join(dir, "audio.info.json"), metadata)
+	metadata.importUpload = metadata.importIdentity()
 	// The encoder output is explicitly MP3, including in images without mime.types.
 	return path, "audio/mpeg", nil
 }
@@ -903,8 +904,8 @@ func (p *Processor) createTrack(ctx context.Context, job *download.DownloadJob, 
 		opts = append(opts, db.WithPendingImport(metadata.shared))
 	} else if metadata.shared.Key != "" {
 		opts = append(opts, db.WithSharedDownload())
-	} else if metadata.unsharedUpload != uuid.Nil {
-		opts = append(opts, db.WithUnsharedUpload(metadata.unsharedUpload))
+	} else if metadata.importUpload != uuid.Nil {
+		opts = append(opts, db.WithUnsharedUpload(metadata.importUpload))
 	}
 	if evidence, ok := metadata.committedLyricEvidence(); ok {
 		opts = append(opts, db.WithPublicYouTubeLyricSource(evidence))
