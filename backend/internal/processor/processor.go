@@ -191,8 +191,12 @@ func (p *Processor) Process(ctx context.Context, job *download.DownloadJob, prog
 	log.Printf("Processing job %s: creating track record", job.ID)
 	job.Status = download.StatusProcessing
 	track, isNew, err := p.createTrack(ctx, job, metadata)
-	if metadata.shared.Key == "" && (errors.Is(err, db.ErrImportReplayMismatch) ||
-		(err == nil && !isNew && track.StorageKey.String != metadata.StorageKey)) {
+	unused := err == nil && !isNew && track.StorageKey.String != metadata.StorageKey
+	if metadata.pendingImport && (err != nil || unused) {
+		// A retry may have already committed without a shared download.
+		// Quarantine only this attempt; never a cache hit or a committed PUT.
+		p.abandonDownload(ctx, metadata.shared.Key, true, true)
+	} else if metadata.shared.Key == "" && (errors.Is(err, db.ErrImportReplayMismatch) || unused) {
 		// A distinct key is exclusively owned by this attempt and was not
 		// adopted. A replay refusal precedes writes; never delete on an uncertain ACK.
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discardDownloadTimeout)
@@ -202,9 +206,6 @@ func (p *Processor) Process(ctx context.Context, job *download.DownloadJob, prog
 		cancel()
 	}
 	if err != nil {
-		if metadata.pendingImport {
-			p.abandonDownload(ctx, metadata.shared.Key, true, true)
-		}
 		return fmt.Errorf("track creation failed: %w", err)
 	}
 	if !isNew && !hasCompleteAudioQuality(track) {
@@ -298,7 +299,7 @@ type TrackMetadata struct {
 	publicLyricProof *providerLyricProof // set only from the successful yt-dlp info file
 	shared           catalog.Download    // managed by the shared sweeper, never a private discard
 	pendingImport    bool                // publish this first write with its track
-	importUpload     uuid.UUID           // rendition identity only; a shared receipt takes precedence
+	importUpload     uuid.UUID           // provider upload for job replay, not playback authority
 }
 
 func (p *Processor) downloadAndStore(ctx context.Context, job *download.DownloadJob) (*TrackMetadata, error) {
@@ -907,8 +908,9 @@ func (p *Processor) createTrack(ctx context.Context, job *download.DownloadJob, 
 		opts = append(opts, db.WithPendingImport(metadata.shared))
 	} else if metadata.shared.Key != "" {
 		opts = append(opts, db.WithSharedDownload())
-	} else if metadata.importUpload != uuid.Nil {
-		opts = append(opts, db.WithUnsharedUpload(metadata.importUpload, job))
+	}
+	if metadata.importUpload != uuid.Nil {
+		opts = append(opts, db.WithDownloadImport(metadata.importUpload, job))
 	}
 	if evidence, ok := metadata.committedLyricEvidence(); ok {
 		opts = append(opts, db.WithPublicYouTubeLyricSource(evidence))

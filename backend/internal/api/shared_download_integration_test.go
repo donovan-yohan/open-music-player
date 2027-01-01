@@ -391,6 +391,113 @@ func TestSharedDownloadDirectImportWithoutID(t *testing.T) {
 	f.count("song_downloads", 0)
 }
 
+func TestSharedDownloadReplayAfterMono(t *testing.T) {
+	for _, who := range []string{"original", "foreign"} {
+		t.Run(who, func(t *testing.T) {
+			f, store, dir, _ := sharedDownloads(t)
+			ctx := t.Context()
+			mono := generateAudioChannels(t, dir, "d=36:seed=11", "1")
+			job := download.DownloadJob{ID: uuid.NewString(), UserID: f.account.String(), URL: sharedSource, SourceType: "youtube"}
+			process := func() error {
+				return downloadProcessor(f, store).Process(ctx, &job, func(int) {})
+			}
+			if err := process(); err != nil || job.TrackID == nil {
+				t.Fatalf("first mono import: %v", err)
+			}
+			first := *job.TrackID
+			key := checkSharedObject(t, store, dir, mono)
+			f.count("song_downloads", 0)
+
+			// The worker lost its completion ACK. The provider now serves
+			// stereo, eligible for a shared PUT under the same upload ID.
+			generateSharedAudio(t, dir, "d=36:seed=17")
+			job.TrackID, job.Status = nil, download.StatusQueued
+			job.RetryCount++
+			if who == "foreign" {
+				job.UserID = f.other.String()
+				if err := process(); !errors.Is(err, db.ErrImportReplayMismatch) || job.TrackID != nil {
+					t.Fatalf("replayed as another listener: %v", err)
+				}
+			} else if err := process(); err != nil || job.TrackID == nil || *job.TrackID != first {
+				t.Fatalf("retry did not preserve the original mono track: %v", err)
+			}
+			f.count("tracks", 1)
+			f.count("user_library", 1)
+			f.count("user_library WHERE user_id=$1 AND track_id=$2", 1, f.account, first)
+			f.count("song_downloads WHERE put_pending OR upload_id IS NOT NULL", 0)
+			f.mustExec(`UPDATE song_downloads SET hold_until=now()-interval '1 second'`)
+			if err := sharedRadio(f, store).Sweep(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if len(store.data) != 1 || !bytes.Equal(store.data[key], mono) || store.puts != 2 || store.deletes != 1 {
+				t.Fatal("did not collect only the losing stereo attempt")
+			}
+		})
+	}
+}
+
+func TestSharedDownloadReplayAcrossEligibility(t *testing.T) {
+	const allowed, denied = `"license":"cc-zero"`, `"license":"unknown"`
+	for _, path := range []string{"gained", "lost", "cached", "cached-first"} {
+		t.Run(path, func(t *testing.T) {
+			f, store, dir, _ := sharedDownloads(t)
+			ctx := t.Context()
+			prime := func() {
+				t.Helper()
+				if _, err := manualDownload(ctx, downloadProcessor(f, store), f.other, sharedSource); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch path {
+			case "gained", "cached":
+				changeSharedFixture(t, dir, "info", allowed, denied)
+			case "cached-first":
+				prime()
+			}
+			job := download.DownloadJob{ID: uuid.NewString(), UserID: f.account.String(), URL: sharedSource, SourceType: "youtube"}
+			run := func() int64 {
+				t.Helper()
+				if err := downloadProcessor(f, store).Process(ctx, &job, func(int) {}); err != nil || job.TrackID == nil {
+					t.Fatalf("job did not finish: %v", err)
+				}
+				return *job.TrackID
+			}
+			first := run()
+			if path == "lost" || path == "cached-first" {
+				changeSharedFixture(t, dir, "info", allowed, denied)
+			} else {
+				changeSharedFixture(t, dir, "info", denied, allowed)
+			}
+			if path == "cached" {
+				prime()
+			}
+			job.Status, job.TrackID = download.StatusQueued, nil
+			job.RetryCount++
+			if got := run(); got != first {
+				t.Fatalf("same job changed track from %d to %d after eligibility changed", first, got)
+			}
+			f.count("user_library WHERE user_id=$1", 1, f.account)
+			f.count("download_import_receipts WHERE job_id=$1 AND track_id=$2", 1, job.ID, first)
+			f.count("song_downloads WHERE put_pending", 0)
+			f.count("catalog_grants", 0)
+			// A fresh shared PUT that lost to the earlier result is
+			// sweepable. A cache hit still belongs to the other listener.
+			f.mustExec(`UPDATE song_downloads SET hold_until=now()-interval '1 second'`)
+			if err := sharedRadio(f, store).Sweep(ctx); err != nil {
+				t.Fatal(err)
+			}
+			want := 1
+			if path == "cached" {
+				want++
+			}
+			f.count("tracks", want)
+			if len(store.data) != want || store.puts-store.deletes != want {
+				t.Fatal("a replay leaked an attempt or removed retained audio")
+			}
+		})
+	}
+}
+
 func TestSharedDownloadUnsharedReplayScope(t *testing.T) {
 	f, store, dir, _ := sharedDownloads(t)
 	changeSharedFixture(t, dir, "info", `"license":"cc-zero"`, `"license":"unknown"`)
@@ -435,7 +542,7 @@ func TestSharedDownloadUnsharedReplayScope(t *testing.T) {
 	if err := process(&job); !errors.Is(err, db.ErrImportReplayMismatch) || job.TrackID != nil {
 		t.Fatalf("changed provider upload was not refused: %v", err)
 	}
-	f.count("unshared_import_receipts WHERE track_id=$1 AND user_id=$2", 2, first, f.account)
+	f.count("download_import_receipts WHERE track_id=$1 AND user_id=$2", 2, first, f.account)
 	f.count("user_library", 2)
 	f.count("user_library WHERE user_id=$1", 0, f.other)
 	f.count("song_downloads", 0)
@@ -443,8 +550,8 @@ func TestSharedDownloadUnsharedReplayScope(t *testing.T) {
 		t.Fatal("replay leaked an object")
 	}
 	f.mustExec(`DELETE FROM tracks WHERE id=$1`, first)
-	f.count("unshared_import_receipts WHERE track_id=$1", 0, first)
-	f.count("unshared_import_receipts WHERE track_id=$1", 1, other)
+	f.count("download_import_receipts WHERE track_id=$1", 0, first)
+	f.count("download_import_receipts WHERE track_id=$1", 1, other)
 }
 
 func TestSharedDownloadDisjointRoundedListing(t *testing.T) {

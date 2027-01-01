@@ -380,14 +380,14 @@ func (db *DB) Migrate() error {
 	-- Track commit precedes Library attachment and job completion. Direct
 	-- queue jobs need not have a download_jobs row. This is a replay fence,
 	-- not a playback grant or a second job lifecycle.
-	CREATE TABLE IF NOT EXISTS unshared_import_receipts (
+	CREATE TABLE IF NOT EXISTS download_import_receipts (
 		job_id UUID PRIMARY KEY,
 		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 		track_id BIGINT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
 		binding BYTEA NOT NULL CHECK (octet_length(binding) = 32)
 	);
-	CREATE INDEX IF NOT EXISTS idx_unshared_import_user ON unshared_import_receipts(user_id);
-	CREATE INDEX IF NOT EXISTS idx_unshared_import_track ON unshared_import_receipts(track_id);
+	CREATE INDEX IF NOT EXISTS idx_download_import_user ON download_import_receipts(user_id);
+	CREATE INDEX IF NOT EXISTS idx_download_import_track ON download_import_receipts(track_id);
 
 	CREATE TABLE IF NOT EXISTS download_jobs (
 		id UUID PRIMARY KEY,

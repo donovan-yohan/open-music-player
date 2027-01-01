@@ -75,7 +75,7 @@ type Track struct {
 
 	sharedDownload bool // take the acquisition fence before creating this track
 	pendingImport  *catalog.Download
-	unsharedImport *unsharedImport
+	importJob      *downloadImport
 }
 
 type Artist struct {
@@ -846,18 +846,22 @@ func (r *TrackRepository) CreateOrGet(ctx context.Context, track *Track) (*Track
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Provider eligibility can change between attempts. Resolve the job
+	// before either a new shared binding or an unshared rendition lock.
+	if imp := track.importJob; imp != nil {
+		if original, err := imp.replay(ctx, tx); err != nil || original != nil {
+			return original, false, err
+		}
+	}
 	var legacyHashes []string
 	if track.sharedDownload {
 		if err := bindDownload(ctx, tx, track); err != nil {
 			return nil, false, err
 		}
-	} else if imp := track.unsharedImport; imp != nil {
-		if original, err := imp.replay(ctx, tx); err != nil || original != nil {
-			return original, false, err
-		}
+	} else if imp := track.importJob; imp != nil {
 		// No cache receipt: deduplicate only the same provider upload and
 		// exact rendition. A fresh transfer can legitimately use a new key.
-		track.IdentityHash = imp.identity(track.StoredSourceSHA256)
+		track.IdentityHash = imp.renditionIdentity(track.StoredSourceSHA256)
 	} else {
 		// A metadata match cannot stand in for a verified upload, including
 		// through promotion of a pre-versioning identity.
@@ -879,7 +883,7 @@ func (r *TrackRepository) CreateOrGet(ctx context.Context, track *Track) (*Track
 		if track.sharedDownload && (existing.StorageKey != track.StorageKey || existing.FileSizeBytes != track.FileSizeBytes || existing.StoredSourceSHA256 != track.StoredSourceSHA256) {
 			return nil, false, errors.New("shared upload does not match stored track")
 		}
-		if err := track.unsharedImport.record(ctx, tx, existing); err != nil {
+		if err := track.importJob.record(ctx, tx, existing); err != nil {
 			return nil, false, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -949,14 +953,14 @@ func (r *TrackRepository) CreateOrGet(ctx context.Context, track *Track) (*Track
 	}
 
 	if err := createTrack(ctx, tx, track); err != nil {
-		if !track.sharedDownload && track.unsharedImport == nil && errors.Is(err, ErrDuplicateTrack) {
+		if !track.sharedDownload && track.importJob == nil && errors.Is(err, ErrDuplicateTrack) {
 			_ = tx.Rollback()
 			existing, getErr := r.GetByIdentityHash(ctx, track.IdentityHash)
 			return existing, false, getErr
 		}
 		return nil, false, err
 	}
-	if err := track.unsharedImport.record(ctx, tx, track); err != nil {
+	if err := track.importJob.record(ctx, tx, track); err != nil {
 		return nil, false, err
 	}
 	if err := tx.Commit(); err != nil {

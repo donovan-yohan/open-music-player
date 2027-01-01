@@ -184,9 +184,11 @@ func bindDownload(ctx context.Context, tx *sql.Tx, track *Track) error {
 	if err != nil {
 		return fmt.Errorf("bind download to track: %w", err)
 	}
-	track.IdentityHash = "download:" + upload.String()
+	track.IdentityHash = sharedIdentity(upload)
 	return nil
 }
+
+func sharedIdentity(upload uuid.UUID) string { return "download:" + upload.String() }
 
 // Releasing a Radio grant is not authority to delete its download. An ordinary
 // import can own the same object, and a Keep can commit while the sweep waits.

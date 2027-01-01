@@ -104,6 +104,7 @@ func (p *Processor) acquireSelected(ctx context.Context, job *download.DownloadJ
 			m.publicLyricProof = checkedYouTubeFacts(m.SourceURL, m.SourceType, m.Raw)
 			m.AudioQuality.streamDurationMS = d.LyricStreamMS
 		}
+		m.importUpload = upload
 		m.shared = d
 		return nil
 	}
