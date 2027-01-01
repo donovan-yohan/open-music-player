@@ -1882,12 +1882,15 @@ void main() {
 
   test('starvation hold releases when any active voice becomes ready',
       () async {
-    resolver.delayByClip['a'] = const Duration(milliseconds: 80);
+    final ready = Completer<void>();
+    addTearDown(() {
+      if (!ready.isCompleted) ready.complete();
+    });
+    resolver.gatedResolutions['a'] = ready.future;
     unawaited(pool.loadMix(_model(['a'])));
-    await Future<void>.delayed(const Duration(milliseconds: 40));
-    expect(clock.isBufferingHeld, isTrue);
-    await Future<void>.delayed(const Duration(milliseconds: 240));
-    expect(clock.isBufferingHeld, isFalse);
+    await _waitUntil(() => clock.isBufferingHeld);
+    ready.complete();
+    await _waitUntil(() => !clock.isBufferingHeld);
   });
 
   test('decoder exhaustion drops the lowest-gain active voice fallback',
