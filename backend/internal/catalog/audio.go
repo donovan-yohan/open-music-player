@@ -7,7 +7,6 @@ import (
 	"io"
 	"time"
 
-	"github.com/openmusicplayer/backend/internal/preview"
 	"github.com/openmusicplayer/backend/internal/storage"
 )
 
@@ -30,16 +29,18 @@ func Inspect(data []byte, expected string) (rate, frames int, err error) {
 	if len(data) < 1 || len(data) > MaxSongBytes || fmt.Sprintf("sha256:%x", sha256.Sum256(data)) != expected {
 		return 0, 0, ErrChanged
 	}
-	for _, rate := range []int{48000, 44100} {
-		if frames := preview.FullSongFrames(data, rate); frames > 0 {
-			return rate, frames, nil
-		}
-	}
-	return 0, 0, ErrInvalid
+	return songExtent(data)
 }
 
 func (a Audio) Read(ctx context.Context, s AudioStore) ([]byte, error) {
-	if !storage.IsCatalogKey(a.Key) || a.Size < 1 || a.Size > MaxSongBytes || !time.Now().Before(a.Expires) {
+	if !time.Now().Before(a.Expires) {
+		return nil, ErrNotFound
+	}
+	return a.readFile(ctx, s)
+}
+
+func (a Audio) readFile(ctx context.Context, s AudioStore) ([]byte, error) {
+	if (!storage.IsCatalogKey(a.Key) && !downloadMP3(a.Key)) || a.Size < 1 || a.Size > MaxSongBytes {
 		return nil, ErrNotFound
 	}
 	obj, info, err := s.GetObject(ctx, a.Key)
@@ -57,7 +58,11 @@ func (a Audio) Read(ctx context.Context, s AudioStore) ([]byte, error) {
 	if err != io.ErrUnexpectedEOF || int64(n) != a.Size || ctx.Err() != nil {
 		return nil, ErrUnavailable
 	}
-	rate, frames, err := Inspect(data[:n], a.SHA256)
+	inspect := Inspect
+	if downloadMP3(a.Key) {
+		inspect = InspectDownload
+	}
+	rate, frames, err := inspect(data[:n], a.SHA256)
 	if err != nil || rate != a.Rate || frames != a.Frames {
 		return nil, ErrChanged
 	}

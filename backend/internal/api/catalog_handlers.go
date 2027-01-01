@@ -35,6 +35,7 @@ type CatalogOptions struct {
 	PeerSearch             func(context.Context, catalog.Record) ([]slskd.Listing, bool, error)
 	TasteOnline            *discovery.TasteService
 	Objects                catalog.AudioStore
+	AnalyzeKeptSong        func(int64, catalog.Audio)
 	Lookup                 func(context.Context, catalog.Record) ([]catalog.Source, bool)
 	Offers                 func(context.Context, string, string) ([]ReleaseOffer, bool, error)
 	Location               *time.Location

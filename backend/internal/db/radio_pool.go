@@ -18,6 +18,10 @@ import (
 	"github.com/openmusicplayer/backend/internal/storage"
 )
 
+// RadioAcquirer returns a verified full download. Provider selection, grants
+// and personal retention are separate from acquiring the shared object.
+type RadioAcquirer func(context.Context, string, int) (catalog.Download, error)
+
 // Queue state lives in Postgres. Waking a worker is just a latency hint:
 // restarts, dropped signals and two listeners racing for a song are normal.
 type RadioPool struct {
@@ -25,7 +29,7 @@ type RadioPool struct {
 	index   *metadataindex.Index
 	store   RadioStore
 	lookup  func(context.Context, catalog.Record) ([]catalog.Source, bool)
-	capture func(context.Context, string) ([]byte, error)
+	acquire RadioAcquirer
 	notify  chan struct{}
 }
 
@@ -35,8 +39,8 @@ type RadioStore interface {
 	DeleteObject(context.Context, string) error
 }
 
-func NewRadioPool(d *DB, index *metadataindex.Index, s RadioStore, lookup func(context.Context, catalog.Record) ([]catalog.Source, bool), capture func(context.Context, string) ([]byte, error)) *RadioPool {
-	return &RadioPool{db: d, index: index, store: s, lookup: lookup, capture: capture, notify: make(chan struct{}, 3)}
+func NewRadioPool(d *DB, index *metadataindex.Index, s RadioStore, lookup func(context.Context, catalog.Record) ([]catalog.Source, bool), acquire RadioAcquirer) *RadioPool {
+	return &RadioPool{db: d, index: index, store: s, lookup: lookup, acquire: acquire, notify: make(chan struct{}, 3)}
 }
 
 func (p *RadioPool) wake() {
@@ -174,7 +178,7 @@ func radioUploads(mbid string, choices []catalog.Source) []catalog.Source {
 }
 
 func (p *RadioPool) resolve(ctx context.Context, job radioJob) error {
-	if !radioFacts(job.song) || p.capture == nil || p.lookup == nil {
+	if !radioFacts(job.song) || p.acquire == nil || p.lookup == nil {
 		return catalog.ErrUnavailable
 	}
 	find, done := context.WithTimeout(ctx, 9*time.Second)
@@ -198,11 +202,13 @@ func (p *RadioPool) resolve(ctx context.Context, job radioJob) error {
 			return err
 		}
 		attempted++
-		data, err := p.capture(ctx, link.URL)
-		if err != nil {
+		d, err := p.acquire(ctx, link.URL, job.song.DurationMS)
+		if err != nil || !storage.IsDownloadSourceKey(d.Key) || !d.Matches(job.song.DurationMS) {
 			continue
 		}
-		err = p.storeSong(ctx, job, origin, link.SourceID, data)
+		a := catalog.Audio{RecordingID: job.song.MBID, SourceID: job.source, CanSave: true, Expires: origin.until,
+			Key: d.Key, SHA256: d.SHA256, Size: d.Size, Rate: d.Rate, Frames: d.Frames}
+		err = p.publishSong(ctx, job, origin, link.SourceID, a)
 		if !errors.Is(err, catalog.ErrInvalid) {
 			return err
 		}
@@ -210,9 +216,9 @@ func (p *RadioPool) resolve(ctx context.Context, job radioJob) error {
 	return catalog.ErrNotFound
 }
 
-// Keep the exact same object on Save. Data is never exposed until the complete
-// frame extent, duration, size and digest have survived an object-store read.
-func (p *RadioPool) storeSong(ctx context.Context, job radioJob, origin radioOrigin, providerSource string, data []byte) error {
+// Only explicitly attached local files come in as bytes. Network sources
+// already have a verified object; never PUT a copy for a Radio grant.
+func (p *RadioPool) storeLocalSong(ctx context.Context, job radioJob, origin radioOrigin, data []byte) error {
 	if len(data) == 0 || len(data) > catalog.MaxSongBytes {
 		return catalog.ErrInvalid
 	}
@@ -222,9 +228,7 @@ func (p *RadioPool) storeSong(ctx context.Context, job radioJob, origin radioOri
 	if err != nil {
 		return catalog.ErrInvalid
 	}
-	delta := int64(job.song.DurationMS)*int64(a.Rate) - int64(a.Frames)*1000
-	tolerance := int64(min(job.song.DurationMS/50, 2000)) * int64(a.Rate)
-	if delta < -tolerance || delta > tolerance {
+	if !(catalog.Download{Rate: a.Rate, Frames: a.Frames}).Matches(job.song.DurationMS) {
 		return catalog.ErrInvalid
 	}
 	if _, err = p.db.ExecContext(ctx, `INSERT INTO radio_retirements(storage_key,after_at) VALUES ($1,now()+interval '1 hour')`, a.Key); err != nil {
@@ -233,7 +237,11 @@ func (p *RadioPool) storeSong(ctx context.Context, job radioJob, origin radioOri
 	if err = p.store.PutCatalogObject(ctx, a.Key, data); err != nil {
 		return err
 	}
-	if _, err = a.Read(ctx, p.store); err != nil {
+	return p.publishSong(ctx, job, origin, job.source, a)
+}
+
+func (p *RadioPool) publishSong(ctx context.Context, job radioJob, origin radioOrigin, providerSource string, a catalog.Audio) error {
+	if _, err := a.Read(ctx, p.store); err != nil {
 		return err
 	}
 	tx, err := p.db.BeginTx(ctx, nil)
@@ -241,26 +249,37 @@ func (p *RadioPool) storeSong(ctx context.Context, job radioJob, origin radioOri
 		return err
 	}
 	defer tx.Rollback()
-	// Serialize only the capacity decision and publication, never the upload.
-	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('soundq:radio:publish',0))`); err != nil {
-		return err
+	var needed int64
+	if storage.IsCatalogKey(a.Key) {
+		needed = a.Size
 	}
-	var room bool
-	if err = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(g.file_size_bytes),0)+$1<=10000000000 FROM catalog_grants g JOIN radio_media m USING(source_id) WHERE g.track_id IS NULL`, a.Size).Scan(&room); err != nil {
+	if err = reserveRadioSpace(ctx, tx, needed); err != nil {
 		return err
-	}
-	if !room {
-		return catalog.ErrUnavailable
 	}
 	var marker int
 	err = tx.QueryRowContext(ctx, `UPDATE radio_media m SET origin_id=p.id,provider_source=$4,priority=0,lease=NULL,lease_until=NULL,touched_at=now(),retry_at=NULL
- FROM (SELECT id FROM radio_origins WHERE id=$3 AND enabled AND expires_at=$5 AND expires_at>clock_timestamp() AND rights_ref=$6 FOR SHARE) p
+ FROM (SELECT id,provider FROM radio_origins WHERE id=$3 AND enabled AND expires_at=$5 AND expires_at>clock_timestamp() AND rights_ref=$6 FOR SHARE) p
  WHERE m.source_id=$1 AND m.lease=$2 AND m.lease_until>clock_timestamp() AND m.recording_id=$7 AND m.origin_id IS NULL
+   AND (p.provider='local' OR EXISTS (SELECT 1 FROM radio_offers o WHERE o.source_id=m.source_id AND o.expires_at>clock_timestamp()
+     AND NOT EXISTS(SELECT 1 FROM catalog_source_rejections x WHERE x.recording_id=m.recording_id AND x.user_id=o.user_id AND x.source_id IN ($4,m.source_id))))
  RETURNING 1`, job.source, job.lease, origin.id, providerSource, origin.until, origin.rights, a.RecordingID).Scan(&marker)
 	if err != nil {
 		return err
 	}
-	if err = tx.QueryRowContext(ctx, `DELETE FROM radio_retirements WHERE storage_key=$1 AND after_at>now() RETURNING 1`, a.Key).Scan(&marker); err != nil {
+	if storage.IsDownloadSourceKey(a.Key) {
+		// Serialize with retirement. A new presentation may reuse the same
+		// upload only for the recording already bound to it.
+		err = tx.QueryRowContext(ctx, `UPDATE song_downloads SET recording_id=$6
+ WHERE storage_key=$1 AND source_file_hash=$2 AND file_size_bytes=$3 AND sample_rate=$4 AND frames=$5
+   AND upload_id IS NOT NULL AND (recording_id IS NULL OR recording_id=$6) RETURNING 1`,
+			a.Key, a.SHA256, a.Size, a.Rate, a.Frames, a.RecordingID).Scan(&marker)
+		if errors.Is(err, sql.ErrNoRows) {
+			return catalog.ErrInvalid
+		}
+	} else {
+		err = tx.QueryRowContext(ctx, `DELETE FROM radio_retirements WHERE storage_key=$1 AND after_at>now() RETURNING 1`, a.Key).Scan(&marker)
+	}
+	if err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO catalog_grants(source_id,recording_id,storage_key,source_file_hash,file_size_bytes,sample_rate,frames,can_save,expires_at,rights_ref,ready_at)

@@ -56,7 +56,7 @@ func retireRadioOrigins(ctx context.Context, tx *sql.Tx, disconnect string) erro
 	}
 	if _, err = tx.ExecContext(ctx, `WITH unsaved AS (
    DELETE FROM catalog_grants WHERE source_id=ANY($1::uuid[]) AND track_id IS NULL RETURNING storage_key)
-  INSERT INTO radio_retirements(storage_key,after_at) SELECT storage_key,now() FROM unsaved`, sources); err != nil {
+  INSERT INTO radio_retirements(storage_key,after_at) SELECT storage_key,now() FROM unsaved WHERE storage_key LIKE 'catalog-audio/%'`, sources); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE radio_origins SET enabled=false WHERE id=ANY($1::uuid[])`, origins)

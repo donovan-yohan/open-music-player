@@ -29,7 +29,7 @@ func radioFixturePool(t *testing.T, provider string, capture func(context.Contex
 		}
 		return []catalog.Source{link}, false
 	}
-	pool := db.NewRadioPool(f.db, nil, store, search, capture)
+	pool := db.NewRadioPool(f.db, nil, store, search, fixtureAcquirer(f, store, capture))
 	f.router.catalog.Pool = pool
 	f.router.catalog.Objects = store
 	expires := time.Now().UTC().Truncate(time.Second).Add(30 * 24 * time.Hour)

@@ -26,7 +26,16 @@ type providerLyricProof struct {
 // Read only the downloaded item's sidecar, not job metadata or playlist entries.
 func capturePublicLyricProof(sourceURL, sourceType string, raw map[string]any) *providerLyricProof {
 	version, _ := raw["_version"].(map[string]any)
-	if sourceType != "youtube" || stringValue(version, "version") != playAlongYTDLPVersion || stringValue(raw, "extractor_key") != "Youtube" ||
+	if stringValue(version, "version") != playAlongYTDLPVersion {
+		return nil
+	}
+	return checkedYouTubeFacts(sourceURL, sourceType, raw)
+}
+
+// Call only after validating the transfer's extractor version, directly or
+// through a matching pinned transfer receipt. Selection alone is not proof.
+func checkedYouTubeFacts(sourceURL, sourceType string, raw map[string]any) *providerLyricProof {
+	if sourceType != "youtube" || stringValue(raw, "extractor_key") != "Youtube" ||
 		stringValue(raw, "availability") != "public" || stringValue(raw, "live_status") != "not_live" {
 		return nil
 	}
