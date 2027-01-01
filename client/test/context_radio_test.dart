@@ -1,4 +1,5 @@
 import 'package:open_music_player/core/services/liked_tracks_state.dart';
+import 'package:open_music_player/core/audio/mix_audio_handler.dart';
 import 'package:open_music_player/core/audio/playback_state.dart'
     show AudioPlaybackDefaults;
 import 'package:open_music_player/core/services/library_service.dart';
@@ -271,6 +272,74 @@ void main() {
     expect(p.currentItem?.id, '11');
     expect(f.plays.map((u) => u.pathSegments.last), ['7.mp3', '11.mp3']);
   });
+  for (final stage in ['rank', 'sign', 'stream', 'empty', 'pause', 'stop']) {
+    test('handler Next with held radio $stage', () async {
+      final entered = Completer<void>(), release = Completer<void>();
+      final empty = const {'empty', 'pause', 'stop'}.contains(stage);
+      final f = CatalogPlaybackFixture(
+          remote: true,
+          override: (o) async {
+            final rank = o.path == '/radio/recommendations';
+            if ((rank && (stage == 'rank' || empty)) ||
+                (stage == 'sign' &&
+                    o.path == '/playback/urls' &&
+                    o.data['trackIds'].single == 11) ||
+                (stage == 'stream' && o.path.endsWith('/stream'))) {
+              entered.complete();
+              await release.future;
+            }
+            if (rank) {
+              return jsonReply(ranked([
+                if (!empty) ...[if (stage == 'stream') stream(), owned(11)]
+              ]));
+            }
+            return null;
+          })
+        ..accountId = 'A';
+      addTearDown(f.dispose);
+      final p = f.player
+        ..setDiscoveryRadioSource(f.catalog)
+        ..setEndOfQueueMode(EndOfQueueMode.contextRadio);
+      final handler = MixAudioHandler(playbackState: p);
+      addTearDown(handler.dispose);
+      await p.playQueue([local(7)]);
+      f.advance(1500);
+      await pumpEventQueue();
+      final cue = p.snapshot.currentCueId;
+      final first = handler.skipToNext();
+      Future<void>? second;
+      try {
+        await entered.future.timeout(const Duration(seconds: 2));
+        await pumpEventQueue();
+        expect(p.isPlaying, isFalse);
+        expect(p.canSkipNext, isFalse);
+        if (!empty) second = handler.skipToNext();
+        if (stage == 'pause') await handler.pause();
+        if (stage == 'stop') await handler.stop();
+      } finally {
+        release.complete();
+      }
+      await first;
+      await second;
+      await pumpEventQueue();
+      expect(p.currentItem?.id,
+          empty ? '7' : (stage == 'stream' ? 'catalog:$songId' : '11'));
+      expect(p.isPlaying, !empty || stage == 'empty');
+      if (empty) {
+        expect(p.snapshot.currentCueId, cue);
+        if (stage == 'empty') {
+          f.advance(500);
+          await pumpEventQueue();
+          expect(p.position.inMilliseconds, 2000);
+        }
+      }
+      expect(f.wire.requests.where((o) => o.path == '/radio/recommendations'),
+          hasLength(1));
+      expect(f.streamed, [if (stage == 'stream') copyId]);
+      expect(f.plays, hasLength(p.isPlaying ? 2 : 1));
+    });
+  }
+
   test('empty warm page does not park the playing tail', () async {
     final f = CatalogPlaybackFixture(
         override: (o) =>

@@ -324,7 +324,8 @@ extension _CatalogListening on PlaybackState {
 
   /// Stage only the next eligible rank. Manual and explicit rows therefore
   /// always precede radio, even when the listening queue is shuffled.
-  Future<void> _continueRecommendations(Object event) async {
+  Future<void> _continueRecommendations(Object event,
+      {bool resumeIfEmpty = false}) async {
     final page = recommendations;
     final item = currentItem;
     final owner = _radioOwner(item);
@@ -431,7 +432,13 @@ extension _CatalogListening on PlaybackState {
         }
         if (page.depleted || (page.rows == null && !page.failed)) continue;
         final pick = page.rows?.firstOrNull;
-        if (pick == null) return;
+        if (pick == null) {
+          // Only a deliberate early Next parked a sounding occurrence. Resume
+          // through ordinary source renewal, never replay a natural EOF or a
+          // queue returned by an audition.
+          if (resumeIfEmpty && owned()) await play();
+          return;
+        }
         switch (pick) {
           case OwnedPick(:final track):
             if (ids.contains(track.id) || page.hidden(track.id)) {

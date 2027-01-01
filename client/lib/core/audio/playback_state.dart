@@ -3550,6 +3550,13 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       if (_catalogIntent?.installed != false) await _advanceCatalog(buffer);
       return;
     }
+    // A second headset Next can arrive after Pause but before the new row
+    // exists. It has no ordinary successor and must not revoke that handoff.
+    if (!_queueController.canSkipNext &&
+        _endOfQueueMode == EndOfQueueMode.contextRadio &&
+        _continuationAttempt != null) {
+      return;
+    }
     if (!_queueController.canSkipNext && _canSkipToRadio) {
       final page = recommendations;
       if (page == null) return;
@@ -3565,12 +3572,18 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           _resolvingQueueEdits == 0 &&
           identical(page, recommendations) &&
           page.revision == revision;
-      final event = await _queueController.parkRadioNext(current);
-      if (event == null) return;
+      final parking = _continuationAttempt = Object();
+      Object? event;
       try {
-        if (current()) await _continueRecommendations(event);
+        event = await _queueController.parkRadioNext(current);
+        if (event != null && current()) {
+          await _continueRecommendations(event, resumeIfEmpty: true);
+        }
       } finally {
-        if (_queueController.isCurrentExhaustion(event)) {
+        if (identical(parking, _continuationAttempt)) {
+          _continuationAttempt = null;
+        }
+        if (event != null && _queueController.isCurrentExhaustion(event)) {
           _queueController.cancelContinuation();
         }
       }
