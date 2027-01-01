@@ -434,7 +434,9 @@ class ProductViewModel internal constructor(app:Application,
         val intent=libraryScan?.takeIf {it.source===capture.source}?.select(controller) ?: controller.captureContextRead()
         if(!intent())return
         val end = graph.listeningPreferences.state.value
-        if (end.ready && !end.error && end.mode.radioSources != null &&
+        // Only an unfiltered Library tap starts instant song radio. A filter is
+        // an explicit listening context, including its not-yet-visible pages.
+        if (capture.wholeLibrary && end.ready && !end.error && end.mode.radioSources != null &&
             graph.session.remoteCurrent(capture.scope) && graph.library.ownsPlayback(capture)) {
             val track = expectedRows[index]
             if (controller.keepPlayingLibraryContext(capture, listOf(track), radio = true)) return

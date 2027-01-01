@@ -2492,6 +2492,40 @@ class DiscoveryPreviewHandoffTest {
         assertTrue(ranks.all { it.getString("sources") == mode.radioSources })
     }
 
+    @Test fun contextualFilteredLibraryKeepsManualThenRemainingRowsBeforeRadio() = Fixture().use { f ->
+        val store = ViewModelStore()
+        try {
+            val model = f.libraryModel(store, 3)
+            model.refine(LibraryQuery(text = "Library"))
+            f.drain("filtered Library accepted") {
+                model.library.value.let { !it.loading && it.query.text == "Library" && it.rows.size == 3 }
+            }
+            f.hw.publishNaturalEnd = true
+            val requests = CopyOnWriteArrayList<JSONObject>()
+            f.app.radioReply = { request ->
+                requests += JSONObject(request.body!!.utf8())
+                contextReply(ownedRank(28))
+            }
+            f.chooseEnd(EndOfQueue.ContextRadio)
+            val filtered = model.library.value.rows
+            model.play(0, filtered)
+            fun playing(id: Long) = f.drain("playing $id") {
+                f.player.currentMediaItem?.mediaMetadata?.extras?.getLong("trackId") == id && f.player.isPlaying && f.hw.isPlaying(f.ordinarySlot())
+            }
+            fun order() = (0 until f.player.mediaItemCount).map { f.player.getMediaItemAt(it).mediaMetadata.extras!!.getLong("trackId") }
+            playing(10)
+            assertEquals(listOf(10L, 11L, 12L), order())
+            val manual = Track(TrackId(17), "Manual", durationMs = 6000)
+            f.graph.rememberTracks(listOf(manual))
+            f.projection.enqueue(manual, next = false)
+            f.drain("manual acknowledged") { f.player.mediaItemCount == 4 }
+            assertEquals(listOf(10L, 17L, 11L, 12L), order())
+            for (id in listOf(17L, 11L, 12L, 28L)) { f.finishSong(); playing(id) }
+            assertEquals(listOf(10L, 17L, 11L, 12L, 28L), order())
+            assertEquals("[10,17,11,12]", requests.single().getJSONArray("excludeTrackIds").toString())
+        } finally { store.clear() }
+    }
+
     @Test fun contextualLibraryStartPlaysSavedStreamSavedWithoutSaving() = Fixture().use { f ->
         val store = ViewModelStore()
         try {
