@@ -91,7 +91,7 @@ func (c processorConn) QueryContext(_ context.Context, query string, args []driv
 	case strings.Contains(query, "WHERE identity_hash = $1"):
 		return processorRow(int64(42), args[0].Value, "Canonical Song", "Canonical Artist", "", int64(1000), nil,
 			nil, nil, nil, false, "https://canonical.test/a", "canonical", "tracks/canonical-a.wav", c.fake.canonicalSize,
-			"pcm_s16le", int64(256), int64(16000), int64(1), "audio/wav", "{}", "provider", nil, "{}", nil, false, time.Now(), time.Now()), nil
+			"pcm_s16le", int64(256), int64(16000), int64(1), "audio/wav", "{}", "provider", nil, "{}", nil, false, time.Now(), time.Now(), c.fake.canonicalHash), nil
 	case strings.Contains(query, "FROM tracks") && strings.Contains(query, "WHERE id = $1") && strings.Contains(query, "file_size_bytes"):
 		if args[0].Value != int64(42) {
 			return nil, fmt.Errorf("unexpected canonical track read: %v", args)
