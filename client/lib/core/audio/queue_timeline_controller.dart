@@ -244,13 +244,20 @@ class QueueTimelineController {
       !_engine.hasSignedQueueLease &&
       !_engine.usesNativeBackend;
 
-  bool get ordinaryRadioPlaying {
+  bool get ordinaryRadioPlaying => !_isMixPreviewQueue && _radioPlaying;
+
+  bool get catalogRadioPlaying =>
+      _isMixPreviewQueue &&
+      _engine.positionMs < _engine.durationMs &&
+      _currentClip()?.catalogAudio?.available == true &&
+      _radioPlaying;
+
+  bool get _radioPlaying {
     if (_disposed ||
         !_engine.isPlaying ||
         _loopMode != LoopMode.off ||
         !_session.continuationAllowed ||
         _session.hasExplicitPlacements ||
-        _isMixPreviewQueue ||
         _signedStaging != null ||
         _engine.hasSignedQueueLease ||
         _engine.usesNativeBackend) {

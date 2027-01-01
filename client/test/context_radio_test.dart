@@ -561,6 +561,55 @@ void main() {
       expect(p.canSkipNext, isFalse);
     });
   }
+  for (final action in ['next', 'end', 'offline', 'ended', 'returning']) {
+    test('mixed stream re-enable admits only a fresh handoff: $action',
+        () async {
+      final f = CatalogPlaybackFixture(
+          override: (o) => o.path == '/radio/recommendations'
+              ? jsonReply(ranked([stream(), owned(11), owned(12)]))
+              : null)
+        ..accountId = 'A';
+      addTearDown(f.dispose);
+      final p = f.player
+        ..setDiscoveryRadioSource(f.catalog)
+        ..setEndOfQueueMode(EndOfQueueMode.contextRadio);
+      await p.playQueue([local(7)]);
+      f.advance(60001);
+      await pumpEventQueue();
+      final page = p.recommendations!..hide(11);
+      final audio = catalogAudioForItem(p.currentItem)!;
+      f.advance(500);
+      await pumpEventQueue();
+      final pending = action == 'returning' ? p.skipToNext() : null;
+      if (action == 'ended') f.advance(2401);
+      if (action != 'offline') p.setEndOfQueueMode(EndOfQueueMode.off);
+      p.setDiscoveryRadioSource(null);
+      expect(p.canSkipNext, isFalse);
+      if (action == 'next') p.setDiscoveryRadioSource(f.catalog);
+      p.setEndOfQueueMode(EndOfQueueMode.contextRadio);
+      p.setDiscoveryRadioSource(f.catalog);
+      final fresh = action == 'next' || action == 'end';
+      expect(p.canSkipNext, fresh);
+      if (fresh) {
+        expect(p.recommendations, same(page));
+        expect(audio.available, isTrue);
+        expect(p.isPlaying, isTrue);
+      }
+      if (action == 'next') {
+        await p.skipToNext();
+      } else if (action == 'end' || action == 'offline') {
+        f.advance(2401);
+      }
+      await pending;
+      await pumpEventQueue();
+      expect(p.currentItem?.id, fresh ? '12' : '7');
+      expect(p.isPlaying, fresh);
+      expect(f.streamed, [copyId]);
+      expect(f.wire.requests.where((o) => o.path == '/radio/recommendations'),
+          hasLength(1));
+    });
+  }
+
   test('warm rank during playback and again after consumption without Queue UI',
       () async {
     var reads = 0;

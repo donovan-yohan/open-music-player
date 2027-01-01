@@ -46,6 +46,7 @@ final class _CatalogBuffer {
   CancelToken? _request;
   bool _requestedStream = false;
   bool exhausted = false;
+  bool awaitingOptInSource = false;
   Future<void>? returning;
   Future<void>? editing;
   int? replacement;

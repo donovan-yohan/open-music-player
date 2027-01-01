@@ -1684,10 +1684,33 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   EndOfQueueMode get endOfQueueMode => _endOfQueueMode;
 
   void setEndOfQueueMode(EndOfQueueMode mode) {
+    final enable = _endOfQueueMode == EndOfQueueMode.off &&
+        mode == EndOfQueueMode.contextRadio;
     if (_endOfQueueMode != mode) _retireLibraryEnd();
     _endOfQueueMode = mode;
     final api = _discoveryRadioSource;
     if (api != null) RecommendationPage.configure(api, mode);
+    if (enable) _enableActiveStream();
+  }
+
+  // The preference and its account source can arrive in either order. Only
+  // an explicit opt-in can renew a still-playing loan, never an old EOF.
+  bool get _mixedPlaying =>
+      _catalog?.mixed == true &&
+      _catalog?.returning == null &&
+      _catalogIntent == null &&
+      _accountRetirement == null &&
+      _mixPreview?.ownsIncumbent(_queueController) == true &&
+      _queueController.catalogRadioPlaying;
+
+  void _enableActiveStream() {
+    if (!_mixedPlaying) return;
+    final buffer = _catalog!;
+    if (_discoveryRadioSource == null) {
+      buffer.awaitingOptInSource = true;
+    } else if (identical(buffer.page, recommendations)) {
+      buffer.exhausted = false;
+    }
   }
 
   /// The app supplies the current account's Catalog only during ordinary
@@ -1697,7 +1720,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     _discoveryRadioSource = source;
     if (source != null) RecommendationPage.configure(source, _endOfQueueMode);
     if (_endOfQueueMode.radioSources != null) {
+      final enable = _catalog?.awaitingOptInSource == true;
       _retireLibraryEnd();
+      if (enable) _enableActiveStream();
     }
   }
 
@@ -1760,8 +1785,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       _catalog!.exhausted = true;
       unawaited(leaveCatalog().catchError((Object _) {}));
     } else if (_catalog?.queueOwner != null) {
-      // Finish the current full song, but discard the future copy permanently.
+      // Finish the current full song, but discard the future copy.
       _catalog!
+        ..awaitingOptInSource = false
         ..exhausted = true
         ..clear();
     }
