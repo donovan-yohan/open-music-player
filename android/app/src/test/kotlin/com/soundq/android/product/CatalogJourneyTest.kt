@@ -937,13 +937,29 @@ class CatalogJourneyTest {
         val radio = ui.onNode(hasText("Radio after queue") and isToggleable())
         radio.assertIsDisplayed().assertIsOff()
         assertEquals(choice, preferences.state.value)
+        val heading = ui.onNodeWithText("Up next from radio")
+        heading.assertDoesNotExist()
         radio.performClick()
         waitFor("accepted contextual radio") { preferences.state.value.mode == EndOfQueue.ContextRadio }
         radio.assertIsOn()
+        val page = ui.runOnIdle { checkNotNull(queueRadioPage(model, original, app.graph.session.capture()!!)) }
+        waitFor("accepted first page while ordinary playback continues") { page.state.value.ranked != null }
+        val first = (page.state.value.rows!!.single() as RadioPick.Stream).recording
+        assertEquals("Beacon", first.title)
+        heading.assertIsDisplayed()
+        val suggestion = ui.onNode(hasText(first.title) and hasAnyAncestor(isDialog()))
+        suggestion.assertIsDisplayed()
+        val last = ui.onNode(hasContentDescription("Reorder ${original.queue.last().title}") and hasAnyAncestor(isDialog()))
+        assertTrue(last.fetchSemanticsNode().boundsInRoot.bottom <= heading.fetchSemanticsNode().boundsInRoot.top)
+        assertTrue(heading.fetchSemanticsNode().boundsInRoot.bottom <= suggestion.fetchSemanticsNode().boundsInRoot.top)
+        ui.onNodeWithContentDescription("Reorder ${first.title}").assertDoesNotExist()
+        assertEquals(original.selectedOccurrence, model.playback.value.selectedOccurrence)
         icon("Close Queue"); see("Now playing"); openListeningQueue()
+        heading.assertIsDisplayed(); suggestion.assertIsDisplayed()
         radio.assertIsOn().performClick()
         waitFor("radio turned off") { preferences.state.value.mode == EndOfQueue.Off }
         radio.assertIsOff()
+        heading.assertDoesNotExist(); suggestion.assertDoesNotExist()
         preferences.load()
         assertEquals(EndOfQueue.Off, preferences.state.value.mode)
         assertEquals(original.queue, model.playback.value.queue)
@@ -1111,6 +1127,57 @@ class CatalogJourneyTest {
         }
         assertEquals("Member 7", model.playback.value.title)
         assertFalse(cut.sawCommit)
+    }
+
+    @Test fun temporaryQueueShowsAcceptedRequestsBeforeRadioAndKeepsThemAfterOff() = withApp {
+        threeSongs = true
+        harborKept = true
+        ui.runOnIdle { model.refine(LibraryQuery()) }
+        waitFor("saved song in the Library") {
+            !model.library.value.loading && model.library.value.rows.any { it.id == TrackId(12) }
+        }
+        val preferences = app.graph.listeningPreferences
+        preferences.load()
+        assertTrue(preferences.setMode(preferences.capture()!!, EndOfQueue.ContextRadio) { true })
+        tap("Playlists"); see("Field notes"); tap("Field notes"); see("Member 7"); tap("Member 7")
+        waitFor("playing the final playlist song") { model.playback.value.isPlaying && app.hardware.isPlaying(0) }
+        tap("Library")
+        ui.onNode(hasClickAction() and hasAnyDescendant(hasTestTag("compact-title")), useUnmergedTree = true).performClick()
+        see("Now playing"); openListeningQueue()
+        see("Up next from radio"); see("Beacon"); see("Harbor")
+        app.hardware.cursor(0, app.hardware.ordinaryDuration); app.hardware.eof(0)
+        waitFor("first displayed song playing") {
+            app.graph.catalogNow.value?.automaticPage != null && model.playback.value.let { it.title == "Beacon · Live" && it.isPlaying }
+        }
+        val stream = app.graph.catalogNow.value!!
+        fun row(title: String) = ui.onNode(hasText(title) and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        row("Harbor")
+        model.controller.enqueue(Track(TrackId(9), "Member 9"), next = false)
+        model.controller.enqueue(Track(TrackId(7), "Member 7"), next = true)
+        waitFor("both manual requests visible") {
+            ui.onAllNodes(hasText("Queued by you") and hasAnyAncestor(isDialog())).fetchSemanticsNodes().size == 2
+        }
+        val next = row("Member 7").fetchSemanticsNode().boundsInRoot
+        val added = row("Member 9").fetchSemanticsNode().boundsInRoot
+        assertTrue(next.bottom <= added.top)
+        assertTrue(added.bottom <= row("Up next from radio").fetchSemanticsNode().boundsInRoot.top)
+        row("Harbor")
+        ui.runOnIdle { model.enqueue(model.library.value.rows.single { it.id == TrackId(12) }, next = false) }
+        waitFor("explicit request replaces the suggested copy") {
+            ui.onAllNodes(hasText("Saved Harbor") and hasAnyAncestor(isDialog())).fetchSemanticsNodes().size == 1 &&
+                ui.onAllNodes(hasText("Harbor") and hasAnyAncestor(isDialog())).fetchSemanticsNodes().isEmpty()
+        }
+        row("Saved Harbor")
+        ui.onNodeWithText("Up next from radio").assertDoesNotExist()
+        assertSame(stream, app.graph.catalogNow.value)
+        assertTrue(model.playback.value.isPlaying)
+        ui.onNode(hasText("Radio after queue") and isToggleable()).assertIsOn().performClick()
+        waitFor("radio off") { preferences.state.value.mode == EndOfQueue.Off }
+        ui.onNodeWithText("Up next from radio").assertDoesNotExist()
+        row("Member 7"); row("Member 9"); row("Saved Harbor")
+        assertEquals(stream.occurrence, model.playback.value.selectedOccurrence)
+        assertTrue(model.playback.value.isPlaying)
+        assertEquals(1, libraryRanks.size); assertTrue(writes.isEmpty())
     }
 
     @Test fun pausedTemporaryQueueReloadsTheSameRadioPageWhenSwitchingToMix() = withApp {

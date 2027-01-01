@@ -136,8 +136,10 @@ internal class RadioTailPolicy {
         return duration - position in 1..25_000L
     }
 
+    fun recent(selected: Long) = listOf(selected) + heard.filter { it != selected }
+
     fun request(finalTrack: Long, queued: Set<Long>, withdrawn: Collection<Long> = emptyList()): RadioRequest {
-        val recent = listOf(finalTrack) + heard.filter { it != finalTrack }
+        val recent = recent(finalTrack)
         return RadioRequest(recent.take(8), (recent.asSequence() + withdrawn.asSequence() + queued.asSequence())
             .filter { it > 0 }.distinct().take(128).toList(), queued = queued)
     }
@@ -205,6 +207,8 @@ internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
             policy.replaceQueue()
         }
     }
+
+    fun recent(selected: Long) = policy.recent(selected)
 
     fun observe(scope: Scope, occurrence: String, track: Long, position: Long, duration: Long) {
         if (!accountCurrent(scope)) { retire(); return }

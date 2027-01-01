@@ -1882,11 +1882,15 @@ class DiscoveryPreviewHandoffTest {
         val stream = requireNotNull(f.graph.catalogNow.value)
         assertEquals(disabled.occurrence, stream.occurrence)
         assertFalse(stream.exhausted || stream.advancing)
+        assertEquals(manual.map { it.mediaId }, stream.parked!!.value.requests.map { it.occurrenceId })
         assertTrue(f.hw.isPlaying(2) && f.player.isPlaying)
         assertTrue(f.projection.state.value.queue.isEmpty())
         if (skip) f.graph.catalogListening!!.skip(stream) else f.hw.eof(2)
         for (item in manual) {
-            f.drain("manual ${item.mediaId}") { f.player.currentMediaItem?.mediaId == item.mediaId && f.hw.isPlaying(f.ordinarySlot()) && f.player.isPlaying }
+            // Selection may publish in BUFFERING before the outgoing preview slot has drained.
+            f.drain("manual ${item.mediaId}") {
+                f.player.currentMediaItem?.mediaId == item.mediaId && f.player.isPlaying && f.hw.isPlaying(f.ordinarySlot())
+            }
             f.finishSong()
         }
         f.drain("Off still stops") { f.player.playbackState == Player.STATE_ENDED }
@@ -2006,6 +2010,10 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(listOf(31L, 17L, 17L), manual.map { it.mediaMetadata.extras!!.getLong("trackId") })
         assertTrue(manual.all { it.mediaMetadata.extras!!.getBoolean("manual") })
         assertEquals(3, manual.map { it.mediaId }.distinct().size)
+        val visible = requireNotNull(stream.parked).value
+        assertEquals(manual.map { it.mediaId }, visible.requests.map { it.occurrenceId })
+        assertEquals(listOf(31L, 17L, 17L), visible.requests.map { it.trackId })
+        assertTrue(TrackId(17) in visible.excluded && TrackId(28) !in visible.excluded)
         assertSame(stream, f.graph.catalogNow.value)
         assertTrue(f.hw.isPlaying(2) && f.player.isPlaying)
         if (skip) requireNotNull(f.graph.catalogListening).skip(stream) else f.hw.eof(2)
@@ -2715,6 +2723,32 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(2, ranks.size)
         assertTrue(ranks.last().getJSONArray("excludeTrackIds").toString().contains("28"))
         assertTrue(ranks.all { it.getString("sources") == mode.radioSources })
+    }
+
+    @Test fun queueRefillAfterLibraryCutUsesTheNewSongNotTheOriginalAnchor() = Fixture().use { f ->
+        f.hw.publishNaturalEnd = true
+        val ranks = CopyOnWriteArrayList<JSONObject>()
+        f.app.radioReply = { request ->
+            ranks += JSONObject(request.body!!.utf8())
+            contextReply(ownedRank(if (ranks.size == 1) 28 else 17))
+        }
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        val queue = f.libraryQueue()
+        val page = checkNotNull(f.graph.radios.queue(f.scope, queue.first().mediaId, null, listOf(TrackId(23))))
+        val ids = setOf(TrackId(11), TrackId(23))
+        fun shown() = f.await(f.jobs.async { page.load(page.state.value, ids) { true } })?.rows?.single() as RadioRecommendation
+        assertEquals(28L, shown().track.id.value)
+        f.finishSong()
+        f.drain("displayed song playing") {
+            f.player.isPlaying && f.player.currentMediaItem?.mediaMetadata?.extras?.getLong("trackId") == 28L &&
+                f.hw.isPlaying(f.ordinarySlot())
+        }
+        // The Queue can ask first, before the incoming clock advances or the controller publishes its row.
+        assertEquals(17L, shown().track.id.value)
+        assertEquals(2, ranks.size)
+        assertEquals(28L, ranks.last().getJSONArray("seedTrackIds").getLong(0))
+        assertFalse(ranks.last().getJSONArray("seedTrackIds").toString().contains("11"))
+        assertEquals(page.key.variation, ranks.last().getInt("variation"))
     }
 
     @Test fun contextualFilteredLibraryKeepsManualThenRemainingRowsBeforeRadio() = Fixture().use { f ->

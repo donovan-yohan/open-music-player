@@ -297,6 +297,16 @@ internal class NativeCallbackPlayer(
         installed.queue = ParkedQueue(rows, parked.index, parked.cursor, parked.radioSkip)
     }
 
+    /** Match playParkedNext's traversal, not the physical rows after a shuffled selection. */
+    internal fun parkedRequests(): List<MediaItem> {
+        val installed = preview ?: return emptyList()
+        val parked = installed.queue
+        val at = installed.order.indexOf(parked.index)
+        if (at < 0) return emptyList()
+        return installed.order.drop(at + 1).map(parked.items::get)
+            .takeWhile { it.mediaMetadata.extras?.getBoolean("manual") == true }
+    }
+
     internal fun hasParkedNext() = preview?.let { it.order.lastOrNull() != it.queue.index } == true
 
     internal fun playParkedNext(occurrence: String): Boolean {

@@ -45,6 +45,7 @@ import soundq.design.generated.SoundQComposeTokens as T
     modifier:Modifier=Modifier,revision:Any=rows.map {it.occurrence},
     gestureState:QueueGestureState=remember {QueueGestureState()},onReorder:((QueueMoveIntent)->Boolean)?=null,bounded:Boolean=false,
     metadata:(@Composable (QueueRowVisual)->Unit)?=null,
+    footer:LazyListScope.()->Unit={},
     artwork:@Composable (String)->Unit={SoundQArtworkSlot()},
 ) {
     // A connecting controller has no selection to anchor yet.
@@ -85,6 +86,7 @@ import soundq.design.generated.SoundQComposeTokens as T
     }
     fun sample(g:QueueDragSession):List<QueueItemBounds> {
         list.layoutInfo.visibleItemsInfo.forEach {item ->
+            if(item.index !in order.indices)return@forEach
             val id=item.key as? String ?: return@forEach
             measured[id]=QueueItemBounds(id,item.index,item.offset+g.scroll,item.size.toFloat())
         }
@@ -158,7 +160,10 @@ import soundq.design.generated.SoundQComposeTokens as T
         while(active===g&&!settling) {
             val now=withFrameNanos {it}
             val info=list.layoutInfo
-            val delta=g.edgeStep(info.viewportStartOffset.toFloat(),info.viewportEndOffset.toFloat(),edge,speed,(now-previous)/1_000_000f)
+            val step=g.edgeStep(info.viewportStartOffset.toFloat(),info.viewportEndOffset.toFloat(),edge,speed,(now-previous)/1_000_000f)
+            // A listener can scroll into Radio; a held reorder can only reach the final occurrence.
+            val last=if(step>0f)info.visibleItemsInfo.lastOrNull {it.key==order.last()} else null
+            val delta=if(last==null)step else minOf(step,(last.offset+last.size-info.viewportEndOffset).coerceAtLeast(0).toFloat())
             previous=now
             if(delta!=0f) {
                 g.scrolled(list.scrollBy(delta))
@@ -248,6 +253,7 @@ import soundq.design.generated.SoundQComposeTokens as T
                 }
             }
         }
+        footer()
     }}
 }
 /** Future stacked waveform arrangement seam. Horizontal placement is NOT row reveal/reorder. */

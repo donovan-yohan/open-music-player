@@ -35,7 +35,7 @@ internal fun List<RadioPick>.outside(tracks: Set<TrackId>, recordings: Set<Strin
 internal data class RadioPageState(val mode: SongRadioMode, val variation: Int,
     val ranked: List<RadioPick>? = null, val failed: Boolean = false, val unpublished: Boolean = false, val request: Any = Any(),
     val sources: String = "all", val hidden: List<RadioPick> = emptyList(), val earlier: List<RadioPick> = emptyList(),
-    val window: RadioWindow? = null, val filtered: Boolean = false) {
+    val window: RadioWindow? = null, val filtered: Boolean = false, val recent: List<TrackId> = emptyList()) {
     val rows = ranked?.filterNot { it in hidden }
     fun reset() = copy(ranked = null, failed = false, unpublished = false, request = Any(), earlier = emptyList(),
         window = null, filtered = false)
@@ -118,11 +118,11 @@ internal class ContextRadio(val scope: AccountScope, val key: RadioSourceKey, pr
             earlier = if (advance) (page.earlier + page.rows.orEmpty()).takeLast(100) else emptyList())
     }
 
-    fun consume(page: RadioPageState, row: RadioPick) {
-        if (page.rows?.firstOrNull() === row) acceptStandby(page, row)
+    fun consume(page: RadioPageState, row: RadioPick, recent: List<TrackId> = page.recent) {
+        if (page.rows?.firstOrNull() === row) acceptStandby(page, row, recent)
     }
 
-    @Synchronized fun acceptStandby(page: RadioPageState, row: RadioPick) {
+    @Synchronized fun acceptStandby(page: RadioPageState, row: RadioPick, recent: List<TrackId> = page.recent) {
         if (retired || mutable.value !== page || page.rows?.none { it === row } != false) return
         // Native standby may bypass an already queued or withdrawn candidate.
         val consumed = page.rows.takeWhile { it !== row } + row
@@ -131,7 +131,10 @@ internal class ContextRadio(val scope: AccountScope, val key: RadioSourceKey, pr
             is RadioPick.Stream -> recordings.add(pick.recording.mbid)
         } }
         val remaining = page.ranked.orEmpty() - consumed.toSet()
-        mutable.value = page.copy(ranked = remaining.takeIf { rows -> rows.any { it !in page.hidden } }, request = Any())
+        // Publish the accepted song and the remaining ranks together. Queue may refill before
+        // the controller publishes its new selection or the incoming clock advances.
+        mutable.value = page.copy(ranked = remaining.takeIf { rows -> rows.any { it !in page.hidden } },
+            recent = recent, request = Any())
     }
 
     /** Playback retries failed reads and fully dismissed previews. A real empty reply stays terminal. */
@@ -152,13 +155,14 @@ internal class ContextRadio(val scope: AccountScope, val key: RadioSourceKey, pr
         }
         if (calls != null && page.unpublished) throw NoCatalogSnapshot()
         if (page.rows != null || page.failed) return@withLock page
+        val history = if (key.context == "song") heard.ifEmpty { page.recent } else emptyList()
         val excluded = page.earlier + page.hidden
         val (ids, mbids) = synchronized(this) {
-            (tracks + queued + excluded.mapNotNull { (it as? RadioRecommendation)?.track?.id }) to
+            (tracks + queued + history + excluded.mapNotNull { (it as? RadioRecommendation)?.track?.id }) to
                 (recordings + excluded.mapNotNull { (it as? RadioPick.Stream)?.recording?.mbid })
         }
         val next = try {
-            val source = if (key.context == "song" && heard.isNotEmpty()) key.copy(seeds = heard) else key
+            val source = if (history.isNotEmpty()) key.copy(seeds = history.take(8)) else key
             runInterruptible(Dispatchers.IO) {
                 readWindow(page, source, ids, mbids, calls, budget) { current(page) && valid() }
             }

@@ -158,9 +158,24 @@ class QueueRadioJourneyTest {
             radio.assertIsOff().performClick()
             compose.waitUntil(10000) { graph.listeningPreferences.state.value.mode == EndOfQueue.ContextRadio }
             radio.assertIsOn()
+            fun visiblePick(id: Int) {
+                val pick = hasContentDescription("${songs[id - 1]}, Harbour") and hasAnyAncestor(isDialog()) and
+                    SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.Disabled)
+                compose.waitUntil(8000) { compose.onAllNodes(pick).fetchSemanticsNodes().size == 1 }
+                val row = compose.onNode(pick).assertIsDisplayed().assertIsNotEnabled()
+                val header = compose.onNodeWithText("Up next from radio").assertIsDisplayed()
+                assertTrue(header.fetchSemanticsNode().boundsInRoot.bottom <= row.fetchSemanticsNode().boundsInRoot.top)
+            }
+            visiblePick(4)
+            assertEquals("all", browsing.single().getString("sources"))
+            assertEquals(if (wholeLibrary) "[2]" else "[2,1]", browsing.single().getJSONArray("seedTrackIds").toString())
+            assertEquals(if (wholeLibrary) "[2,1]" else "[2,1,3]", browsing.single().getJSONArray("excludeTrackIds").toString())
             if (libraryOnly) {
                 val settings = graph.listeningPreferences
                 assertTrue(settings.setMode(settings.capture()!!, EndOfQueue.SimilarTrackRadio) { true })
+                compose.waitUntil(8000) { browsing.size == 2 }
+                visiblePick(4)
+                assertEquals("library", browsing.last().getString("sources"))
                 radio.assertIsOn()
             }
             paused(original.size)
@@ -181,6 +196,8 @@ class QueueRadioJourneyTest {
             compose.onNodeWithText("Queued by you").assertIsDisplayed()
             paused(original.size)
             assertEquals(original, model.playback.value.queue)
+            visiblePick(4)
+            assertEquals(if (libraryOnly) 2 else 1, browsing.size)
             compose.onNode(hasContentDescription("Play") and hasAnyAncestor(isDialog())).performClick()
             playing(2L, QueueOrigin.Context)
             playing(1L, QueueOrigin.Manual)
@@ -192,16 +209,14 @@ class QueueRadioJourneyTest {
                     native.captureNaturalSuccessorOwner()?.let(native::preparedNaturalSuccessor)
                         ?.item?.mediaMetadata?.extras?.getLong("trackId") == 4L
             } }
-            // The whole-Library preview was already accepted with sources=all before the switch.
-            val reusePreview = wholeLibrary && !libraryOnly
-            if (reusePreview) {
-                assertTrue(ranks.isEmpty())
-                assertEquals("all", browsing.single().getString("sources"))
-            } else {
-                assertEquals("[3,1,2]", ranks.single().getJSONArray("excludeTrackIds").toString())
-            }
+            // Queue already accepted this rank before either the request or the source finished.
+            assertTrue(ranks.isEmpty())
+            visiblePick(4)
             playing(4L, QueueOrigin.Continuation)
+            visiblePick(5)
+            capture("first")
             playing(5L, QueueOrigin.Continuation)
+            visiblePick(6)
             compose.waitUntil(8000) { compose.runOnIdle {
                 val native = app.callbackPlayer as NativeCallbackPlayer
                 native.captureNaturalSuccessorOwner()?.let(native::preparedNaturalSuccessor)
@@ -219,6 +234,7 @@ class QueueRadioJourneyTest {
             radio.assertIsOn().performClick()
             compose.waitUntil(8000) { graph.listeningPreferences.state.value.mode == EndOfQueue.Off }
             radio.assertIsOff()
+            compose.onNodeWithText("Up next from radio").assertDoesNotExist()
             assertTrue(model.playback.value.isPlaying)
             assertEquals(current.selectedOccurrence, model.playback.value.selectedOccurrence)
             compose.waitUntil(18000) { !model.playback.value.isPlaying && compose.runOnIdle { app.callbackPlayer.playbackState == Player.STATE_ENDED } }
@@ -227,9 +243,8 @@ class QueueRadioJourneyTest {
             assertFalse(catalog.get())
             val sources = if (libraryOnly) "library" else "all"
             assertTrue(ranks.all { it.optString("mode") == "playlist" && it.getString("sources") == sources })
-            val expectedSeeds = listOf("[3,1,2]", "[4,3,1,2]", "[5,4,3,1,2]")
-            assertEquals(if (reusePreview) expectedSeeds.drop(1) else expectedSeeds,
-                ranks.map { it.getJSONArray("seedTrackIds").toString() })
+            assertEquals(if (libraryOnly) 2 else 1, browsing.size)
+            assertEquals(listOf("[4,3,1,2]", "[5,4,3,1,2]"), ranks.map { it.getJSONArray("seedTrackIds").toString() })
             val variation = (browsing + ranks).map { it.getInt("variation") }.distinct().single()
             assertTrue(variation > 0)
             capture("off")

@@ -21,6 +21,15 @@ import kotlinx.coroutines.flow.*
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
+internal fun MediaItem.sourceOccurrence(): QueueOccurrence {
+    val extras = mediaMetadata.extras
+    val manual = extras?.getBoolean("manual") == true
+    return QueueOccurrence(mediaId, extras?.getLong("trackId") ?: 0, mediaMetadata.title?.toString().orEmpty(),
+        mediaMetadata.artist?.toString().orEmpty(), manual, extras?.getLong("durationMs") ?: 0,
+        QueueOrigin.read(extras?.getString("origin"), manual), PlaybackRef.read(extras?.getString("playbackRef")),
+        wholeLibrary = extras?.getBoolean("wholeLibrary") == true)
+}
+
 /** One service Player owns the occurrence timeline and one native callback output. */
 @androidx.annotation.OptIn(UnstableApi::class)
 class SoundQLibraryService : MediaLibraryService() {
@@ -44,9 +53,7 @@ class SoundQLibraryService : MediaLibraryService() {
     private var arrangementItems:List<MediaItem>?=null
     private var pendingArrangement:Pair<AcceptedArrangement,Long>?=null
     private fun sourceOccurrences():List<QueueOccurrence> = (0 until player.mediaItemCount).map {i ->
-        val m=player.getMediaItemAt(i);val e=m.mediaMetadata.extras
-        QueueOccurrence(m.mediaId,e?.getLong("trackId") ?: 0,m.mediaMetadata.title?.toString().orEmpty(),m.mediaMetadata.artist?.toString().orEmpty(),e?.getBoolean("manual")==true,e?.getLong("durationMs") ?: 0,QueueOrigin.read(e?.getString("origin"),e?.getBoolean("manual")==true),PlaybackRef.read(e?.getString("playbackRef")),
-            wholeLibrary=e?.getBoolean("wholeLibrary")==true)
+        player.getMediaItemAt(i).sourceOccurrence()
     }
     private fun arrangementCurrent(accepted:AcceptedArrangement):Boolean {
         val scope=account ?: return false
@@ -287,7 +294,7 @@ class SoundQLibraryService : MediaLibraryService() {
         session=MediaLibrarySession.Builder(this,transport,Callback()).setBitmapLoader(artwork).setSessionActivity(activity).build()
         graph.contextStarts.discoveryPreview = previewHandoff
         (player as? NativeCallbackPlayer)?.let { native ->
-            catalogListening = CatalogListening(graph, native, jobs, ::mayPreview, { radio?.retire() }, ::playPreparedPreview) { page, row, from, wire, valid ->
+            catalogListening = CatalogListening(graph, native, jobs, ::mayPreview, { radio?.retire() }, ::playPreparedPreview, ::radioHistory) { page, row, from, wire, valid ->
                 val track = row.track
                 if (!valid() || !QueuePolicy.acceptsAppend(ordinaryItems().size, 1)) return@CatalogListening false
                 val item = resolve(listOf(MediaItem.Builder().setMediaId(track.id.value.toString()).build()), remoteTrack = track)
@@ -398,12 +405,14 @@ class SoundQLibraryService : MediaLibraryService() {
         }
     }
 
+    private fun radioHistory(selected: TrackId) = radio?.recent(selected.value)?.map(::TrackId) ?: listOf(selected)
+
     private interface RadioRecommendations {
         // Nonblocking and thread-safe: null unless the accepted preference enables radio.
         fun modeRevision(): Long?
         fun bind(scope: AccountScope, anchor: MediaItem, track: TrackId, withdraw: () -> Unit): Boolean
         fun unbind()
-        fun onAccepted(row: RadioRecommendation): () -> Unit
+        fun onConsumed(row: RadioRecommendation, played: Boolean): () -> Unit
         fun fetch(scope: AccountScope, request: RadioRequest, current: () -> Boolean): List<RadioRecommendation>
     }
 
@@ -471,23 +480,14 @@ class SoundQLibraryService : MediaLibraryService() {
                     .takeWhile { it is RadioRecommendation }.filterIsInstance<RadioRecommendation>()
             }
         }
-        override fun onAccepted(row: RadioRecommendation): () -> Unit {
+        override fun onConsumed(row: RadioRecommendation, played: Boolean): () -> Unit {
             val page = cursor ?: return {}
             val snapshot = page.state.value
-            return { page.acceptStandby(snapshot, row) }
+            return { page.acceptStandby(snapshot, row, if (played) radioHistory(row.track.id) else snapshot.recent) }
         }
     }
 
     private fun sameRadioAccount(a: AccountScope, b: AccountScope) = a.epoch == b.epoch && a.accountId == b.accountId
-
-    // Called only at the true traversal end. Excluding the entire unfiltered Library
-    // would leave no candidates. Heard tracks remain excluded by RadioTailPolicy.
-    private fun radioExclusion(item: MediaItem, current: String): Long? {
-        val extras = item.mediaMetadata.extras ?: return null
-        if (item.mediaId != current && extras.getBoolean("wholeLibrary") &&
-            extras.getString("origin") == "Context" && !extras.getBoolean("manual")) return null
-        return extras.getLong("trackId").takeIf { it > 0 }
-    }
 
     private fun NativeCallbackPlayer.recommendationOwner() = captureNaturalSuccessorOwner(
         contextRadio = graph.listeningPreferences.state.value.mode == EndOfQueue.ContextRadio,
@@ -518,9 +518,9 @@ class SoundQLibraryService : MediaLibraryService() {
             },
             read = recommendations::fetch,
             eligibleId = { row -> row.track.let { track -> track.id.value.takeIf { track.durationMs > 0 && track.title.isNotBlank() } } },
-            stage = { scope, owner, row, current -> stageRecommendation(native, scope, owner, row, current, recommendations.onAccepted(row)) },
+            stage = { scope, owner, row, current -> stageRecommendation(native, scope, owner, row, current, recommendations.onConsumed(row, played = true)) },
             sameAccount = ::sameRadioAccount,
-            skip = { recommendations.onAccepted(it).invoke() },
+            skip = { recommendations.onConsumed(it, played = false).invoke() },
             preservePage = { graph.listeningPreferences.state.value.mode == EndOfQueue.ContextRadio },
         )
         radio = driver
