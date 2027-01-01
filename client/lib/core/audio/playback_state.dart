@@ -21,7 +21,7 @@ import '../stems/prepared_stem_manifest.dart';
 import '../engine/playback_engine.dart';
 import '../engine/voice.dart' show JustAudioVoice;
 import '../engine/voice_pool.dart'
-    show AuthoredSeekRejection, VoicePlayAlongCapture;
+    show AuthoredSeekRejection, CandidateLoadFailure, VoicePlayAlongCapture;
 import '../storage/secure_storage.dart' show AuthSessionScope, SecureStorage;
 import '../engine/native_playback_backend.dart';
 import '../engine/tempo_automation.dart';
@@ -307,7 +307,40 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   bool get shuffleEnabled => _shuffleEnabled;
   LoopMode get loopMode => _queueController.loopMode;
   bool get _shuffleEnabled => _queueController.shuffleEnabled;
-  bool get canSkipNext => _catalog?.canSkip ?? _queueController.canSkipNext;
+  bool get canSkipNext =>
+      _catalog?.canSkip ?? (_queueController.canSkipNext || _canSkipToRadio);
+  bool get _canSkipToRadio =>
+      _endOfQueueMode == EndOfQueueMode.contextRadio &&
+      _availableRadioSource != null &&
+      _mixPreview == null &&
+      _accountRetirement == null &&
+      _catalogIntent == null &&
+      !_isResolvingSignedUrl &&
+      _resolvingQueueEdits == 0 &&
+      _hasRadioTail &&
+      _queueController.ordinaryRadioPlaying;
+
+  String? _radioOwner(MediaItem? item) {
+    final owner = item?.extras?['likedAccountId'];
+    if (owner is! String ||
+        owner.isEmpty ||
+        item == null ||
+        item.extras?['audioUnavailable'] == true ||
+        item.extras?['preparedAudio'] == true ||
+        (localArtifactPath(item) == null &&
+            issuedRemoteUrlForItem(item) == null)) {
+      return null;
+    }
+    return owner;
+  }
+
+  bool get _hasRadioTail {
+    if (_radioOwner(currentItem) == null) return false;
+    final page = _playbackContext?.recommendations ?? _songPage;
+    if (page == null || page.sources != RadioSources.all) return true;
+    return page.current && (page.rows?.isEmpty != true || page.depleted);
+  }
+
   bool get canSkipPrevious => _queueController.canSkipPrevious;
   bool get hasPreviousInPlayOrder => _queueController.hasPreviousInPlayOrder;
 
@@ -1555,6 +1588,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         }
         notifyListeners();
       }),
+      _queueController.engine.ordinaryPlaybackAdvances.listen((advance) {
+        if (advance.toMs < _queueController.engine.durationMs) _warmRadio();
+      }),
       _queueController.positionStream.listen((pos) {
         notifyListeners();
       }),
@@ -1656,6 +1692,52 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       _retireLibraryEnd();
     }
   }
+
+  // The ordinary rank POST also wakes backend preparation. Don't borrow a
+  // renderer, hold an expiring grant or consume a row before handoff.
+  Object? _warmRank;
+  void _warmRadio() {
+    if (_disposed ||
+        _endOfQueueMode != EndOfQueueMode.contextRadio ||
+        _mixPreview != null ||
+        _isResolvingSignedUrl ||
+        _catalogIntent != null ||
+        _accountRetirement != null ||
+        _continuationAttempt != null ||
+        _resolvingQueueEdits != 0) {
+      return;
+    }
+    final page = recommendations;
+    if (page == null || page.failed || (page.rows != null && !page.depleted)) {
+      return;
+    }
+    final rank = page.warmToken;
+    if (identical(rank, _warmRank) || !_queueController.ordinaryRadioPlaying) {
+      return;
+    }
+    final scope = _signedAudioUrlService.captureRequestScope();
+    if (_radioOwner(currentItem) == null ||
+        scope == null ||
+        !page.api.client.acceptsAuthSession(scope)) {
+      return;
+    }
+    _warmRank = rank;
+    unawaited(page.read(next: true, queue: _radioIds));
+  }
+
+  bool get _implicitLibrary =>
+      _endOfQueueMode == EndOfQueueMode.contextRadio &&
+      _playbackContext?.kind == PlaybackContextKind.library &&
+      _playbackContext?.implicitLibrary == true;
+
+  Set<int> get _radioIds => _queueController
+      .radioExclusions(implicitLibrary: _implicitLibrary)
+      .map((item) => item.id)
+      .followedBy(_recentTrackIds.reversed)
+      .map(int.tryParse)
+      .whereType<int>()
+      .where(RadioRecommendations.validTrackId)
+      .toSet();
 
   void _retireLibraryEnd() {
     if (_catalog == null) {
@@ -1962,6 +2044,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         if (!current()) return;
         _persistAdmittedQueue();
         await _queueController.play(guard: guard);
+        if (current()) context?.recommendations?.beginPlaylistPlayback();
       }, shouldRetry: recoverSigner ? canRetry : null);
     },
         generation: generation,
@@ -3454,6 +3537,32 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         await _resumeAfterStream(buffer);
       } else if (buffer.radio) {
         await _listen(buffer, current: () => true, advancing: true);
+      }
+      return;
+    }
+    if (!_queueController.canSkipNext && _canSkipToRadio) {
+      final page = recommendations;
+      if (page == null) return;
+      _cancelContinuation();
+      final command = ++_transportCommandGeneration;
+      final play = _playRequestGeneration;
+      final revision = page.revision;
+      bool current() =>
+          !_disposed &&
+          command == _transportCommandGeneration &&
+          play == _playRequestGeneration &&
+          _accountRetirement == null &&
+          _resolvingQueueEdits == 0 &&
+          identical(page, recommendations) &&
+          page.revision == revision;
+      final event = await _queueController.parkRadioNext(current);
+      if (event == null) return;
+      try {
+        if (current()) await _continueRecommendations(event);
+      } finally {
+        if (_queueController.isCurrentExhaustion(event)) {
+          _queueController.cancelContinuation();
+        }
       }
       return;
     }

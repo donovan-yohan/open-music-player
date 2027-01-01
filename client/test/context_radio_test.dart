@@ -1,3 +1,7 @@
+import 'package:open_music_player/core/services/liked_tracks_state.dart';
+import 'package:open_music_player/core/audio/playback_state.dart'
+    show AudioPlaybackDefaults;
+import 'package:open_music_player/core/services/library_service.dart';
 import 'package:open_music_player/core/services/playlist_service.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart' as riverpod;
@@ -30,6 +34,338 @@ Map<String, dynamic> ranked(List<Object> rows) =>
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() => SharedPreferences.setMockInitialValues({}));
+  test('explicit radio Next does not restart outgoing cue under crossfade',
+      () async {
+    final f = CatalogPlaybackFixture(
+        override: (o) => o.path == '/radio/recommendations'
+            ? jsonReply(ranked([owned(11)]))
+            : null)
+      ..accountId = 'A';
+    addTearDown(f.dispose);
+    final p = f.player
+      ..setDiscoveryRadioSource(f.catalog)
+      ..setEndOfQueueMode(EndOfQueueMode.contextRadio);
+    await p.applyAudioDefaults(
+        const AudioPlaybackDefaults(defaultCrossfadeMs: 3000));
+    await p.playQueue([local(7)]);
+    f.advance(1000);
+    await pumpEventQueue();
+    await p.skipToNext();
+    expect(p.currentItem?.id, '11');
+    expect(f.plays.map((u) => u.pathSegments.last), ['7.mp3', '11.mp3']);
+  });
+  test('empty warm page does not park the playing tail', () async {
+    final f = CatalogPlaybackFixture(
+        override: (o) =>
+            o.path == '/radio/recommendations' ? jsonReply(ranked([])) : null)
+      ..accountId = 'A';
+    addTearDown(f.dispose);
+    final p = f.player
+      ..setDiscoveryRadioSource(f.catalog)
+      ..setEndOfQueueMode(EndOfQueueMode.contextRadio);
+    await p.playQueue([local(7)]);
+    f.advance(1000);
+    await pumpEventQueue();
+    expect(p.recommendations?.rows, isEmpty);
+    expect(p.canSkipNext, isFalse);
+    await p.skipToNext();
+    expect(p.isPlaying, isTrue);
+  });
+  for (final action in [
+    'pause',
+    'seek',
+    'off',
+    'offline',
+    'manual',
+    'replace',
+    'auth'
+  ]) {
+    test('held warm rank cannot resume superseded Next: $action', () async {
+      final release = Completer<void>();
+      final entered = Completer<void>();
+      final f = CatalogPlaybackFixture(override: (o) async {
+        if (o.path != '/radio/recommendations') return null;
+        entered.complete();
+        await release.future;
+        return jsonReply(ranked([owned(11), owned(12)]));
+      })
+        ..accountId = 'A';
+      addTearDown(f.dispose);
+      final p = f.player
+        ..setDiscoveryRadioSource(f.catalog)
+        ..setEndOfQueueMode(EndOfQueueMode.contextRadio);
+      await p.playQueue([local(7)]);
+      f.advance(1000);
+      await entered.future.timeout(const Duration(seconds: 2));
+      expect(p.isPlaying, isTrue);
+      final skip = p.skipToNext();
+      try {
+        await pumpEventQueue();
+        expect(p.isPlaying, isFalse);
+        expect(p.queue.single.id, '7');
+        switch (action) {
+          case 'pause':
+            await p.pause();
+          case 'seek':
+            await p.seek(const Duration(seconds: 2));
+          case 'off':
+            p.setEndOfQueueMode(EndOfQueueMode.off);
+            p.setEndOfQueueMode(EndOfQueueMode.contextRadio);
+          case 'offline':
+            p.setDiscoveryRadioSource(null);
+            p.setDiscoveryRadioSource(f.catalog);
+          case 'manual':
+            await p.playNext(local(9));
+          case 'replace':
+            await p.playQueue([local(8)]);
+          case 'auth':
+            f.wire.storage.beginAuthIntent();
+            await p.retireAccount();
+        }
+      } finally {
+        release.complete();
+      }
+      await skip.timeout(const Duration(seconds: 2));
+      expect(
+          f.loads.where(
+              (u) => u.path.endsWith('/11.mp3') || u.path.endsWith('/12.mp3')),
+          isEmpty);
+      expect(
+          p.queue.map((i) => i.id),
+          switch (action) {
+            'replace' => ['8'],
+            'manual' => ['7', '9'],
+            'auth' => <String>[],
+            _ => ['7']
+          });
+      expect(p.isPlaying, action == 'replace');
+    });
+  }
+  test('deliberate Library list excludes unplayed prefix on late enable',
+      () async {
+    final f = CatalogPlaybackFixture(
+        override: (o) => o.path == '/radio/recommendations'
+            ? jsonReply(ranked([owned(7), owned(11)]))
+            : null)
+      ..accountId = 'A';
+    addTearDown(f.dispose);
+    final p = f.player..setDiscoveryRadioSource(f.catalog);
+    await p.playQueue([local(7), local(8)],
+        startIndex: 1,
+        context: const PlaybackContext(
+            kind: PlaybackContextKind.library, label: 'Liked'));
+    p.setEndOfQueueMode(EndOfQueueMode.contextRadio);
+    f.advance(1000);
+    await pumpEventQueue();
+    expect(f.wire.requests.single.data['excludeTrackIds'], containsAll([7, 8]));
+    f.advance(59001);
+    await pumpEventQueue();
+    expect(p.currentItem?.id, '11');
+  });
+  for (final playlist in [false, true]) {
+    test(
+        'variation follows preview and offsets, changes on restart playlist=$playlist',
+        () async {
+      final wire = <Map>[];
+      final f = CatalogPlaybackFixture(override: (o) {
+        if (o.path != '/radio/recommendations') return null;
+        wire.add(o.data as Map);
+        return jsonReply(ranked([
+          for (var i = 0; i < 5; i++)
+            owned(11 + i + (o.data['offset'] as int? ?? 0))
+        ]));
+      })
+        ..accountId = 'A';
+      addTearDown(f.dispose);
+      final p = f.player
+        ..setDiscoveryRadioSource(f.catalog)
+        ..setEndOfQueueMode(EndOfQueueMode.contextRadio);
+      RecommendationPage visit() => RecommendationPage.playlist(
+          f.catalog, Playlist.fromJson(playlistDetail(tracks: [7])))!;
+      final page = playlist ? visit() : null;
+      await page?.read(queue: List.generate(140, (i) => 200 + i));
+      Future<void> start() => p.playQueue([local(7)],
+          context: playlist
+              ? PlaybackContext(
+                  kind: PlaybackContextKind.playlist,
+                  label: 'Test',
+                  id: '14',
+                  recommendations: page)
+              : null);
+      await start();
+      await p.recommendations!.read();
+      expect(wire.single['variation'], isA<int>());
+      if (playlist) expect(visit(), same(page));
+      for (var id = 11; id < 16; id++) {
+        f.advance(60001);
+        await pumpEventQueue();
+        expect(p.currentItem?.id, '$id');
+      }
+      f.advance(1000);
+      await pumpEventQueue();
+      expect(wire, hasLength(2));
+      if (playlist) expect(wire.last['offset'], 5);
+      expect(wire.last['variation'], wire.first['variation']);
+      await start();
+      await p.recommendations!.read();
+      expect(wire, hasLength(3));
+      expect(wire.last['variation'], isNot(wire.first['variation']));
+      expect(wire.last['offset'], isNull);
+    });
+  }
+  for (final skip in [false, true]) {
+    test('failed candidate Load advances only the same page skip=$skip',
+        () async {
+      final f = CatalogPlaybackFixture(
+          override: (o) => o.path == '/radio/recommendations'
+              ? jsonReply(ranked([owned(11), owned(12), owned(13)]))
+              : null)
+        ..accountId = 'A'
+        ..rejectLoad = Uri.file('/fixture/11.mp3');
+      addTearDown(f.dispose);
+      final p = f.player
+        ..setDiscoveryRadioSource(f.catalog)
+        ..setEndOfQueueMode(EndOfQueueMode.contextRadio);
+      await p.playQueue([local(7)]);
+      if (skip) {
+        await p.skipToNext();
+      } else {
+        f.advance(60001);
+      }
+      await pumpEventQueue();
+      expect(f.loads, contains(f.rejectLoad));
+      expect(p.queue.map((i) => i.id), ['7', '12']);
+      expect(p.isPlaying, isTrue);
+      expect(f.plays.map((u) => u.pathSegments.last), ['7.mp3', '12.mp3']);
+      expect((p.recommendations!.rows!.single as OwnedPick).track.id, 13);
+    });
+  }
+  for (final useStream in [false, true]) {
+    test(
+        'tail Next uses active order without waiting for EOF stream=$useStream',
+        () async {
+      final f = CatalogPlaybackFixture(
+          override: (o) => o.path == '/radio/recommendations'
+              ? jsonReply(
+                  ranked([if (useStream) stream(), owned(11), owned(12)]))
+              : null)
+        ..accountId = 'A';
+      addTearDown(f.dispose);
+      final p = f.player
+        ..setDiscoveryRadioSource(f.catalog)
+        ..setEndOfQueueMode(EndOfQueueMode.contextRadio);
+      await p.playQueue([local(7), local(8)]);
+      await p.playNext(local(9));
+      for (final id in [
+        '9',
+        '8',
+        if (useStream) 'catalog:$songId',
+        '11',
+        '12'
+      ]) {
+        f.advance(1000);
+        await pumpEventQueue();
+        expect(p.canSkipNext, isTrue, reason: id);
+        await p.skipToNext();
+        await pumpEventQueue();
+        expect(p.currentItem?.id, id);
+        expect(p.isPlaying, isTrue);
+      }
+      await p.pause();
+      expect(p.canSkipNext, isFalse);
+    });
+  }
+  test('warm rank during playback and again after consumption without Queue UI',
+      () async {
+    var reads = 0;
+    final f = CatalogPlaybackFixture(
+        override: (o) => o.path == '/radio/recommendations'
+            ? jsonReply(ranked([owned(10 + ++reads)]))
+            : null)
+      ..accountId = 'A';
+    addTearDown(f.dispose);
+    final p = f.player..setDiscoveryRadioSource(f.catalog);
+    await p.playQueue([local(7)]);
+    await p.pause();
+    p.setEndOfQueueMode(EndOfQueueMode.contextRadio);
+    await pumpEventQueue();
+    expect(reads, 0);
+    await p.play();
+    f.advance(1000);
+    await pumpEventQueue();
+    expect(reads, 1);
+    expect(p.queue.single.id, '7');
+    expect(f.plays.last.path, endsWith('7.mp3'));
+    f.advance(59001);
+    await pumpEventQueue();
+    expect(p.currentItem?.id, '11');
+    f.advance(1000);
+    await pumpEventQueue();
+    expect(reads, 2);
+    p.setEndOfQueueMode(EndOfQueueMode.off);
+    f.advance(60001);
+    await pumpEventQueue();
+    expect(p.isPlaying, isFalse);
+    expect(p.queue.last.id, '11');
+  });
+  for (final filtered in [false, true]) {
+    testWidgets(
+        'late Queue toggle preserves Library remainder, filtered=$filtered',
+        (tester) async {
+      final f = CatalogPlaybackFixture(
+          override: (o) => switch (o.path) {
+                '/library' => jsonReply({
+                    'total': 4,
+                    'tracks': [
+                      for (final id in [7, 8, 9, 10])
+                        {'id': id, 'title': 'Owned $id', 'duration_ms': 60000}
+                    ]
+                  }),
+                '/radio/recommendations' => jsonReply(ranked(
+                    [owned(9), owned(7), owned(8), owned(11), owned(12)])),
+                _ => null,
+              })
+        ..accountId = 'A';
+      final p = f.player..setEndOfQueueMode(EndOfQueueMode.off);
+      final likes = LikedTracksState(LibraryService(f.wire.api));
+      addTearDown(likes.dispose);
+      await mount(tester, f, library: true, likes: likes);
+      try {
+        if (filtered) await tap(tester, find.text('Rock'));
+        await tap(tester, find.text('Owned 9'));
+        expect(p.queue.map((i) => i.id), ['7', '8', '9', '10']);
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString('app_settings', '{"endOfQueueMode":"off"}');
+        final container = riverpod.ProviderContainer(
+            overrides: [sharedPreferencesProvider.overrideWithValue(prefs)]);
+        addTearDown(container.dispose);
+        container.listen(settingsProvider.select((s) => s.endOfQueueMode),
+            (_, mode) {
+          p.setEndOfQueueMode(mode);
+          p.setDiscoveryRadioSource(
+              mode == EndOfQueueMode.contextRadio ? f.catalog : null);
+        });
+        Navigator.of(tester.element(find.text('Owned 7'))).push(
+            MaterialPageRoute<void>(
+                builder: (_) => riverpod.UncontrolledProviderScope(
+                    container: container, child: const QueueScreen())));
+        await settleCatalog(tester);
+        await tap(tester, find.text('Radio after queue'));
+        expect(p.endOfQueueMode, EndOfQueueMode.contextRadio);
+        for (final id in [
+          '10',
+          if (filtered) ...['11', '12'] else ...['7', '8']
+        ]) {
+          f.advance(60001);
+          await settleCatalog(tester);
+          expect(p.currentItem?.id, id);
+          expect(p.isPlaying, isTrue);
+        }
+      } finally {
+        await finish(tester, f);
+      }
+    });
+  }
   test(
       'empty personal pages are coalesced, with a fresh variation per Library start',
       () async {
@@ -307,6 +643,7 @@ void main() {
       expect(page.rows, hasLength(4));
       expect(f.wire.requests.single.data, {
         'context': 'playlist',
+        'variation': isA<int>(),
         'mode': 'playlist',
         'sources': 'all',
         'limit': 5,
@@ -328,8 +665,15 @@ void main() {
                 '${f.wire.requests.map((r) => r.path)} ${p.queue.map((e) => e.id)}');
         expect(p.isPlaying, isTrue);
       }
-      expect(f.wire.requests.where((r) => r.path == '/radio/recommendations'),
-          hasLength(1));
+      final requests =
+          f.wire.requests.where((r) => r.path == '/radio/recommendations');
+      expect(requests, hasLength(1));
+      f.advance(1000);
+      await pumpEventQueue();
+      // A second POST warms the next page only after rank 12 starts.
+      expect(requests, hasLength(2));
+      expect(requests.last.data['variation'], requests.first.data['variation']);
+      expect(requests.last.data['excludeTrackIds'], containsAll([9, 11, 12]));
       expect(page.rows, isEmpty);
       expect(p.queue.map((e) => e.id), ['7', '9', '8', '11', '12']);
     });

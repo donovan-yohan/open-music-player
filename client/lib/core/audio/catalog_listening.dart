@@ -235,7 +235,7 @@ extension _CatalogListening on PlaybackState {
   Future<void> _continueRecommendations(Object event) async {
     final page = recommendations;
     final item = currentItem;
-    final owner = item?.extras?['likedAccountId'];
+    final owner = _radioOwner(item);
     final scope = _signedAudioUrlService.captureRequestScope();
     final libraryOnly = page?.sources == RadioSources.library;
     bool eligible() => libraryOnly
@@ -243,17 +243,12 @@ extension _CatalogListening on PlaybackState {
         : _queueController.isCurrentDiscoveryExhaustion(event);
     if (page == null ||
         item == null ||
-        owner is! String ||
-        owner.isEmpty ||
+        owner == null ||
         scope == null ||
         !page.api.client.acceptsAuthSession(scope) ||
         _mixPreview != null ||
         _isResolvingSignedUrl ||
         _resolvingQueueEdits != 0 ||
-        item.extras?['audioUnavailable'] == true ||
-        item.extras?['preparedAudio'] == true ||
-        (localArtifactPath(item) == null &&
-            issuedRemoteUrlForItem(item) == null) ||
         !eligible()) {
       return;
     }
@@ -316,13 +311,8 @@ extension _CatalogListening on PlaybackState {
         await open(station, valid);
         return;
       }
-      final ids = queue.reversed
-          .map((item) => item.id)
-          .followedBy(_recentTrackIds.reversed)
-          .map(int.tryParse)
-          .whereType<int>()
-          .where(RadioRecommendations.validTrackId)
-          .toSet();
+      final implicitLibrary = _implicitLibrary;
+      final ids = _radioIds;
       // Count a cached preview as page one. Each refused rank is consumed
       // before looking at the next, so refills carry the same EOF exclusions.
       var pages = 0;
@@ -391,11 +381,19 @@ extension _CatalogListening on PlaybackState {
               page.consume(pick);
               continue;
             }
-            await _queueController.continueExhaustedQueue(
-                event, [markOrigin(resolved.single, queueOriginContinuation)],
-                radio: true,
-                stillCurrent: () =>
-                    active() && !page.hidden(track.id) && commandsCurrent());
+            try {
+              await _queueController.continueExhaustedQueue(
+                  event, [markOrigin(resolved.single, queueOriginContinuation)],
+                  implicitLibrary: implicitLibrary,
+                  candidateCurrent: libraryOnly ? null : owned,
+                  radio: true,
+                  stillCurrent: () =>
+                      active() && !page.hidden(track.id) && commandsCurrent());
+            } on CandidateLoadFailure {
+              if (page.sources != RadioSources.all || !owned()) return;
+              page.consume(pick);
+              continue;
+            }
             if (currentItem?.id == track.id.toString() &&
                 revision == page.revision) {
               page.consume(pick);

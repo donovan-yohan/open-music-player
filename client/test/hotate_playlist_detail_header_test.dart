@@ -62,6 +62,7 @@ void main() {
     expect(jsonDecode(http.requests.last.body), {
       'mode': 'playlist',
       'context': 'playlist',
+      'variation': isA<int>(),
       'sources': 'all',
       'playlistId': 7,
       'limit': 5,

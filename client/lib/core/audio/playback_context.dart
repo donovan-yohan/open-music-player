@@ -15,11 +15,15 @@ class PlaybackContext {
   final String? id;
   final RecommendationPage? recommendations;
 
+  /// Only the unfiltered Library row tap, never Play all or a filtered list.
+  final bool implicitLibrary;
+
   const PlaybackContext({
     required this.kind,
     required this.label,
     this.id,
     this.recommendations,
+    this.implicitLibrary = false,
   });
 
   @override
@@ -27,10 +31,11 @@ class PlaybackContext {
       other is PlaybackContext &&
       other.kind == kind &&
       other.label == label &&
-      other.id == id;
+      other.id == id &&
+      other.implicitLibrary == implicitLibrary;
 
   @override
-  int get hashCode => Object.hash(kind, label, id);
+  int get hashCode => Object.hash(kind, label, id, implicitLibrary);
 
   @override
   String toString() => 'PlaybackContext($kind, $label, $id)';

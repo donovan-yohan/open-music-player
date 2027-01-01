@@ -657,6 +657,7 @@ class VoicePool {
       {required String cueId,
       required bool Function() commit,
       bool Function()? canLoad,
+      bool classifyLoadFailure = false,
       Set<String>? authoredRenewalCueIds}) async {
     if (authoredRenewalCueIds != null) {
       return _prepareAuthoredRenewal(
@@ -683,6 +684,7 @@ class VoicePool {
           forceSeek: true,
           validateResolvedIdentities: true,
           renewalCueId: cueId,
+          classifyLoadFailure: classifyLoadFailure,
           renewalCanLoad: canLoad);
       if (canLoad?.call() == false) return false;
       preparedForPublication = ownsModel();
@@ -992,6 +994,7 @@ class VoicePool {
       {bool forceSeek = false,
       bool validateResolvedIdentities = false,
       String? renewalCueId,
+      bool classifyLoadFailure = false,
       bool Function()? stillCurrent,
       bool Function()? renewalCanLoad,
       Map<String, MixClip>? authoredTrial,
@@ -1023,6 +1026,7 @@ class VoicePool {
             forceSeek: forceSeek,
             validateResolvedIdentities: validateResolvedIdentities,
             renewalCueId: renewalCueId,
+            classifyLoadFailure: classifyLoadFailure,
             stillCurrent: stillCurrent,
             renewalCanLoad: renewalCanLoad,
             authoredTrial: authoredTrial,
@@ -1055,6 +1059,7 @@ class VoicePool {
       {bool forceSeek = false,
       bool validateResolvedIdentities = false,
       String? renewalCueId,
+      bool classifyLoadFailure = false,
       bool Function()? stillCurrent,
       bool Function()? renewalCanLoad,
       Map<String, MixClip>? authoredTrial,
@@ -1083,7 +1088,9 @@ class VoicePool {
     final renewalWindow = renewalCueId == null && !selective
         ? null
         : _RenewalLoadWindow(_renewalLoadTimeout,
-            canLoad: renewalCanLoad, preservePeers: selective);
+            canLoad: renewalCanLoad,
+            classifyLoadFailure: classifyLoadFailure,
+            preservePeers: selective);
     final active = authoredTrial?.values.toList(growable: false) ??
         _eligibleClips(_model.activeClipsAt(globalMs)).toList(growable: false);
     final activeIds = active.map((clip) => clip.id).toSet();
@@ -1822,6 +1829,14 @@ class VoicePool {
       try {
         await loadSource();
       } catch (error, stack) {
+        if (renewal?.classifyLoadFailure == true &&
+            enteredLoad &&
+            !expired &&
+            error is! VoiceCapacityException &&
+            error is! TimeoutException &&
+            valid()) {
+          Error.throwWithStackTrace(CandidateLoadFailure(error), stack);
+        }
         if (!clip.authoredArrangement ||
             renewal != null ||
             !enteredLoad ||
@@ -3245,10 +3260,21 @@ class _SourceReadScope {
   bool revoked = false;
 }
 
+/// Only an entered decoder Load that returned an error, never a timeout,
+/// resolver failure, lost owner, capacity refusal or failed playback command.
+final class CandidateLoadFailure implements Exception {
+  const CandidateLoadFailure(this.cause);
+  final Object cause;
+}
+
 /// One budget for the selected incumbent's retirement and replacement Load.
 /// Racing an ACK never cancels or transfers its per-voice native tail.
 class _RenewalLoadWindow {
-  _RenewalLoadWindow(this.duration, {this.canLoad, this.preservePeers = false});
+  _RenewalLoadWindow(this.duration,
+      {this.canLoad,
+      this.classifyLoadFailure = false,
+      this.preservePeers = false});
+  final bool classifyLoadFailure;
 
   final Duration duration;
   final bool Function()? canLoad;
