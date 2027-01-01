@@ -259,6 +259,7 @@ func (w *radioWindow) personalize(c *radio.Candidate, rec catalog.Record) {
 	loneSave := c.ID > 0 && w.profile.IsLoneSave(c.Artist, c.Title)
 	if !loneSave {
 		f.Preference = w.profile.Affinity(c.Artist, c.Title)
+		f.LibraryMatch = w.profile.LibraryArtist(c.Artist)
 	}
 	if rec.MBID == "" {
 		return
@@ -271,6 +272,9 @@ func (w *radioWindow) personalize(c *radio.Candidate, rec catalog.Record) {
 			continue // the same credit can also return as an artist-only seed
 		}
 		score, _, _ := seed.Connection(rec)
+		if score > 0 && seed.FromLibrary {
+			f.LibraryMatch = true
+		}
 		f.Preference = max(f.Preference, score*10)
 	}
 }

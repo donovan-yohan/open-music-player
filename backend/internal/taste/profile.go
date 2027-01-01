@@ -31,7 +31,7 @@ type Profile struct {
 	Songs         []Song
 	OnlineArtists []string
 	active        []Song          // before adding passive Library saves, for legacy callers
-	library       map[string]bool // artist credits supported by current membership
+	library       map[string]Song // strongest current Library sample per credit
 }
 
 // WithListening builds the local projection without altering reviewed imports.
@@ -39,10 +39,13 @@ func (p Profile) WithListening(engaged, saved []Song) Profile {
 	if len(engaged)+len(saved) == 0 {
 		return p
 	}
-	p.library = make(map[string]bool)
+	p.library = make(map[string]Song)
 	for _, songs := range [][]Song{engaged, saved} {
 		for _, s := range songs {
-			p.library[Key(s.Artist)] = true
+			name := Key(s.Artist)
+			if prev, ok := p.library[name]; !ok || CompareSongs(s, prev) < 0 {
+				p.library[name] = s
+			}
 		}
 	}
 	p.active = MergeSongs(p.Songs, engaged)
@@ -94,9 +97,10 @@ func (s Song) Valid() bool {
 // An artist's strongest track sets a floor. Additional songs help, but a
 // 100-song compilation cannot drown out a frequently played single.
 type Artist struct {
-	Sample   Song
-	Strength int
-	LoneSave bool // only one saved title, without a play, favorite or import
+	Sample      Song
+	Strength    int
+	FromLibrary bool
+	LoneSave    bool // only one saved title, without a play, favorite or import
 }
 
 type Index struct {
@@ -114,7 +118,8 @@ func (p Profile) Index() Index {
 		if !exists {
 			pos = len(i.Artists)
 			i.byName[name] = pos
-			i.Artists = append(i.Artists, Artist{LoneSave: p.library[name]})
+			_, local := p.library[name]
+			i.Artists = append(i.Artists, Artist{FromLibrary: local, LoneSave: local})
 		} else {
 			i.Artists[pos].LoneSave = false
 		}
@@ -130,6 +135,11 @@ func (p Profile) Index() Index {
 	for n := range i.Artists {
 		a := &i.Artists[n]
 		a.Strength = a.Sample.Weight + min(35, (a.Strength-a.Sample.Weight)/4)
+		// Imports can reinforce the artist but cannot replace the one
+		// representative title used for exact catalog resolution.
+		if a.FromLibrary {
+			a.Sample = p.library[Key(a.Sample.Artist)]
+		}
 	}
 	slices.SortFunc(i.Artists, func(a, b Artist) int {
 		return cmp.Or(cmp.Compare(b.Strength, a.Strength), strings.Compare(a.Sample.Artist, b.Sample.Artist))
@@ -141,7 +151,7 @@ func (p Profile) Index() Index {
 	if len(p.library) > 0 {
 		var local, supplemental []Artist
 		for _, a := range i.Artists {
-			if p.library[Key(a.Sample.Artist)] {
+			if a.FromLibrary {
 				local = append(local, a)
 			} else {
 				supplemental = append(supplemental, a)
@@ -159,6 +169,11 @@ func (p Profile) Index() Index {
 		i.byName[Key(a.Sample.Artist)] = n
 	}
 	return i
+}
+
+func (i Index) LibraryArtist(artist string) bool {
+	n, ok := i.byName[Key(artist)]
+	return ok && i.Artists[n].FromLibrary
 }
 
 func (i Index) Known(artist, title string) bool {

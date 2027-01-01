@@ -44,6 +44,7 @@ type Features struct {
 	Genre            string
 	LocalEnergy      *float64      // analyzed RMS energy, not on the catalog Vibe scale
 	Preference       int           // listener affinity, never an audio entitlement
+	LibraryMatch     bool          // taste evidence, independent of playback source
 	Connections      [MaxSeeds]int // verified relationships by original seed position
 	RecentRelease    bool
 	VerifiedArtistID uuid.UUID

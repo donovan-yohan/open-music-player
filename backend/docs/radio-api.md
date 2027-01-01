@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | `playlist` | A positive `playlistId` for the caller’s private playlist. No seeds. | Aggregate the list’s artist and genre evidence and compare up to eight evenly spaced tracks, including both ends. Prefer matches to the list over personal fallback. Exclude the entire membership. An empty list can use the profile alone. |
 | `song` | One to eight `seedTrackIds` in most-recent-first order or one `seedMbid`, never both. | Give the first song the most weight, including its catalog relationships. Fill gaps from the profile. |
-| `library` | Optional `seedTrackIds`, up to eight. | Explore the listener’s preferences, other work by familiar artists and related releases. Saved tracks can fill a cold start. |
+| `library` | Optional `seedTrackIds`, up to eight, most recent first. | With seeds, prefer context matches and give the first seed the most weight. Without seeds, start with personal shuffle. Saved tracks can fill a cold start. |
 
 A missing or inaccessible explicit seed or playlist yields an empty page. For a private playlist, only tracks still accessible in the listener’s Library contribute to sampling and artist or genre evidence. Removed songs do not invalidate the rest of the playlist. The server compares up to 256 of the most frequent artist/genre groups across the private playlist. A manually queued song is not a playlist edit.
 
@@ -38,7 +38,7 @@ Each choice contains exactly one `track` or `recording`, a `reason` (`same_artis
 
 Personal ranking starts from the listener’s current Library, even before a play or import. The server considers the latest 512 saves, 512 play events and 256 favorites in separate windows. A save counts less than a play. A skipped-only track in the event window does not seed taste. A single save can suggest other recordings, but needs another distinct title by that artist, a play, a favorite or a reviewed preference to promote itself above unrelated Library tracks. Bounded artist lookups start with Library artists and alternate with artists found only in reviewed YouTube or Spotify imports. Neither saves nor listening signals change import revisions or go to the optional artist matcher.
 
-For playlist and song requests, context matches come first, then personal matches, then tempo alone. Mix applies its transition requirement to all three groups. The same `variation` keeps the order stable for unchanged inputs; change it on refresh to explore alternatives within a group.
+Playlist, song and seeded Library requests rank context matches first. Personal fallback prefers Library-backed matches to import-only matches, even for unsaved recordings. A stronger imported title cannot replace a shared artist’s Library lookup sample. Tempo alone comes after personal matches. Mix requires a compatible transition in every group. The same `variation` keeps the order stable for unchanged inputs; change it on refresh to explore alternatives within a group.
 
 Keep the accepted order for the current account, context, membership and mode. Show that page after saved playlist rows. With continuation enabled, play manual requests and remaining explicit tracks before consuming the page. Do not rerank on navigation or when a track finishes. Skip unavailable choices, retain the rest and request another page with exclusions on exhaustion. Dismissal and refresh are not negative feedback or edits to the playlist.
 
@@ -50,7 +50,7 @@ All versions accept one JSON object of at most 4,096 bytes. Unknown, duplicated,
 
 ## Older Library-only clients
 
-Requests without `context` retain their original wire shapes for deployed clients. Do not retry a failed context request as an older version.
+Requests without `context` retain their original wire shapes for deployed clients. Like legacy `GET /starters`, explicit-mode v2 uses `ActiveIndex` for taste: reviewed imports, plays and favorites, not passive saves. Do not retry a failed context request as an older version.
 
 ### Request
 

@@ -4,11 +4,103 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/openmusicplayer/backend/internal/catalog"
+	"github.com/openmusicplayer/backend/internal/storage"
 	"github.com/openmusicplayer/backend/internal/taste"
 )
+
+func TestTasteLibraryRepresentativeSurvivesAbsentImport(t *testing.T) {
+	f := newCatalogFixture(t, CatalogOptions{})
+	saved := catalogSong(uuid.NewString(), "Local title")
+	more := catalogSong(saved.ArtistMBIDs[0], "Other title")
+	more.ReleaseDate = "2001-01-01"
+	f.importRows(0, 1, saved, more) // no standalone artist record
+	newRadioSeed(t, f.db, t.Context())(f.account, saved.Title, saved.Artist, "owned/local", 180000, 0)
+	check := func() {
+		t.Helper()
+		page := picksOf(t, f, f.account)
+		if len(page.Songs) != 1 || page.Songs[0].MBID != more.MBID {
+			t.Fatalf("lost Library sample: %+v", page)
+		}
+	}
+	check()
+	importsOf(t, f, f.account, replaceImport("none", "spotify", taste.Song{Artist: saved.Artist, Title: "Absent", Weight: 100}))
+	check()
+}
+
+func TestTasteLibraryLeadsLimitedRecommendations(t *testing.T) {
+	for _, source := range []string{"spotify", "youtube"} {
+		t.Run(source, func(t *testing.T) {
+			f := newCatalogFixture(t, CatalogOptions{})
+			var records, songs, releases []catalog.Record
+			var imports []taste.Song
+			day := time.Now().UTC().AddDate(0, 0, -1).Format(time.DateOnly)
+			for i := range 21 {
+				id := uuid.NewString()
+				artist := fmt.Sprintf("Group %d", i)
+				known, next, fresh := catalogSong(id, "Known"), catalogSong(id, "Next"), catalogSong(id, "Fresh")
+				known.Artist, next.Artist, fresh.Artist = artist, artist, artist
+				next.ReleaseDate, fresh.ReleaseDate = "2001-01-01", day
+				records = append(records, known, next, fresh)
+				songs, releases = append(songs, next), append(releases, fresh)
+				if i > 0 {
+					imports = append(imports, taste.Song{Artist: artist, Title: known.Title, Weight: 100})
+				}
+			}
+			f.importRows(0, 1, records...)
+			newRadioSeed(t, f.db, t.Context())(f.account, records[0].Title, records[0].Artist, "owned/local", 180000, 0)
+			importsOf(t, f, f.account, replaceImport("none", source, imports...))
+			page := picksOf(t, f, f.account)
+			check := func(label string, got []catalog.Entry, want []catalog.Record) {
+				t.Helper()
+				if len(got) != 20 || got[0].MBID != want[0].MBID {
+					t.Errorf("%s: expected Library first on full shelf; size=%d, Library index=%d", label, len(got), slices.IndexFunc(got, func(e catalog.Entry) bool { return e.MBID == want[0].MBID }))
+				}
+			}
+			check("songs", page.Songs, songs)
+			check("releases", page.Releases, releases)
+			local, supplement := f.grant(songs[0], false), f.grant(songs[1], false)
+			get := contextRadio(t, f, starterProbe(func(key string) (*storage.ObjectInfo, error) {
+				return &storage.ObjectInfo{Size: int64(len(f.objects.data[key]))}, nil
+			}))
+			for _, variation := range []int{0, 49} {
+				for offset, expected := range []string{local.SourceID, supplement.SourceID} {
+					body := fmt.Sprintf(`{"context":"library","mode":"playlist","sources":"catalog","limit":1,"variation":%d,"offset":%d}`, variation, offset)
+					rows := get(f.account, body)
+					if len(rows) != 1 || rows[0].Recording == nil || rows[0].Recording.SourceID != expected || rows[0].Recording.MBID != songs[offset].MBID {
+						t.Errorf("variation %d offset %d: expected grant %s for %s", variation, offset, expected, songs[offset].MBID)
+					}
+				}
+			}
+			f.count("user_library WHERE user_id=$1", 1, f.account)
+			f.count("play_events", 0)
+		})
+	}
+}
+
+func TestContextRadioLibrarySelectionBeforeFavorite(t *testing.T) {
+	f := newCatalogFixture(t, CatalogOptions{})
+	seed := newRadioSeed(t, f.db, t.Context())
+	anchor := seed(f.account, "Selected", "Group", "owned/anchor", 180000, 120)
+	match := seed(f.account, "Related", "Group", "owned/related", 180000, 120)
+	liked := seed(f.account, "Favorite", "Unrelated", "owned/favorite", 180000, 120)
+	f.mustExec(`INSERT INTO play_events(user_id,track_id) SELECT $1,$2 FROM generate_series(1,8)`, f.account, liked)
+	f.mustExec(`INSERT INTO track_favorites(user_id,track_id) VALUES($1,$2)`, f.account, liked)
+	get := contextRadio(t, f, radioPresentAudio{})
+	for _, mode := range []string{"playlist", "mix"} {
+		body := fmt.Sprintf(`{"context":"library","seedTrackIds":[%d],"mode":%q,"sources":"library","limit":1}`, anchor, mode)
+		if got := get(f.account, body); len(got) != 1 || got[0].Track.ID != match {
+			t.Errorf("%s: selected artist should precede unrelated favorite", mode)
+		}
+	}
+	if got := get(f.account, `{"context":"library","mode":"playlist","sources":"library","limit":1}`); len(got) != 1 || got[0].Track.ID != liked {
+		t.Error("unseeded shuffle lost favorite")
+	}
+}
 
 func TestTasteSavedLibrarySeedsPicksWithoutHistory(t *testing.T) {
 	f, provider := onlineFixture(t)

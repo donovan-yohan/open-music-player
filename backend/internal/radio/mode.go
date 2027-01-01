@@ -157,7 +157,7 @@ func (r Request) score(seeds []Seed, candidate Candidate) Match {
 		weight := math.Pow(.85, float64(seed.Position))
 		if r.context.Kind == "playlist" {
 			weight = 1 // an outlier at the end must not replace the group
-		} else if r.mode == Mix || r.context.Kind == "song" {
+		} else if r.mode == Mix || r.context.Kind == "song" || r.context.Kind == "library" {
 			weight = math.Ldexp(1, -seed.Position)
 		}
 		rank := c.Connections[seed.Position]
@@ -249,31 +249,25 @@ func (r Request) score(seeds []Seed, candidate Candidate) Match {
 	if r.context.Kind == "" {
 		return m
 	}
-	// Playlist and song suggestions exhaust real context matches before
-	// filling gaps from the account. Library radio instead explores taste
-	// across artists, including saved songs on a cold start.
+	// Keep explicit context ahead of personal fallback, even for a song
+	// selected from Library. Variation and artist turns stay within tiers.
 	switch {
-	case r.context.Kind == "library":
-		if m.Reason == "" && personal <= 0 {
-			if candidate.Recording != nil {
-				return Match{}
-			}
-		} else {
-			m.tier = 1
-		}
-		if m.Reason == "" {
-			m.Reason = YourTaste
-		}
-		m.strength += 2 * personal
 	case contextual:
+		m.tier = 4
+	case personal > 0 && (c.LibraryMatch || c.Favorite || c.Plays > 0):
+		m.tier = 3
+	case personal > 0 && (c.Preference > 0 || r.context.Kind == "library"):
 		m.tier = 2
-	case personal > 0 && (c.Preference > 0 || c.Favorite || c.Plays > 0):
-		// A familiar artist precedes tempo alone in both modes. Mix has
-		// already required a compatible transition for every tier.
-		m.tier = 1
-		if m.Reason == "" {
-			m.Reason = YourTaste
-		}
+	case m.Reason != "":
+		m.tier = 1 // tempo alone
+	case r.context.Kind == "library" && candidate.Recording != nil:
+		return Match{} // only owned songs can fill a cold start
+	}
+	if r.context.Kind == "library" && !contextual {
+		m.strength += 2 * personal
+	}
+	if m.Reason == "" && (m.tier > 0 || r.context.Kind == "library") {
+		m.Reason = YourTaste
 	}
 	if c.RecentRelease && m.Reason != "" && (contextual || personal > 0) {
 		m.strength += 2
