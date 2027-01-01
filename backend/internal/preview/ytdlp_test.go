@@ -477,11 +477,11 @@ func TestYTDLPRealToolsBoundedFirstSection(t *testing.T) {
 					w.WriteHeader(http.StatusNotFound)
 					return
 				}
-				license := "all-rights-reserved"
+				policy := "SNIP"
 				if r.URL.Path == "/resolve" {
-					license = "cc-zero"
+					policy = "MONETIZE"
 				}
-				_, _ = fmt.Fprintf(w, `{"id":12345,"license":%q,"policy":"ALLOW","sharing":"public","permalink_url":"https://soundcloud.com/artist/track","title":"Synthetic tone","duration":60000,"media":{"transcodings":[{"url":"https://api-v2.soundcloud.com/transcode/hls","preset":"aac_96k","format":{"protocol":"hls","mime_type":"audio/mp4; codecs=\"mp4a.40.2\""}}]}}`, license)
+				_, _ = fmt.Fprintf(w, `{"id":12345,"license":"all-rights-reserved","policy":%q,"sharing":"public","permalink_url":"https://soundcloud.com/artist/track","title":"Synthetic tone","duration":60000,"media":{"transcodings":[{"url":"https://api-v2.soundcloud.com/transcode/hls","preset":"aac_96k","format":{"protocol":"hls","mime_type":"audio/mp4; codecs=\"mp4a.40.2\""}}]}}`, policy)
 				return
 			case "/transcode/hls":
 				_, _ = w.Write([]byte(`{"url":"https://fixture.media-streaming.soundcloud.cloud/audio.m3u8"}`))

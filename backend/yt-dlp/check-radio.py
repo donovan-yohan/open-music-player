@@ -10,12 +10,13 @@ from yt_dlp.globals import plugin_dirs
 
 
 # Use the API's track fields, not a hand-written extractor receipt. The pinned
-# extractor normally drops `sharing` even though it preserves `license`.
+# extractor normally drops `sharing`. An artist's own release carries an
+# ordinary license and the MONETIZE policy.
 plugins = '/usr/share/soundq/radio-plugins'
 url = 'https://soundcloud.com/fixture/recording'
 track = {
     'id': 7, 'title': 'Recording', 'duration': 31000, 'permalink_url': url,
-    'license': 'cc-zero', 'sharing': 'public', 'policy': 'ALLOW',
+    'license': 'all-rights-reserved', 'sharing': 'public', 'policy': 'MONETIZE',
     'media': {'transcodings': [{
         'preset': 'mp3_0_1', 'url': 'https://fixture.invalid/info',
         'format': {'protocol': 'progressive', 'mime_type': 'audio/mpeg'},
@@ -33,7 +34,7 @@ with (patch.object(SoundcloudBaseIE, '_initialize_pre_login', lambda self: None)
             '--ignore-config', '--no-plugin-dirs', '--plugin-dirs', plugins,
             '--no-cache-dir', '--no-cookies', '--use-extractors', 'soundcloud',
             '--no-check-formats', '--simulate', '--print',
-            '%(.{extractor_key,id,webpage_url,duration,url,protocol,license,availability})j', '--', url,
+            '%(.{extractor_key,id,webpage_url,duration,url,protocol,availability})j', '--', url,
         ])
     except SystemExit as exc:
         if exc.code:
@@ -43,7 +44,7 @@ with (patch.object(SoundcloudBaseIE, '_initialize_pre_login', lambda self: None)
     assert result.get('availability') == 'public', 'lost explicit public sharing'
     assert result['extractor_key'] == 'Soundcloud' and result['id'] == '7'
     assert result['webpage_url'] == url and result['url'] == media['url']
-    assert result['license'] == track['license'] and result['duration'] == 31
+    assert result['duration'] == 31
     with yt_dlp.YoutubeDL({'quiet': True}) as ydl:
         direct = ydl.get_info_extractor('Soundcloud')
         for changed in ({'sharing': 'private'}, {'sharing': None}, {'policy': 'SNIP'}, {'policy': None}):
@@ -51,5 +52,5 @@ with (patch.object(SoundcloudBaseIE, '_initialize_pre_login', lambda self: None)
             assert projected.get('availability') != 'public', changed
         scoped = direct._extract_info_dict(track, secret_token='fixture', extract_flat=True)
         assert scoped.get('availability') != 'public'
-        ordinary = direct._extract_info_dict(track | {'license': 'all-rights-reserved'}, extract_flat=True)
-        assert ordinary['license'] == 'all-rights-reserved'
+        free = direct._extract_info_dict(track | {'policy': 'ALLOW'}, extract_flat=True)
+        assert free.get('availability') == 'public'
