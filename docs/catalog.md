@@ -346,17 +346,14 @@ original file: unsaved attachments are temporary too.
 For automatic lookup, enable `DISCOVERY_PREVIEW_ON_DEMAND` and connect
 `youtube` (includes YouTube Music) or `soundcloud` separately with the same
 `radio-connect` options. Lookup can send the public recording ID to
-MusicBrainz and artist and title to Discover’s search providers.
-Connecting a provider states that your permission covers its public
-uploads, including ones under an ordinary license. SoundQ does not check
-the license of each upload, so connect only providers your permission
-covers. The worker checks the canonical upload and that it is public
-before reading the audio. Private, unlisted, subscriber-only and
-DRM-protected uploads, short samples and partial files do not qualify.
+MusicBrainz and artist and title to Discover’s search providers. The worker
+checks the canonical upload, public availability and an explicit public
+domain or CC0 declaration before reading the audio. A missing declaration,
+ordinary upload license, private link or partial file does not qualify.
 The backend image includes the SoundCloud visibility adapter at
 `/usr/share/soundq/radio-plugins`. A bare server without that adapter
 cannot verify SoundCloud visibility. Manual previews do not use it.
-For other recordings use `radio-attach` with your own file.
+For other recordings use `radio-attach` with your own approved file.
 
 `catalog-admin radio-disconnect -origin "$ORIGIN_ID"` stops new access
 through that origin. Withdrawing a network source also cancels unresolved

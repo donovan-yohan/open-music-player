@@ -269,7 +269,21 @@ type songTarget struct {
 	Duration     float64 `json:"duration"`
 	Media        string  `json:"url"`
 	Protocol     string  `json:"protocol"`
+	License      string  `json:"license"`
 	Availability string  `json:"availability"`
+}
+
+// Only a declaration on the exact public upload counts. Search text, artist
+// names and even an exact recording link are not reuse permission.
+func (t songTarget) publicDomain() bool {
+	if t.Availability != "public" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(t.License)) {
+	case "public domain", "cc-zero", "cc0", "cc0 1.0", "https://creativecommons.org/publicdomain/zero/1.0/":
+		return true
+	}
+	return false
 }
 
 func (s ytdlpSelection) songTarget(data []byte, source validators.SourceType) (songTarget, error) {
@@ -334,7 +348,7 @@ func (p ytdlpPreview) encodeSong(ctx context.Context, cancel context.CancelFunc,
 			// packaged extractor carries through public SoundCloud visibility.
 			args = append(args, "--plugin-dirs", "/usr/share/soundq/radio-plugins")
 		}
-		fields += ",availability"
+		fields += ",license,availability"
 	}
 	args = append(args, "--simulate", "--print", "%(.{"+fields+"})j", "--", key)
 	receipt := songReceipt{cancel: cancel}
@@ -345,9 +359,7 @@ func (p ytdlpPreview) encodeSong(ctx context.Context, cancel context.CancelFunc,
 	if err != nil {
 		return false, err
 	}
-	// The connected origin records permission to keep this provider's uploads.
-	// It never covers a private, unlisted or unconfirmed one.
-	if out.w == nil && target.Availability != "public" {
+	if out.w == nil && !target.publicDomain() {
 		return false, errPreviewSource
 	}
 	shape, ok := newSongShape(target.Duration)

@@ -99,7 +99,7 @@ func TestCaptureSongAdmission(t *testing.T) {
 	}
 }
 
-func TestCaptureSongRequiresPublicUploadBeforeEncoder(t *testing.T) {
+func TestCaptureSongRequiresPublicDomainReceiptBeforeEncoder(t *testing.T) {
 	bin := t.TempDir()
 	audio := encodeSong(t, "31")
 	file := func(name string, data []byte) string {
@@ -115,10 +115,11 @@ func TestCaptureSongRequiresPublicUploadBeforeEncoder(t *testing.T) {
 		license, availability string
 		allowed               bool
 	}{
-		// Connecting the provider is the permission. Real uploads rarely declare one.
-		{"", "public", true}, {"Standard YouTube License", "public", true}, {"cc-zero", "public", true},
-		{"", "", false}, {"cc-zero", "private", false}, {"", "unlisted", false}, {"", "needs_auth", false},
-		{"", "premium_only", false}, {"", "subscriber_only", false},
+		{"", "public", false}, {"Standard YouTube License", "public", false},
+		{"all-rights-reserved", "public", false}, {"Public Domain remix", "public", false},
+		{"cc-zero", "", false}, {"cc-zero", "private", false}, {"cc-zero", "unlisted", false},
+		{"cc-zero", "needs_auth", false}, {"cc-zero", "premium_only", false}, {"cc-zero", "subscriber_only", false},
+		{"cc-zero", "public", true}, {"CC0 1.0", "public", true}, {"Public Domain", "public", true},
 	} {
 		t.Run(tc.license+"/"+tc.availability, func(t *testing.T) {
 			marker := filepath.Join(t.TempDir(), "called")
