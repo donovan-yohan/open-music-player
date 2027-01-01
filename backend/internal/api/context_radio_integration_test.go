@@ -98,7 +98,9 @@ func TestContextRadioPlaylistThenProfileWithoutCatalog(t *testing.T) {
 	check(f.account, strings.Replace(body, `"mode":"playlist"`, `"mode":"mix"`, 1))
 	check(f.account, fmt.Sprintf(`{"context":"song","mode":"playlist","sources":"all","seedTrackIds":[%d],"excludeTrackIds":[%d]}`, ids[0], match), liked)
 	check(f.other, body)
-	check(f.account, fmt.Sprintf(`{"context":"playlist","playlistId":%d,"mode":"playlist","sources":"all"}`, f.playlist()), liked)
+	// With no playlist context, both distinct Quartet saves now provide
+	// independent artist evidence, behind the stronger reviewed favorite.
+	check(f.account, fmt.Sprintf(`{"context":"playlist","playlistId":%d,"mode":"playlist","sources":"all"}`, f.playlist()), liked, ids[0], match)
 	f.count("playlist_tracks WHERE playlist_id=$1", len(ids), p)
 	f.count("play_events", 0)
 }

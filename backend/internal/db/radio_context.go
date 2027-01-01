@@ -127,10 +127,11 @@ func (w *radioWindow) load(ctx context.Context, tx *sql.Tx, user uuid.UUID, algo
 	if err != nil {
 		return err
 	}
-	w.profile = profile.Index()
 	if c.Kind == "" {
+		w.profile = profile.ActiveIndex()
 		return nil
 	}
+	w.profile = profile.Index()
 	w.excluded, w.blocked, err = recommendationFilters(ctx, tx, user)
 	if err != nil {
 		return err
@@ -245,7 +246,9 @@ func (w *radioWindow) hints() radioHints {
 		h.artistIDs = append(h.artistIDs, seed.ArtistMBIDs...)
 	}
 	for _, artist := range w.profile.Artists {
-		h.personal = append(h.personal, taste.Key(artist.Sample.Artist))
+		if !artist.LoneSave {
+			h.personal = append(h.personal, taste.Key(artist.Sample.Artist))
+		}
 	}
 	return h
 }
@@ -253,7 +256,10 @@ func (w *radioWindow) hints() radioHints {
 func (w *radioWindow) personalize(c *radio.Candidate, rec catalog.Record) {
 	f := &c.Features
 	f.ConsiderPlaylist(w.groups)
-	f.Preference = w.profile.Affinity(c.Artist, c.Title)
+	loneSave := c.ID > 0 && w.profile.IsLoneSave(c.Artist, c.Title)
+	if !loneSave {
+		f.Preference = w.profile.Affinity(c.Artist, c.Title)
+	}
 	if rec.MBID == "" {
 		return
 	}
@@ -261,6 +267,9 @@ func (w *radioWindow) personalize(c *radio.Candidate, rec catalog.Record) {
 		f.Connections[seed.Position], _, _ = seed.Connection(rec)
 	}
 	for _, seed := range w.personal {
+		if loneSave && (seed.MBID == rec.MBID || taste.Key(seed.Artist) == taste.Key(c.Artist)) {
+			continue // the same credit can also return as an artist-only seed
+		}
 		score, _, _ := seed.Connection(rec)
 		f.Preference = max(f.Preference, score*10)
 	}

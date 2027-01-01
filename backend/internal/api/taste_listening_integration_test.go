@@ -124,6 +124,12 @@ func TestTasteListeningProjection(t *testing.T) {
 		t.Fatal(receipt)
 	}
 	f.mustExec(`DELETE FROM track_favorites WHERE user_id=$1 AND track_id=$2`, f.account, liked)
+	// Removing a favorite leaves a weaker save. Removing the save then
+	// reveals the reviewed minimum without altering the import itself.
+	if got := read(2).Index().Affinity("River", "Gold"); got <= 1 || got >= first {
+		t.Fatal(got)
+	}
+	f.mustExec(`DELETE FROM user_library WHERE user_id=$1 AND track_id=$2`, f.account, liked)
 	if got := read(2).Index().Affinity("River", "Gold"); got != 1 {
 		t.Fatal(got)
 	}

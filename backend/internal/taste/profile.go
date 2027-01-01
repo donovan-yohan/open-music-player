@@ -30,6 +30,32 @@ type Profile struct {
 	Imports       Imports
 	Songs         []Song
 	OnlineArtists []string
+	active        []Song          // before adding passive Library saves, for legacy callers
+	library       map[string]bool // artist credits supported by current membership
+}
+
+// WithListening builds the local projection without altering reviewed imports.
+func (p Profile) WithListening(engaged, saved []Song) Profile {
+	if len(engaged)+len(saved) == 0 {
+		return p
+	}
+	p.library = make(map[string]bool)
+	for _, songs := range [][]Song{engaged, saved} {
+		for _, s := range songs {
+			p.library[Key(s.Artist)] = true
+		}
+	}
+	p.active = MergeSongs(p.Songs, engaged)
+	p.Songs = MergeSongs(p.active, saved)
+	return p
+}
+
+// ActiveIndex preserves the legacy starter and seeded radio inputs.
+func (p Profile) ActiveIndex() Index {
+	if p.library != nil {
+		return Profile{Songs: p.active}.Index()
+	}
+	return p.Index()
 }
 
 type Summary struct {
@@ -70,6 +96,7 @@ func (s Song) Valid() bool {
 type Artist struct {
 	Sample   Song
 	Strength int
+	LoneSave bool // only one saved title, without a play, favorite or import
 }
 
 type Index struct {
@@ -87,13 +114,18 @@ func (p Profile) Index() Index {
 		if !exists {
 			pos = len(i.Artists)
 			i.byName[name] = pos
-			i.Artists = append(i.Artists, Artist{})
+			i.Artists = append(i.Artists, Artist{LoneSave: p.library[name]})
+		} else {
+			i.Artists[pos].LoneSave = false
 		}
 		a := &i.Artists[pos]
 		a.Strength += song.Weight
 		if song.Weight > a.Sample.Weight {
 			a.Sample = song
 		}
+	}
+	for _, s := range p.active {
+		i.Artists[i.byName[Key(s.Artist)]].LoneSave = false
 	}
 	for n := range i.Artists {
 		a := &i.Artists[n]
@@ -102,6 +134,27 @@ func (p Profile) Index() Index {
 	slices.SortFunc(i.Artists, func(a, b Artist) int {
 		return cmp.Or(cmp.Compare(b.Strength, a.Strength), strings.Compare(a.Sample.Artist, b.Sample.Artist))
 	})
+	// Catalog and metadata lookups read bounded prefixes. Start with the
+	// Library and alternate with import-only artists so neither source can
+	// exhaust that budget. Keep strength order within each source and leave
+	// final affinity scores (and import-only summaries) untouched.
+	if len(p.library) > 0 {
+		var local, supplemental []Artist
+		for _, a := range i.Artists {
+			if p.library[Key(a.Sample.Artist)] {
+				local = append(local, a)
+			} else {
+				supplemental = append(supplemental, a)
+			}
+		}
+		i.Artists = i.Artists[:0]
+		for len(local) > 0 && len(supplemental) > 0 {
+			i.Artists = append(i.Artists, local[0], supplemental[0])
+			local, supplemental = local[1:], supplemental[1:]
+		}
+		i.Artists = append(i.Artists, local...)
+		i.Artists = append(i.Artists, supplemental...)
+	}
 	for n, a := range i.Artists {
 		i.byName[Key(a.Sample.Artist)] = n
 	}
@@ -110,6 +163,11 @@ func (p Profile) Index() Index {
 
 func (i Index) Known(artist, title string) bool {
 	return i.known[[2]string{Key(artist), Key(title)}] > 0
+}
+
+// A lone save can introduce another song but cannot recommend itself.
+func (i Index) IsLoneSave(artist, title string) bool {
+	return i.Known(artist, title) && i.Artists[i.byName[Key(artist)]].LoneSave
 }
 
 func (i Index) Affinity(artist, title string) int {

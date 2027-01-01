@@ -86,7 +86,9 @@ func TestTastePicksFromColdStartToPlaylist(t *testing.T) {
 		t.Fatalf("offered saved recording: %+v", updated)
 	}
 	profileOf(t, f, user, map[string]any{"revision": p.Revision, "remove": true})
-	if cleared := picksOf(t, f, user); cleared.Status != "no_profile" || len(cleared.Releases)+len(cleared.Songs) != 0 {
+	// The saved recording still contributes after withdrawing the import,
+	// but cannot revive the imported seed's recommendations.
+	if cleared := picksOf(t, f, user); cleared.Status != "empty" || len(cleared.Releases)+len(cleared.Songs) != 0 {
 		t.Fatal(cleared)
 	}
 	f.count("playlist_tracks WHERE playlist_id=$1 AND track_id=$2", 1, playlist, receipt.TrackID)

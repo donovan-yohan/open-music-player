@@ -267,11 +267,9 @@ func (r Request) score(seeds []Seed, candidate Candidate) Match {
 		m.strength += 2 * personal
 	case contextual:
 		m.tier = 2
-	case r.mode == Mix:
-		m.tier = 1
 	case personal > 0 && (c.Preference > 0 || c.Favorite || c.Plays > 0):
-		// In Song similarity, a familiar artist comes before a track
-		// whose only connection is that it happens to be the same speed.
+		// A familiar artist precedes tempo alone in both modes. Mix has
+		// already required a compatible transition for every tier.
 		m.tier = 1
 		if m.Reason == "" {
 			m.Reason = YourTaste
