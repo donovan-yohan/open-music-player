@@ -2135,6 +2135,135 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(listOf(2), f.hw.played.filter { it >= 2 })
     }
 
+    @Test fun mixedNextWaitsForRetiringStream() = mixedDuringRetirement()
+    @Test fun mixedEndWaitsForRetiringStream() = mixedDuringRetirement(end = true)
+
+    @Test fun mixedManualWinsDuringStreamRetirement() = mixedDuringRetirement(edit = Edit.Manual)
+    @Test fun mixedPauseDuringStreamRetirement() = mixedDuringRetirement(edit = Edit.Pause)
+    @Test fun mixedOffDuringStreamRetirement() = mixedDuringRetirement(edit = Edit.Off)
+    @Test fun mixedExitDuringStreamRetirement() = mixedDuringRetirement(edit = Edit.Exit)
+    @Test fun mixedSelectionDuringStreamRetirement() = mixedDuringRetirement(edit = Edit.Selection)
+
+    private enum class Edit { Manual, Pause, Off, Exit, Selection }
+
+    private fun mixedDuringRetirement(end: Boolean = false, edit: Edit? = null) = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val original = f.libraryQueue()
+        f.finishSong(); station.staged(0)
+        val listening = requireNotNull(f.graph.catalogListening)
+        val first = requireNotNull(f.graph.catalogNow.value)
+        val page = requireNotNull(first.automaticPage)
+        val staged = requireNotNull(f.pendingPreview())
+        val checking = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        // Keep the loaded spare inside its client-side authorization even after socket cancellation.
+        f.app.afterHeaders = { path ->
+            if (path.endsWith("/sources")) {
+                checking.countDown(); check(release.await(10, TimeUnit.SECONDS))
+            }
+        }
+        fun ranks() = page.state.value.rows.orEmpty().map { (it as RadioRecommendation).track.id.value }
+        var selection: (() -> Boolean)? = null
+        val before = f.hw.played.toList()
+        try {
+            listening.skip(first)
+            f.drain("staged decoder in source check") { checking.count == 0L }
+            f.app.radioReply = { contextReply("${ownedRank(28)},${ownedRank(17)}") }
+            f.chooseEnd(EndOfQueue.ContextRadio)
+            f.drain("mixed source accepted") { page.state.value.sources == "all" }
+            val mixed = requireNotNull(f.graph.catalogNow.value)
+            assertSame(page, mixed.automaticPage)
+            f.await(f.jobs.async { page.load(page.state.value, mixed.parked!!.value.excluded) { true } })
+            assertEquals(listOf(28L, 17L), ranks())
+            if (end) {
+                f.hw.eof(2)
+                f.drain("catalog end dispatched") { f.player.awaitingCatalog || f.player.parkedQueue == null }
+            } else listening.skip(mixed)
+            f.main.idle()
+            assertSame(staged, f.pendingPreview())
+            assertTrue(f.hw.identity(3) > 0)
+            assertEquals(listOf(28L, 17L), ranks())
+            assertEquals(first.occurrence, f.player.currentMediaItem?.mediaId)
+            if (!end) assertTrue(f.hw.isPlaying(2))
+            val pending = requireNotNull(f.graph.catalogNow.value)
+            when (edit) {
+                Edit.Manual -> {
+                    f.projection.enqueue(Track(TrackId(11), "Opening"), next = true)
+                    f.drain("manual preempted skip") { f.player.hasParkedNext() && f.graph.catalogNow.value?.advancing == false }
+                    assertTrue(f.hw.isPlaying(2))
+                    listening.skip(requireNotNull(f.graph.catalogNow.value))
+                    f.drain("manual plays before drain") {
+                        f.player.currentMediaItem?.mediaMetadata?.extras?.getBoolean("manual") == true &&
+                            f.player.isPlaying && f.hw.isPlaying(f.ordinarySlot())
+                    }
+                    f.finishSong()
+                    f.drain("manual end during retirement") { f.player.playbackState == Player.STATE_ENDED }
+                }
+                Edit.Pause -> { f.controller.pause(); f.drain("paused") { !f.player.playWhenReady } }
+                Edit.Off -> { f.chooseEnd(EndOfQueue.Off); f.drain("off") { f.graph.catalogNow.value?.exhausted == true } }
+                Edit.Exit -> listening.exit(pending)
+                Edit.Selection -> selection = f.graph.contextStarts.captureRead()
+                null -> Unit
+            }
+        } finally { release.countDown() }
+        f.drain("spare released") { f.pendingPreview() == null && f.hw.identity(3) == 0L }
+        if (edit != null && edit != Edit.Manual) {
+            f.drain("old skip finished") { f.graph.catalogNow.value?.advancing != true }
+            f.settled()
+            assertEquals(before, f.hw.played.toList())
+            assertEquals(listOf(28L, 17L), ranks())
+            if (edit == Edit.Exit) assertNull(f.player.parkedQueue)
+            else assertEquals(first.occurrence, f.player.currentMediaItem?.mediaId)
+            selection?.let { assertTrue(it()) }
+            return@use
+        }
+        val expected = listOf(28L, 17L)
+        expected.forEachIndexed { index, id ->
+            if (index > 0) f.finishSong()
+            f.drain("playing rank $id") {
+                f.player.currentMediaItem?.mediaMetadata?.extras?.getLong("trackId") == id &&
+                    f.player.isPlaying && f.hw.isPlaying(f.ordinarySlot())
+            }
+        }
+        f.settled()
+        assertEquals(original, original.indices.map(f.player::getMediaItemAt))
+        val order = if (edit == Edit.Manual) listOf(11L) + expected else expected
+        assertEquals(order, (original.size until f.player.mediaItemCount).map {
+            f.player.getMediaItemAt(it).mediaMetadata.extras!!.getLong("trackId")
+        })
+        assertEquals(order.size, f.hw.played.size - before.size)
+        assertEquals(listOf(2), f.hw.played.filter { it >= 2 })
+    }
+
+    @Test fun manualPreemptsOwnedPrepareAfterStreamSkip() = Fixture().use { f ->
+        val station = Station(f)
+        f.app.radioReply = { contextReply("""{"reason":"new_release","recording":${station.entry(0)}},${ownedRank(28)}""") }
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        f.libraryQueue(); f.finishSong()
+        f.drain("stream playing") { f.hw.isPlaying(2) && f.player.isPlaying }
+        val stream = requireNotNull(f.graph.catalogNow.value)
+        val page = requireNotNull(stream.automaticPage)
+        val before = f.hw.played.toList()
+        f.app.beforeOrdinary = { if (it == 28L) f.hw.holdOrdinaryReady = true }
+        try {
+            f.graph.catalogListening!!.skip(stream)
+            f.drain("rank loaded but not ready") { f.hw.holdOrdinaryReady && f.hw.identity(0) > 0 }
+            f.projection.enqueue(Track(TrackId(11), "Opening"), next = true)
+            f.drain("manual accepted") { f.player.hasParkedNext() && f.graph.catalogNow.value?.advancing == false }
+        } finally { f.app.beforeOrdinary = {}; f.hw.holdOrdinaryReady = false }
+        f.drain("owned spare retired") { f.player.preparationSettled && f.hw.identity(0) == 0L }
+        assertEquals(before, f.hw.played.toList())
+        assertTrue(f.hw.isPlaying(2))
+        assertEquals(stream.occurrence, f.player.currentMediaItem?.mediaId)
+        assertEquals(28L, (page.state.value.rows!!.single() as RadioRecommendation).track.id.value)
+        f.hw.eof(2)
+        f.drain("manual plays") { f.player.currentMediaItem?.mediaMetadata?.extras?.getBoolean("manual") == true && f.player.isPlaying && f.hw.isPlaying(f.ordinarySlot()) }
+        f.finishSong()
+        f.drain("retained rank plays") { f.player.currentMediaItem?.mediaMetadata?.extras?.getLong("trackId") == 28L && f.player.isPlaying && f.hw.isPlaying(f.ordinarySlot()) }
+        assertEquals(2, f.hw.played.size - before.size)
+    }
+
     @Test fun streamsOnlyOffThenQueueRadioUsesTheNewSourceChoice() = Fixture().use { f ->
         val station = Station(f)
         f.chooseEnd(EndOfQueue.DiscoveryRadio)

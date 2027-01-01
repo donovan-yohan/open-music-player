@@ -159,7 +159,7 @@ internal class NativeCallbackPlayer(
             previous.input.cancel()
             if (!previous.drained.await()) return false
         }
-        val request = PreviewPreparation(input, scope, automaticTail && preview == null)
+        val request = PreviewPreparation(input, scope, automaticTail)
         previewPreparation = request
         // Catalog audio loads on a separate deck. Keep the Library standby through a failed open.
         if (input.expected == null || successor?.natural?.destination != NaturalDestination.HiddenRecommendation)
@@ -327,8 +327,14 @@ internal class NativeCallbackPlayer(
 
     /** Keep the outgoing queue or its temporary radio song until the spare decoder confirms this source. */
     internal suspend fun continueContextRadio(item: MediaItem, from: String?, wire: () -> Boolean, current: () -> Boolean): Boolean {
+        // A changed Radio source can leave the former automatic spare inside
+        // authorization or native unload. Contention is not a failed rank.
+        previewPreparation?.let { previous ->
+            if (!previous.automaticTail || !previous.drained.await() || previewPreparation != null)
+                throw PreviewHandoffUnavailable()
+        }
         if (released || !intent || repeat != Player.REPEAT_MODE_OFF || naturalCommands != null ||
-            previewPreparation != null || arrangement != null || cueReserved || !current()) return false
+            arrangement != null || cueReserved || !current()) return false
         val parked = preview
         if (parked == null) {
             if (immediateSuccessor() != null) return false
