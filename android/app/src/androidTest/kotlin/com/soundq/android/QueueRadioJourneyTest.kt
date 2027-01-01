@@ -89,6 +89,11 @@ class QueueRadioJourneyTest {
             graph.session.retire()
             compose.signInThroughSettings("radio@example.test", "test-only-password") { graph.session.state.value is AuthState.SignedIn }
             compose.waitUntil(15000) { graph.library.state.value.rows.size == songs.size && graph.listeningPreferences.capture() != null }
+            // A whole-Library tap with Radio already on starts a personal station instead.
+            val settings = graph.listeningPreferences
+            if (settings.state.value.mode != EndOfQueue.Off) {
+                assertTrue(settings.setMode(settings.capture()!!, EndOfQueue.Off) { graph.session.state.value is AuthState.SignedIn })
+            }
             val model = compose.runOnIdle { ViewModelProvider(compose.activity)[ProductViewModel::class.java] }
             fun playing(id: Long, origin: QueueOrigin) {
                 try {
@@ -142,7 +147,12 @@ class QueueRadioJourneyTest {
             assertEquals((context.dropLast(1) + listOf(1, 3)).map { it.toLong() }, original.map { it.trackId })
             assertEquals(listOf(original[original.lastIndex - 1]), original.filter { it.manual })
             compose.onNodeWithContentDescription("Open listening queue").performClick()
-            compose.onNodeWithText("Queued by you").assertIsDisplayed()
+            val queueList = compose.onNode(hasScrollToIndexAction() and hasAnyAncestor(isDialog()))
+            fun visibleRequest() {
+                queueList.performScrollToNode(hasText("Queued by you"))
+                compose.onNodeWithText("Queued by you").assertIsDisplayed()
+            }
+            visibleRequest()
             if (wholeLibrary) {
                 compose.onNodeWithContentDescription("Queue actions").performClick()
                 compose.onNodeWithText("Browse similar songs").performClick()
@@ -161,8 +171,10 @@ class QueueRadioJourneyTest {
             fun visiblePick(id: Int) {
                 val pick = hasContentDescription("${songs[id - 1]}, Harbour") and hasAnyAncestor(isDialog()) and
                     SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.Disabled)
+                // History can push the lazy footer below the viewport after each handoff.
+                queueList.performScrollToIndex(model.playback.value.queue.lastIndex)
                 compose.waitUntil(8000) { compose.onAllNodes(pick).fetchSemanticsNodes().size == 1 }
-                val row = compose.onNode(pick).assertIsDisplayed().assertIsNotEnabled()
+                val row = compose.onNode(pick).performScrollTo().assertIsDisplayed().assertIsNotEnabled()
                 val header = compose.onNodeWithText("Up next from radio").assertIsDisplayed()
                 assertTrue(header.fetchSemanticsNode().boundsInRoot.bottom <= row.fetchSemanticsNode().boundsInRoot.top)
             }
@@ -171,7 +183,6 @@ class QueueRadioJourneyTest {
             assertEquals(if (wholeLibrary) "[2]" else "[2,1]", browsing.single().getJSONArray("seedTrackIds").toString())
             assertEquals(if (wholeLibrary) "[2,1]" else "[2,1,3]", browsing.single().getJSONArray("excludeTrackIds").toString())
             if (libraryOnly) {
-                val settings = graph.listeningPreferences
                 assertTrue(settings.setMode(settings.capture()!!, EndOfQueue.SimilarTrackRadio) { true })
                 compose.waitUntil(8000) { browsing.size == 2 }
                 visiblePick(4)
@@ -193,7 +204,7 @@ class QueueRadioJourneyTest {
                 compose.showSourceListeningQueue()
             }
             radio.assertIsOn()
-            compose.onNodeWithText("Queued by you").assertIsDisplayed()
+            visibleRequest()
             paused(original.size)
             assertEquals(original, model.playback.value.queue)
             visiblePick(4)
