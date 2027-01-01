@@ -1537,6 +1537,26 @@ func (db *DB) Migrate() error {
 		FOREIGN KEY(kind,recording_id) REFERENCES catalog_entries(kind,mbid) ON DELETE CASCADE
 	);
 
+	-- A provider upload, not a title, account or recording guess, owns one
+	-- create-only download attempt. An empty receipt is a bounded claim. The
+	-- same immutable key fences completion, later adoption and retirement.
+	CREATE TABLE IF NOT EXISTS song_downloads (
+		storage_key TEXT PRIMARY KEY CHECK (storage_key ~ '^download-source/v1/[0-9a-f-]{36}[.]mp3$'),
+		upload_id UUID UNIQUE,
+		hold_until TIMESTAMPTZ NOT NULL,
+		source_file_hash TEXT CHECK (source_file_hash ~ '^sha256:[0-9a-f]{64}$'),
+		file_size_bytes BIGINT CHECK (file_size_bytes BETWEEN 1 AND 10000000),
+		sample_rate INTEGER CHECK (sample_rate IN (44100,48000)),
+		frames INTEGER CHECK (frames BETWEEN 1 AND 600*sample_rate),
+		bitrate_kbps INTEGER CHECK (bitrate_kbps>0),
+		recording_id UUID,
+		put_pending BOOLEAN NOT NULL DEFAULT FALSE,
+		CHECK (NOT put_pending OR file_size_bytes IS NOT NULL),
+		CHECK (source_file_hash IS NULL OR (file_size_bytes IS NOT NULL AND NOT put_pending)),
+		CHECK (num_nonnulls(source_file_hash,sample_rate,frames,bitrate_kbps) IN (0,4))
+	);
+	CREATE INDEX IF NOT EXISTS idx_song_downloads_expiry ON song_downloads(hold_until);
+
 	-- Operator-provisioned objects are independent of tracks. Only an explicit
 	-- Save binds one to a shared track. Withdrawal retires the grant, not the
 	-- retained asset receipt or any saved music.
@@ -1544,7 +1564,7 @@ func (db *DB) Migrate() error {
 		source_id UUID PRIMARY KEY,
 		recording_id UUID NOT NULL,
 		track_id BIGINT UNIQUE REFERENCES tracks(id) ON DELETE RESTRICT,
-		storage_key TEXT UNIQUE NOT NULL CHECK (storage_key ~ '^catalog-audio/v1/[0-9a-f-]{36}[.]mp3$'),
+		storage_key TEXT NOT NULL,
 		source_file_hash TEXT NOT NULL CHECK (source_file_hash ~ '^sha256:[0-9a-f]{64}$'),
 		file_size_bytes BIGINT NOT NULL CHECK (file_size_bytes BETWEEN 1 AND 10000000),
 		sample_rate INTEGER NOT NULL CHECK (sample_rate IN (44100,48000)),
@@ -1556,6 +1576,18 @@ func (db *DB) Migrate() error {
 		ready_at TIMESTAMPTZ,
 		revoked_at TIMESTAMPTZ
 	);
+	-- An approved network recording can reference the download processor's
+	-- exact master. A disconnected, retained receipt stays revoked; only a
+	-- fresh approval can bind the same file to a new presentation.
+	DO $$ BEGIN
+		IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='catalog_grants'::regclass AND conname='catalog_grants_audio_key') THEN
+			ALTER TABLE catalog_grants DROP CONSTRAINT IF EXISTS catalog_grants_storage_key_check,
+				DROP CONSTRAINT IF EXISTS catalog_grants_storage_key_key,
+				ADD CONSTRAINT catalog_grants_audio_key CHECK (storage_key ~ '^(catalog-audio|download-source)/v1/[0-9a-f-]{36}[.]mp3$');
+		END IF;
+	END $$;
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_catalog_grants_live_key ON catalog_grants(storage_key)
+		WHERE revoked_at IS NULL OR storage_key LIKE 'catalog-audio/%';
 	CREATE INDEX IF NOT EXISTS idx_catalog_grants_recording ON catalog_grants (recording_id);
 
 	-- A household has one procurement queue, off until an operator connects

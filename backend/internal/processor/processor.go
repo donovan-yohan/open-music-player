@@ -24,6 +24,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/openmusicplayer/backend/internal/analyzer"
+	"github.com/openmusicplayer/backend/internal/catalog"
 	"github.com/openmusicplayer/backend/internal/db"
 	"github.com/openmusicplayer/backend/internal/download"
 	"github.com/openmusicplayer/backend/internal/matcher"
@@ -193,7 +194,7 @@ func (p *Processor) Process(ctx context.Context, job *download.DownloadJob, prog
 	if err != nil {
 		return fmt.Errorf("track creation failed: %w", err)
 	}
-	if !isNew && track.StorageKey.String != metadata.StorageKey {
+	if !isNew && metadata.shared.Key == "" && track.StorageKey.String != metadata.StorageKey {
 		// A distinct key is exclusively owned by this attempt and was not
 		// adopted. Never delete on Put/Create errors: an ACK can be lost.
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discardDownloadTimeout)
@@ -289,13 +290,14 @@ type TrackMetadata struct {
 	Cleanup          deterministicCleanup
 	candidateArtist  string              // artist the search result showed, before provider info replaces it
 	publicLyricProof *providerLyricProof // set only from the successful yt-dlp info file
+	shared           catalog.Download    // managed by the shared sweeper, never a private discard
 }
 
 func (p *Processor) downloadAndStore(ctx context.Context, job *download.DownloadJob) (*TrackMetadata, error) {
-	if p.storage == nil {
-		return nil, fmt.Errorf("object storage is not configured")
-	}
+	return p.acquire(ctx, job, 0)
+}
 
+func downloadMetadata(job *download.DownloadJob) *TrackMetadata {
 	metadata := &TrackMetadata{
 		Title:      firstNonEmpty(job.Title, job.URL),
 		Artist:     firstNonEmpty(job.Artist, job.Uploader),
@@ -323,8 +325,11 @@ func (p *Processor) downloadAndStore(ctx context.Context, job *download.Download
 	if job.MBRecordingID != nil {
 		metadata.PreselectedMBID = *job.MBRecordingID
 	}
+	return metadata
+}
 
-	tmpPath, contentType, err := p.obtainAudioFile(ctx, job, metadata)
+func (p *Processor) transfer(ctx context.Context, job *download.DownloadJob, metadata *TrackMetadata, claim *downloadClaim) (*TrackMetadata, error) {
+	tmpPath, contentType, err := p.obtainAudioFile(ctx, job, metadata, claim)
 	if err != nil {
 		return nil, err
 	}
@@ -354,8 +359,38 @@ func (p *Processor) downloadAndStore(ctx context.Context, job *download.Download
 	if err != nil {
 		return nil, fmt.Errorf("hash downloaded audio: %w", err)
 	}
+	var d catalog.Download
+	if claim != nil {
+		d, err = claim.inspect(file, metadata, quality, sourceFileHash, size)
+		if err != nil {
+			return nil, err
+		}
+		if d.Key != "" {
+			err = p.trackRepo.BeginDownloadPut(ctx, d)
+			switch {
+			case err == nil:
+				key = d.Key
+				claim.attempted = true
+			case errors.Is(err, catalog.ErrUnavailable) && claim.requiredMS == 0:
+				// A full temporary cache must not block a personal import.
+				d = catalog.Download{}
+			default:
+				return nil, err
+			}
+		}
+	}
 	if err := p.storage.PutDownloadObject(ctx, key, file, size, quality.ContentType); err != nil {
 		return nil, fmt.Errorf("upload audio to object storage: %w", err)
+	}
+	if d.Key != "" {
+		claim.acknowledged = true
+		if err := d.Verify(ctx, p.storage); err != nil {
+			return nil, err
+		}
+		if err := p.trackRepo.CompleteDownload(ctx, d); err != nil {
+			return nil, fmt.Errorf("publish full download: %w", err)
+		}
+		metadata.shared = d
 	}
 	metadata.StorageKey = key
 	metadata.SourceFileHash = sourceFileHash
@@ -466,7 +501,7 @@ func audioContentType(codec, formatName, fallback string) string {
 	return "application/octet-stream"
 }
 
-func (p *Processor) obtainAudioFile(ctx context.Context, job *download.DownloadJob, metadata *TrackMetadata) (string, string, error) {
+func (p *Processor) obtainAudioFile(ctx context.Context, job *download.DownloadJob, metadata *TrackMetadata, claim *downloadClaim) (string, string, error) {
 	if strings.HasPrefix(job.URL, "fixture://") || job.SourceType == "fixture" {
 		return writeFixtureWAV()
 	}
@@ -477,7 +512,7 @@ func (p *Processor) obtainAudioFile(ctx context.Context, job *download.DownloadJ
 		}
 		return copyToBoundedTemp(path, 256*1024*1024)
 	}
-	return runYTDLP(ctx, job.URL, metadata)
+	return runYTDLPTransfer(ctx, "yt-dlp", job.URL, metadata, maxYTDLPOutputBytes, claim)
 }
 
 func writeFixtureWAV() (path, contentType string, err error) {
@@ -567,11 +602,11 @@ func copyToBoundedTemp(source string, maxBytes int64) (string, string, error) {
 	return outPath, mime.TypeByExtension(filepath.Ext(source)), nil
 }
 
-func runYTDLP(ctx context.Context, sourceURL string, metadata *TrackMetadata) (string, string, error) {
-	return runYTDLPCommand(ctx, "yt-dlp", sourceURL, metadata, maxYTDLPOutputBytes)
+func runYTDLPCommand(ctx context.Context, executable, sourceURL string, metadata *TrackMetadata, maxBytes int64) (string, string, error) {
+	return runYTDLPTransfer(ctx, executable, sourceURL, metadata, maxBytes, nil)
 }
 
-func runYTDLPCommand(ctx context.Context, executable, sourceURL string, metadata *TrackMetadata, maxBytes int64) (string, string, error) {
+func runYTDLPTransfer(ctx context.Context, executable, sourceURL string, metadata *TrackMetadata, maxBytes int64, claim *downloadClaim) (string, string, error) {
 	if _, err := exec.LookPath(executable); err != nil {
 		return "", "", fmt.Errorf("yt-dlp is not installed")
 	}
@@ -585,10 +620,18 @@ func runYTDLPCommand(ctx context.Context, executable, sourceURL string, metadata
 	// Durable imports prefer the best audio-only rendition, falling back to
 	// the same source's muxed audio when necessary. Keep the existing MP3
 	// contract, but don't use the extractor's medium-quality encoding default.
-	cmd := exec.CommandContext(ctx, executable,
+	args := []string{
 		"--no-playlist", "--max-filesize", fmt.Sprintf("%d", maxBytes),
 		"--format", "bestaudio/best", "--extract-audio", "--audio-format", "mp3", "--audio-quality", "0", "--keep-video",
-		"--write-info-json", "--no-progress", "-o", outputTemplate, sourceURL)
+		"--write-info-json", "--no-progress", "-o", outputTemplate,
+	}
+	if claim != nil {
+		if err := claim.source.Run(ctx, dir, args); err != nil {
+			return "", "", err
+		}
+		return collectYTDLPOutput(ctx, dir, metadata, maxBytes)
+	}
+	cmd := exec.CommandContext(ctx, executable, append(args, sourceURL)...)
 	var output limitedOutput
 	output.limit = maxYTDLPLogBytes
 	cmd.Stdout = &output
@@ -702,6 +745,10 @@ func populateMetadataFromInfo(path string, metadata *TrackMetadata) {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return
 	}
+	applyProviderInfo(metadata, raw)
+}
+
+func applyProviderInfo(metadata *TrackMetadata, raw map[string]any) {
 	metadata.Raw = raw
 	metadata.publicLyricProof = capturePublicLyricProof(metadata.SourceURL, metadata.SourceType, raw)
 	metadata.Title = firstNonEmpty(stringValue(raw, "title"), metadata.Title)
@@ -845,6 +892,9 @@ func (p *Processor) createTrack(ctx context.Context, job *download.DownloadJob, 
 		db.WithMetadata(provenance),
 		db.WithMetadataEnrichment(status, confidence, provenance, ""),
 		db.WithVersion(metadata.Version),
+	}
+	if metadata.shared.Key != "" {
+		opts = append(opts, db.WithSharedDownload())
 	}
 	if evidence, ok := metadata.committedLyricEvidence(); ok {
 		opts = append(opts, db.WithPublicYouTubeLyricSource(evidence))

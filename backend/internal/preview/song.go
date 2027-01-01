@@ -94,41 +94,6 @@ func (s songShape) tolerance() int {
 	return max(2*onDemandRate, s.frames/100)/songPacketFrames + 1
 }
 
-// CaptureSong returns a complete MP3 for a canonical Discover key. The caller
-// must authorize capture before calling. Never fall back to a clip or use
-// songWriter.finish, which can pad a short stream with silence.
-func (c *Catalog) CaptureSong(ctx context.Context, key string) ([]byte, error) {
-	if c == nil || c.song == nil || CanonicalSourceType(key) == validators.SourceUnknown {
-		return nil, errPreviewSource
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	select {
-	case c.active <- struct{}{}:
-		defer func() { <-c.active }()
-	default:
-		return nil, errPreviewAcquisition
-	}
-	ctx, cancel := context.WithTimeout(ctx, acquisitionTimeout+songTransferTimeout)
-	defer cancel()
-	startup := time.AfterFunc(acquisitionTimeout, cancel)
-	defer startup.Stop()
-	out := songWriter{ctx: ctx, startup: startup}
-	err := c.song(ctx, key, &out)
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if err != nil {
-		return nil, err
-	}
-	if out.err != nil || !out.committed || len(out.carry) != 0 || out.sent != out.shape.packets ||
-		FullSongFrames(out.capture, onDemandRate) != out.shape.frames {
-		return nil, errPreviewAcquisition
-	}
-	return out.capture, nil
-}
-
 // serveSong writes a length-exact MP3 while it is still being encoded. A failed
 // or short encode closes the response below its declared length, which no client
 // can mistake for the end of the song. It returns errSongLength before writing
@@ -164,7 +129,6 @@ func (c *Catalog) serveSong(ctx context.Context, w http.ResponseWriter, key stri
 type songWriter struct {
 	ctx       context.Context
 	w         http.ResponseWriter
-	capture   []byte // When w is nil, keep the exact envelope in memory.
 	startup   *time.Timer
 	shape     songShape
 	carry     []byte
@@ -178,10 +142,6 @@ func (s *songWriter) begin(shape songShape) { s.shape, s.carry = shape, s.carry[
 
 func (s *songWriter) Write(data []byte) (int, error) {
 	if s.err != nil {
-		return 0, s.err
-	}
-	if s.w == nil && len(data) > (s.shape.packets-s.sent)*songPacketBytes-len(s.carry) {
-		s.err = errPreviewAcquisition
 		return 0, s.err
 	}
 	s.carry = append(s.carry, data...)
@@ -217,12 +177,6 @@ func (s *songWriter) commit() error {
 	if s.shape.packets == 0 || !s.startup.Stop() || s.ctx.Err() != nil {
 		return context.DeadlineExceeded
 	}
-	if s.w == nil {
-		s.capture = make([]byte, 0, s.shape.bytes())
-		s.capture = append(s.capture, s.shape.tag()...)
-		s.committed = true
-		return nil
-	}
 	_ = http.NewResponseController(s.w).SetWriteDeadline(time.Now().Add(songTransferTimeout))
 	h := s.w.Header()
 	h.Set("Content-Type", "audio/mpeg")
@@ -240,11 +194,6 @@ func (s *songWriter) commit() error {
 func (s *songWriter) forward(packets []byte) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
-	}
-	if s.w == nil {
-		s.capture = append(s.capture, packets...)
-		s.sent += len(packets) / songPacketBytes
-		return nil
 	}
 	if _, err := s.w.Write(packets); err != nil {
 		return err
@@ -341,15 +290,6 @@ func (p ytdlpPreview) encodeSong(ctx context.Context, cancel context.CancelFunc,
 	selection := previewSelection(u, source)
 	args := p.selectionArgs(selection, source, proxy, "abr~128")
 	fields := "extractor_key,id,webpage_url,duration,url,protocol"
-	if out.w == nil {
-		args = append(args, "--no-check-formats")
-		if source == validators.SourceSoundCloud {
-			// selectionArgs disables all default plugin directories. Only this
-			// packaged extractor carries through public SoundCloud visibility.
-			args = append(args, "--plugin-dirs", "/usr/share/soundq/radio-plugins")
-		}
-		fields += ",license,availability"
-	}
 	args = append(args, "--simulate", "--print", "%(.{"+fields+"})j", "--", key)
 	receipt := songReceipt{cancel: cancel}
 	if !p.runSupervised(ctx, dir, ".song-probed", p.executable, args, &receipt, nil, "") || egress.refused.Load() {
@@ -358,9 +298,6 @@ func (p ytdlpPreview) encodeSong(ctx context.Context, cancel context.CancelFunc,
 	target, err := selection.songTarget(receipt.buf.Bytes(), source)
 	if err != nil {
 		return false, err
-	}
-	if out.w == nil && !target.publicDomain() {
-		return false, errPreviewSource
 	}
 	shape, ok := newSongShape(target.Duration)
 	if !ok {

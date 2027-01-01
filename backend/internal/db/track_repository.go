@@ -47,6 +47,7 @@ type Track struct {
 	// Populated by GetByID for stored descriptors or on byte-qualified inserts.
 	StoredSourceSHA256   string          `json:"-"`
 	playAlongLyricSource json.RawMessage // ingestion only; never projected from a track API
+	sharedDownload       bool            // take the acquisition fence before creating this track
 	FileSizeBytes        sql.NullInt64
 	Codec                sql.NullString
 	BitrateKbps          sql.NullInt32
@@ -765,7 +766,7 @@ func getByIdentityHash(ctx context.Context, queryRower trackQueryRower, identity
 			   source_url, source_type, storage_key, file_size_bytes,
 			   codec, bitrate_kbps, sample_rate_hz, channels, content_type,
 			   metadata_json, metadata_status, metadata_confidence, metadata_provenance,
-			   cover_art_url, metadata_user_edited, created_at, updated_at
+			   cover_art_url, metadata_user_edited, created_at, updated_at, source_file_hash
 		FROM tracks
 		WHERE identity_hash = $1 AND private_owner_id IS NULL
 	`
@@ -778,7 +779,7 @@ func getByIdentityHash(ctx context.Context, queryRower trackQueryRower, identity
 		&t.SourceURL, &t.SourceType, &t.StorageKey, &t.FileSizeBytes,
 		&t.Codec, &t.BitrateKbps, &t.SampleRateHz, &t.Channels, &t.ContentType,
 		&metadataJSON, &t.MetadataStatus, &t.MetadataConfidence, &metadataProvenance,
-		&t.CoverArtURL, &t.MetadataUserEdited, &t.CreatedAt, &t.UpdatedAt,
+		&t.CoverArtURL, &t.MetadataUserEdited, &t.CreatedAt, &t.UpdatedAt, &t.StoredSourceSHA256,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -841,7 +842,16 @@ func (r *TrackRepository) CreateOrGet(ctx context.Context, track *Track) (*Track
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	legacyHashes := legacyIdentityHashes(track)
+	var legacyHashes []string
+	if track.sharedDownload {
+		if err := bindDownload(ctx, tx, track); err != nil {
+			return nil, false, err
+		}
+	} else {
+		// A metadata match cannot stand in for a verified upload, including
+		// through promotion of a pre-versioning identity.
+		legacyHashes = legacyIdentityHashes(track)
+	}
 	// Lock both the requested forward identity and every possible legacy
 	// identity in a stable order. Two distinct provider versions can otherwise
 	// both observe the same legacy row, then one UPDATE affects zero rows after
@@ -855,6 +865,9 @@ func (r *TrackRepository) CreateOrGet(ctx context.Context, track *Track) (*Track
 
 	existing, err := getByIdentityHash(ctx, tx, track.IdentityHash)
 	if err == nil {
+		if track.sharedDownload && (existing.StorageKey != track.StorageKey || existing.FileSizeBytes != track.FileSizeBytes || existing.StoredSourceSHA256 != track.StoredSourceSHA256) {
+			return nil, false, errors.New("shared upload does not match stored track")
+		}
 		if err := tx.Commit(); err != nil {
 			return nil, false, err
 		}
@@ -922,7 +935,7 @@ func (r *TrackRepository) CreateOrGet(ctx context.Context, track *Track) (*Track
 	}
 
 	if err := createTrack(ctx, tx, track); err != nil {
-		if errors.Is(err, ErrDuplicateTrack) {
+		if !track.sharedDownload && errors.Is(err, ErrDuplicateTrack) {
 			_ = tx.Rollback()
 			existing, getErr := r.GetByIdentityHash(ctx, track.IdentityHash)
 			return existing, false, getErr
@@ -1100,6 +1113,11 @@ func WithDownloadStorage(key, digest string, size int64) TrackOption {
 		WithStorage(key, size)(t)
 		t.StoredSourceSHA256 = digest
 	}
+}
+
+// WithSharedDownload marks a processor receipt, never an arbitrary upload.
+func WithSharedDownload() TrackOption {
+	return func(t *Track) { t.sharedDownload = true }
 }
 
 // WithAudioQuality stores immutable facts probed from the single stored artifact.

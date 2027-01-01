@@ -68,6 +68,7 @@ func TestHouseholdRadioPresetCoalescingAndRotation(t *testing.T) {
 	}
 	f.mustExec(`UPDATE radio_media SET touched_at=now()-interval '8 days'`)
 	f.mustExec(`UPDATE radio_offers SET expires_at=now()-interval '7 days'`)
+	f.mustExec(`UPDATE song_downloads SET hold_until=now()-interval '1 second'`)
 	pool.Warm(t.Context(), f.account, "weekly", []catalog.Record{fresh})
 	ready(3)
 	if err := pool.Sweep(t.Context()); err != nil {
@@ -135,11 +136,11 @@ func TestHouseholdRadioRevocationDuringCapture(t *testing.T) {
 	f.count("radio_offers WHERE source_id=$1", 0, id)
 	f.count("catalog_grants", 0)
 	f.count("radio_media WHERE origin_id IS NOT NULL", 0)
-	f.mustExec(`UPDATE radio_retirements SET after_at=now()-interval '1 second'`)
+	f.mustExec(`UPDATE song_downloads SET hold_until=now()-interval '1 second'`)
 	if err := pool.Sweep(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	f.count("radio_retirements", 0)
+	f.count("song_downloads", 0)
 	store.Lock()
 	defer store.Unlock()
 	if len(store.data) != 0 || store.deletes != store.puts {
@@ -172,13 +173,14 @@ func TestHouseholdRadioRetiredKeysCannotDeleteReplacement(t *testing.T) {
 	}
 	f.mustExec(`UPDATE radio_media SET touched_at=now()-interval '8 days'`)
 	f.mustExec(`UPDATE radio_offers SET expires_at=now()-interval '7 days'`)
+	f.mustExec(`UPDATE song_downloads SET hold_until=now()-interval '1 second'`)
 	interrupted := &interruptedHouseholdStore{householdStore: store}
 	interrupted.fail.Store(true)
 	cleanup := db.NewRadioPool(f.db, nil, interrupted, nil, nil)
 	if err := cleanup.Sweep(ctx); err == nil {
 		t.Fatal("deletion failure ignored")
 	}
-	f.count("radio_retirements", 1)
+	f.count("song_downloads WHERE upload_id IS NULL", 1)
 	f.count("catalog_grants", 0)
 	replacement := offerSongs(t, f, pool, f.account, row)[0]
 	if replacement == id {
@@ -187,11 +189,11 @@ func TestHouseholdRadioRetiredKeysCannotDeleteReplacement(t *testing.T) {
 	if err := pool.Await(ctx, f.account, row.MBID, replacement); err != nil {
 		t.Fatal(err)
 	}
-	f.mustExec(`UPDATE radio_retirements SET after_at=now()-interval '1 second'`)
+	f.mustExec(`UPDATE song_downloads SET hold_until=now()-interval '1 second'`)
 	if err := pool.Sweep(ctx); err != nil {
 		t.Fatal(err)
 	}
-	f.count("radio_retirements", 0)
+	f.count("song_downloads WHERE upload_id IS NULL", 0)
 	prefix := "recordings/" + row.MBID + "/stream?sourceId="
 	f.request(f.account, prefix+id, nil, 404, nil)
 	f.request(f.account, prefix+replacement, nil, 200, nil)
@@ -220,13 +222,13 @@ func TestHouseholdRadioUsesOtherProviderBeforeDuplicateUploads(t *testing.T) {
 	}
 	calls := make(chan string, 4)
 	audio := catalogtest.Silence(36)
-	pool := db.NewRadioPool(f.db, nil, store, lookup, func(_ context.Context, address string) ([]byte, error) {
+	pool := db.NewRadioPool(f.db, nil, store, lookup, fixtureAcquirer(f, store, func(_ context.Context, address string) ([]byte, error) {
 		calls <- address
 		if address != other {
 			return nil, catalog.ErrNotFound
 		}
 		return audio, nil
-	})
+	}))
 	id := offerSongs(t, f, pool, f.account, song)[0]
 	stop := pool.Start(t.Context())
 	defer stop()

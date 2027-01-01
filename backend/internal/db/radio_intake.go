@@ -38,6 +38,19 @@ func (d *DB) ConnectRadio(ctx context.Context, provider, rights string, until ti
 	return id, tx.Commit()
 }
 
+// RadioStatus reports the same temporary byte charge used at admission,
+// including unresolved writes and excluding downloads retained by Discover.
+func (d *DB) RadioStatus(ctx context.Context) (json.RawMessage, error) {
+	var status []byte
+	err := d.QueryRowContext(ctx, `SELECT json_build_object(
+   'origins',(SELECT coalesce(json_agg(json_build_object('id',id,'provider',provider,'expires',expires_at)
+     ORDER BY provider),'[]') FROM radio_origins WHERE enabled AND expires_at>now()),
+   'queued',count(*) FILTER (WHERE priority>0),'coolingOff',count(*) FILTER(WHERE retry_at>now()),
+   'retained',count(g.track_id),'cachedBytes',`+radioCacheBytes+`)
+   FROM radio_media m LEFT JOIN catalog_grants g USING(source_id)`).Scan(&status)
+	return status, err
+}
+
 func (d *DB) DisconnectRadio(ctx context.Context, id string) error {
 	if !catalog.ValidID(id) {
 		return catalog.ErrInvalid
@@ -91,7 +104,7 @@ func (p *RadioPool) AttachRadio(ctx context.Context, originID, recording, artist
 		return "", err
 	}
 	if err = json.Unmarshal(raw, &job.song); err == nil {
-		err = p.storeSong(ctx, job, origin, job.source, data)
+		err = p.storeLocalSong(ctx, job, origin, data)
 	}
 	if err != nil {
 		release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
