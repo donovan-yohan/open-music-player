@@ -129,6 +129,180 @@ void main() {
     }
   });
 
+  for (final stage in [
+    'prepare',
+    'sources',
+    'eof',
+    'load',
+    'pause',
+    'off',
+    'next',
+    'retire',
+  ]) {
+    test('manual edit during mixed stream Next: $stage', () async {
+      const deadline = Duration(seconds: 2);
+      final entered = Completer<void>(), release = Completer<void>();
+      final loading = const {'load', 'pause', 'next', 'retire'}.contains(stage);
+      final endpoint = stage == 'sources' ? 'sources' : 'stream';
+      final f = CatalogPlaybackFixture(override: (o) async {
+        if (o.path == '/radio/recommendations') {
+          return jsonReply(ranked([
+            stream(),
+            {
+              'reason': 'new_release',
+              'recording': song(id: nextId, source: nextCopy)
+            },
+            owned(11),
+          ]));
+        }
+        if (!loading &&
+            o.path.endsWith('$nextId/$endpoint') &&
+            !entered.isCompleted) {
+          entered.complete();
+          await release.future;
+        }
+        return null;
+      })..accountId = 'A';
+      addTearDown(f.dispose);
+      final p = f.player
+        ..setDiscoveryRadioSource(f.catalog)
+        ..setEndOfQueueMode(EndOfQueueMode.contextRadio);
+      await p.playQueue([local(7)]);
+      f.advance(60001);
+      await pumpEventQueue();
+      f.advance(500);
+      await pumpEventQueue();
+      final current = p.currentItem;
+      expect(current?.id, 'catalog:$songId');
+      final incumbent = f.plays.last;
+      final before = f.plays.length;
+      if (loading) {
+        f.loadGate = () {
+          if (!entered.isCompleted) entered.complete();
+          return release.future;
+        };
+      }
+      final skip = p.skipToNext();
+      Future<void>? command;
+      try {
+        await entered.future.timeout(deadline);
+        if (stage == 'eof') {
+          f.advance(2401);
+          await pumpEventQueue();
+          expect(p.isPlaying, isFalse);
+        }
+        if (stage == 'prepare') {
+          await p.playNext(local(9)).timeout(deadline);
+        } else if (stage == 'load') {
+          expect(await p.enqueueAll([local(9), local(9)]).timeout(deadline), 1);
+        } else {
+          final edit = p.enqueue(local(9));
+          if (stage == 'off') p.setEndOfQueueMode(EndOfQueueMode.off);
+          await edit.timeout(deadline);
+        }
+        if (stage != 'eof') {
+          expect(p.radioLoan!.requests.map((row) => row.item.id), ['9']);
+        }
+        if (!loading) await skip.timeout(deadline);
+        if (stage == 'pause') command = p.pause();
+        if (stage == 'next') command = p.skipToNext();
+        if (stage == 'retire') command = p.retireAccount();
+      } finally {
+        f.loadGate = null;
+        release.complete();
+      }
+      await skip.timeout(deadline);
+      await command?.timeout(deadline);
+      await pumpEventQueue();
+      if (stage == 'retire') {
+        expect(p.currentItem, isNull);
+        expect(p.isPlaying, isFalse);
+        expect(f.plays.skip(before), isEmpty);
+        expect(f.engine.activeVoiceCount, 0);
+        return;
+      }
+      if (stage != 'eof' && stage != 'next') {
+        expect(p.currentItem, same(current));
+        expect(p.isPlaying, stage != 'pause');
+        expect(p.position, const Duration(milliseconds: 500));
+        expect(f.plays.skip(before), [if (stage == 'load') incumbent]);
+        if (stage == 'pause') await p.play();
+        f.advance(2401);
+        await pumpEventQueue();
+      }
+      expect(p.currentItem?.id, '9');
+      expect(p.isPlaying, isTrue);
+      expect(f.engine.activeVoiceCount, 1);
+      expect(f.plays.skip(before), [
+        if (loading && stage != 'next') incumbent,
+        Uri.file('/fixture/9.mp3'),
+      ]);
+      f.advance(60001);
+      await pumpEventQueue();
+      if (stage == 'off') {
+        expect(p.currentItem?.id, '9');
+        expect(p.isPlaying, isFalse);
+        expect(f.streamed, [copyId, nextCopy]);
+      } else {
+        expect(p.currentItem?.id, 'catalog:$nextId');
+        expect(p.isPlaying, isTrue);
+        expect(f.streamed, [copyId, nextCopy, nextCopy]);
+        expect(f.engine.activeVoiceCount, 1);
+        expect(f.plays.length, before + (loading && stage != 'next' ? 3 : 2));
+      }
+    });
+  }
+
+  for (final audition in [false, true]) {
+    test('preserve a pending selection: explicit audition=$audition', () async {
+      const deadline = Duration(seconds: 2);
+      final entered = Completer<void>(), release = Completer<void>();
+      final f = CatalogPlaybackFixture(override: (o) async {
+        final candidate = song(id: nextId, source: nextCopy);
+        if (o.path == '/catalog/search') return page([candidate]);
+        if (o.path == '/radio/recommendations') {
+          return jsonReply(ranked([
+            stream(),
+            {'reason': 'new_release', 'recording': candidate},
+          ]));
+        }
+        if (o.path.endsWith('$nextId/stream')) {
+          entered.complete();
+          await release.future;
+        }
+        return null;
+      })..accountId = 'A';
+      addTearDown(f.dispose);
+      final p = f.player
+        ..setDiscoveryRadioSource(f.catalog)
+        ..setEndOfQueueMode(EndOfQueueMode.contextRadio);
+      await p.playQueue([local(7)]);
+      f.advance(60001);
+      await pumpEventQueue();
+      expect(p.currentItem?.id, 'catalog:$songId');
+      final pending = audition
+          ? p.playCatalogSong(await f.seed(), current: () => true)
+          : p.skipToNext();
+      try {
+        await entered.future.timeout(deadline);
+        // An explicit selection owns playback. A fully deduplicated batch
+        // must also leave an automatic selection alone.
+        final added =
+            await p.enqueueAll([local(audition ? 9 : 7)]).timeout(deadline);
+        expect(added, 0);
+      } finally {
+        release.complete();
+      }
+      await pending.timeout(deadline);
+      expect(p.currentItem?.id, 'catalog:$nextId');
+      expect(p.isPlaying, isTrue);
+      expect(p.isQueueRadioLoan, !audition);
+      expect(f.streamed, [copyId, nextCopy]);
+      await p.leaveCatalog();
+      expect(p.queue.single.id, '7');
+    });
+  }
+
   for (final action in ['pause', 'request', 'retire']) {
     test('mixed Next signer yields to $action', () async {
       final entered = Completer<void>(), release = Completer<void>();

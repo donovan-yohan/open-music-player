@@ -236,11 +236,19 @@ extension _CatalogListening on PlaybackState {
         buffer.replacement == null &&
         buffer.api.isCurrent &&
         _openingCatalog == null;
-    final payload = tracks.map(Map<String, dynamic>.of).toList();
-    final result = (buffer.editing ?? Future<void>.value()).then((_) async {
+    // A no-op batch must not interrupt Next. Queued batches still deduplicate
+    // against the result of their predecessors when their turn arrives.
+    final previous = buffer.editing;
+    final batch = deduplicate && previous == null && loan != null
+        ? _unqueuedTracks(tracks, loan.queue.trackIds)
+        : tracks;
+    if (batch.isEmpty) return Future.value(0);
+    final payload = batch.map(Map<String, dynamic>.of).toList();
+    final result = (previous ?? Future<void>.value()).then((_) async {
       if (loan == null || !current()) return 0;
-      final pending =
-          deduplicate ? _unqueuedTracks(payload, loan.queue.trackIds) : payload;
+      final pending = deduplicate && previous != null
+          ? _unqueuedTracks(payload, loan.queue.trackIds)
+          : payload;
       if (pending.isEmpty) return 0;
       final List<MediaItem> sources;
       try {
@@ -262,6 +270,19 @@ extension _CatalogListening on PlaybackState {
     // A refused edit reports to its own caller, not the next edit or EOF.
     final settled = result.then<void>((_) {}, onError: (Object _) {});
     buffer.editing = settled;
+    // Cancel the pending automatic Next synchronously so Off can finish
+    // the incumbent. Preserve its earned EOF and leave the rank unspent.
+    // Never cancel an explicit audition or an already installed song.
+    final intent = _catalogIntent;
+    if (buffer.pendingNext != null &&
+        intent != null &&
+        intent.automatic &&
+        !intent.installed) {
+      final end = intent.deferredEnd;
+      buffer.pendingNext = null;
+      _cancelCatalogRequest();
+      if (end != null) unawaited(_handleQueueExhausted(end));
+    }
     settled.whenComplete(() {
       if (identical(buffer.editing, settled)) buffer.editing = null;
     });
@@ -427,25 +448,28 @@ extension _CatalogListening on PlaybackState {
     final resumeStream = outgoing != null && _queueController.engine.isPlaying;
     final scope = _signedAudioUrlService.captureRequestScope();
     final libraryOnly = page?.sources == RadioSources.library;
+    bool ownsStream() =>
+        outgoing != null &&
+        identical(outgoing, _catalog) &&
+        outgoing.mixed &&
+        outgoing.returning == null &&
+        outgoing.replacement == null &&
+        loan != null &&
+        identical(loan, _mixPreview) &&
+        loan.ownsIncumbent(_queueController) &&
+        loan.queue.signedSourcesCurrent &&
+        _queueController.captureRadioSkip(item, loan.queue) != null;
+
     bool eligible() {
       if (event != null) {
         return libraryOnly
             ? _queueController.isCurrentRadioExhaustion(event)
             : _queueController.isCurrentDiscoveryExhaustion(event);
       }
-      return outgoing != null &&
-          identical(outgoing, _catalog) &&
-          outgoing.mixed &&
-          !outgoing.exhausted &&
+      return ownsStream() &&
+          !outgoing!.exhausted &&
           outgoing.editing == null &&
-          outgoing.returning == null &&
-          outgoing.replacement == null &&
-          !_hasRadioRequests &&
-          loan != null &&
-          identical(loan, _mixPreview) &&
-          loan.ownsIncumbent(_queueController) &&
-          loan.queue.signedSourcesCurrent &&
-          _queueController.captureRadioSkip(item, loan.queue) != null;
+          !_hasRadioRequests;
     }
 
     if (page == null ||
@@ -640,13 +664,24 @@ extension _CatalogListening on PlaybackState {
     } catch (_) {
       /* An unavailable page cannot change listening mode. */
     } finally {
-      // A parked Next owns the pause until a successor or another command
-      // takes over, including timeout and exhaustion of the page budget.
+      // An edit during Load revokes the rank after Next has paused the
+      // incumbent. Only that same command may resume it after rollback.
+      bool canResume() =>
+          owned() ||
+          (resumeStream &&
+              outgoing?.pendingNext == null &&
+              identical(attempt, _continuationAttempt) &&
+              commandsCurrent() &&
+              _isCurrentAccount(account) &&
+              scope.isCurrent &&
+              identical(item, currentItem) &&
+              position < duration &&
+              ownsStream());
       if ((resumeIfEmpty || resumeStream) &&
           !_queueController.engine.isPlaying &&
-          owned()) {
+          canResume()) {
         try {
-          if (await _accountIdProvider?.call() == owner && owned()) {
+          if (await _accountIdProvider?.call() == owner && canResume()) {
             await play();
           }
         } catch (_) {
@@ -733,6 +768,15 @@ extension _CatalogListening on PlaybackState {
         transport == _transportCommandGeneration &&
         api.isCurrent;
     bool valid() => ownsIntent() && (intent.installed || current());
+
+    // A cancelled HTTP adapter can still be draining. Release Next without
+    // waiting for it, but always wait for an actual decoder trial to unwind.
+    Future<T> preparing<T>(Future<T> work, T cancelled) {
+      final token = buffer._request;
+      if (!mixedNext || token == null) return work;
+      return Future.any([work, token.whenCancel.then<T>((_) => cancelled)]);
+    }
+
     try {
       if (queueOwner != null &&
           (await _accountIdProvider?.call() != queueOwner || !valid())) {
@@ -767,7 +811,7 @@ extension _CatalogListening on PlaybackState {
           ranking = page.revision;
           pages++;
         }
-        final audio = await buffer.prepare(valid);
+        final audio = await preparing(buffer.prepare(valid), null);
         if (!valid()) return false;
         if (audio == null || !buffer.candidateCurrent) {
           buffer.consumeCandidate();
@@ -777,7 +821,7 @@ extension _CatalogListening on PlaybackState {
         }
         try {
           if ((advancing || buffer.page != null) &&
-              !await buffer.authorized(audio, valid)) {
+              !await preparing(buffer.authorized(audio, valid), false)) {
             continue;
           }
           if (queueOwner != null &&
