@@ -537,6 +537,9 @@ void main() {
         }
       });
       addTearDown(statusSub.cancel);
+      expect(f.clock.isBufferingHeld, isFalse);
+      final buffering =
+          f.clock.isBufferingHeldStream.firstWhere((held) => held);
       f.transportNow = f.transportNow.add(const Duration(seconds: 10));
       f.clock.tickForTest();
       await _eventTurn();
@@ -544,11 +547,10 @@ void main() {
       expect(f.commands('2.mp3'), ['Load', 'Unload']);
       expect(pool.activeVoices['clip-2'], same(b));
       expect(unloaded.isCompleted, isFalse);
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+      await buffering.timeout(const Duration(seconds: 2));
       expect(f.clock.isBufferingHeld, isTrue);
       expect(pool.activeVoices['clip-2'], same(b));
-      await refused.future
-          .timeout(const Duration(seconds: 16), onTimeout: () {});
+      await refused.future.timeout(const Duration(seconds: 16));
       expect(pool.activeVoices['clip-2'], isNull,
           reason: 'refusal must settle before the first native unload ACK');
       expect(statuses.last['clip-2'], VoiceEventKind.error);
