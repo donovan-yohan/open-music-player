@@ -489,6 +489,10 @@ class SoundQLibraryService : MediaLibraryService() {
         return extras.getLong("trackId").takeIf { it > 0 }
     }
 
+    private fun NativeCallbackPlayer.recommendationOwner() = captureNaturalSuccessorOwner(
+        contextRadio = graph.listeningPreferences.state.value.mode == EndOfQueue.ContextRadio,
+    )
+
     private fun bindRecommendationTail(native: NativeCallbackPlayer, recommendations: RadioRecommendations) {
         fun playing() = native.playbackState == Player.STATE_READY && native.playWhenReady && native.isPlaying
         val driver = RadioTailDriver(
@@ -503,7 +507,7 @@ class SoundQLibraryService : MediaLibraryService() {
                     native.currentPosition !in 0 until native.duration ||
                     // Timeline publication can precede the matching native receipt.
                     retainedRadioGrant(native) != null) null
-                else native.captureNaturalSuccessorOwner()
+                else native.recommendationOwner()
             },
             queuedTracks = {
                 val current = native.currentMediaItem?.mediaId
@@ -612,7 +616,7 @@ class SoundQLibraryService : MediaLibraryService() {
     private fun stageRecommendation(native: NativeCallbackPlayer, scope: AccountScope,
         owner: NativeCallbackPlayer.NaturalSuccessorOwner, recommendation: RadioRecommendation, current: () -> Boolean, consume: () -> Unit): RadioStandby? {
         if (!current() || account?.let { sameRadioAccount(it, scope) } != true ||
-            native.captureNaturalSuccessorOwner() != owner) return null
+            native.recommendationOwner() != owner) return null
         if (retainedRadioGrant(native) != null) return null
         val outgoing = radioOccurrence(native.currentMediaItem) ?: return null
         if (outgoing.id != owner.occurrence) return null

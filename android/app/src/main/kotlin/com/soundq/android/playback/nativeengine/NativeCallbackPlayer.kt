@@ -257,7 +257,7 @@ internal class NativeCallbackPlayer(
 
     /** Main only. Next can request a fresh grant, never synthesize a renderer receipt. */
     internal fun contextSkipGrant(occurrence: String): MediaGrant? {
-        if (captureNaturalSuccessorOwner()?.occurrence != occurrence) return null
+        if (captureNaturalSuccessorOwner(contextRadio = true)?.occurrence != occurrence) return null
         return activeGrant
     }
 
@@ -539,16 +539,19 @@ internal class NativeCallbackPlayer(
         grants[c.outgoingUri] === c.outgoingGrant && grants[c.uri] === c.grant
 
 
-    internal fun captureNaturalSuccessorOwner(): NaturalSuccessorOwner? {
+    internal fun captureNaturalSuccessorOwner(contextRadio: Boolean = false): NaturalSuccessorOwner? {
         val outgoing = selected() ?: return null
         val grant = activeGrant ?: return null
+        // An ordinary Library grant may be playing its linked original. It can still
+        // own a native handoff, but cannot authorize a mixed-source Radio request.
+        if (contextRadio && grant.phoneAdmission != null) return null
         // The single radio attempt includes preparation, which joins the operation tail. A promoted
         // song can still be binding its history after the previous decoder has drained.
         if (successor == null && tail?.isCompleted == false) return null
         if (released || retiringSuccessors != 0 || arrangement != null || preview != null || previewPreparation != null || previewQueueTransient ||
             !selectedLoaded || playback != Player.STATE_READY || !intent || !acknowledgedPlaying || seekAwaitingObservation() || cueReserved || naturalCommands != null ||
             repeat != Player.REPEAT_MODE_OFF || NativeCallbackTraversal.next(activeOrder(), index, repeat, true) != null ||
-            grant.device != null || grant.localOnly || grant.originalOnly || grant.phoneAdmission != null ||
+            grant.device != null || grant.localOnly || grant.originalOnly ||
             outgoing.mediaMetadata.extras?.getString("soundqJam") != null ||
             !assignmentCurrent() || !graph.session.remoteCurrent(grant.scope) ||
             !QueuePolicy.acceptsAppend(items.size, 1)) return null
