@@ -23,6 +23,71 @@ class ContextRadioTest {
         check(accept(beginIntent(), SecretTokens("radio-fixture", "radio-refresh", "owner")))
     }
 
+    @Test fun committedStandbySurvivesUnrelatedDismissalAndSeedsRefill() = HttpsFixture().use { f -> runBlocking {
+        val account = session(f)
+        val page = ContextRadio(account.capture()!!, RadioSourceKey(seeds = listOf(TrackId(11))), SoundQApi(account, f.client))
+        suspend fun load(): RadioPageState {
+            f.server.enqueue(response("${track(28)},${track(17)}"))
+            return checkNotNull(page.load(page.state.value, emptySet()) { true })
+        }
+        val staged = load()
+        val first = staged.rows!!.first()
+        val recent = listOf(TrackId(28), TrackId(11))
+        // Frame zero has won; dismissal runs on Main before the staged receipt arrives.
+        page.dismiss(staged, staged.rows.last())
+        page.acceptStandby(staged, first, recent)
+        val consumed = page.state.value
+        assertNull(consumed.rows)
+        assertEquals(recent, consumed.recent)
+        assertSame(staged.rows.last(), consumed.hidden.single())
+        page.acceptStandby(staged, first)
+        assertSame(consumed, page.state.value)
+        f.server.takeRequest(2, SECONDS)!!
+        f.server.enqueue(response(track(22)))
+        val refill = checkNotNull(page.load(consumed, emptySet()) { true })
+        val body = Json.parseToJsonElement(f.server.takeRequest(2, SECONDS)!!.body!!.utf8()).jsonObject
+        assertEquals("[28,11]", body["seedTrackIds"].toString())
+        page.acceptStandby(staged, first)
+        assertSame(refill, page.state.value)
+    } }
+
+    @Test fun lateStandbyCannotConsumeHiddenOrReloadedRank() = HttpsFixture().use { f -> runBlocking {
+        val account = session(f)
+        val page = ContextRadio(account.capture()!!, RadioSourceKey(playlistId = 41), SoundQApi(account, f.client))
+        suspend fun load(): RadioPageState {
+            f.server.enqueue(response("${track(28)},${track(17)}"))
+            return checkNotNull(page.load(page.state.value, emptySet()) { true })
+        }
+        val staged = load()
+        val first = staged.rows!!.first()
+        fun reject() {
+            val current = page.state.value
+            page.acceptStandby(staged, first, listOf(TrackId(28)))
+            assertSame(current, page.state.value)
+        }
+        page.dismiss(staged, first)
+        reject()
+        page.undo(page.state.value)
+        page.restrict("library")
+        reject()
+        page.restrict("all")
+        val replacement = load()
+        assertEquals(first, replacement.rows!!.first())
+        reject()
+
+        // Undo can also restore a higher rank while the second song's receipt is pending.
+        page.dismiss(replacement, replacement.rows.first())
+        val second = page.state.value
+        page.undo(second)
+        page.acceptStandby(second, second.rows!!.single(), listOf(TrackId(17)))
+        assertSame(replacement.rows.first(), page.state.value.rows!!.single())
+        assertEquals(listOf(TrackId(17)), page.state.value.recent)
+        val remaining = page.state.value
+        page.retire()
+        page.acceptStandby(remaining, remaining.rows!!.single())
+        assertSame(remaining, page.state.value)
+    } }
+
     @Test fun previewAndTailShareExactRanksAndOnlyRefillAfterHandoffs() = HttpsFixture().use { f -> runBlocking {
         val account = session(f)
         val page = ContextRadio(account.capture()!!, RadioSourceKey(playlistId = 41), SoundQApi(account, f.client))

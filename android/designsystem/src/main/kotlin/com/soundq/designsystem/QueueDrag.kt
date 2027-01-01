@@ -38,6 +38,13 @@ internal class QueueDragSession(val order:List<String>,val occurrence:String,val
         val direction=when {pointer<top+zone -> -(1f-(pointer-top)/zone);pointer>bottom-zone -> 1f-(bottom-pointer)/zone;else -> 0f}
         return direction.coerceIn(-1f,1f)*pixelsPerMs*elapsedMs
     }
+    fun boundScroll(step:Float,index:Int,itemEnd:Int,viewportEnd:Int):Float {
+        if(step<=0f)return step
+        if(index !in order.indices)return 0f
+        // Expose one pixel of the next row for measurement, even after a delayed frame.
+        val reveal=if(index<order.lastIndex)1 else 0
+        return minOf(step,(itemEnd-viewportEnd+reveal).coerceAtLeast(0).toFloat())
+    }
     fun cancel() {finished=true;settling=false}
     fun complete():QueueMoveIntent? {
         if(!settling||finished)return null

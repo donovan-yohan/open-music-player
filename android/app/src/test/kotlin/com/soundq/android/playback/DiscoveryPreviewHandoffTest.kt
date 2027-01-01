@@ -2981,6 +2981,28 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(page.key.variation, ranks.last().getInt("variation"))
     }
 
+    @Test fun blankLibraryFiltersStartOnlyTheTappedSongAndItsPersonalStation() = Fixture().use { f ->
+        val store = ViewModelStore()
+        try {
+            val model = f.libraryModel(store, 3)
+            val query = LibraryQuery(text = "  ", genre = " ")
+            model.refine(query)
+            f.drain("unfiltered Library accepted") {
+                model.library.value.let { !it.loading && it.query == query && it.rows.size == 3 }
+            }
+            f.chooseEnd(EndOfQueue.ContextRadio)
+            model.play(1, model.library.value.rows)
+            f.drain("selected song playing") {
+                f.player.isPlaying && f.player.currentMediaItem?.mediaMetadata?.extras?.getLong("trackId") == 11L
+            }
+            assertEquals(1, f.player.mediaItemCount)
+            val token = f.player.currentMediaItem!!.mediaMetadata.extras!!.getString("radioToken")
+            val page = checkNotNull(f.graph.radios.find(f.scope, token))
+            assertEquals("library", page.key.context)
+            assertEquals(listOf(TrackId(11)), page.key.seeds)
+        } finally { store.clear() }
+    }
+
     @Test fun contextualFilteredLibraryKeepsManualThenRemainingRowsBeforeRadio() = Fixture().use { f ->
         val store = ViewModelStore()
         try {

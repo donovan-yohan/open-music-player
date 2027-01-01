@@ -118,14 +118,18 @@ internal class ContextRadio(val scope: AccountScope, val key: RadioSourceKey, pr
             earlier = if (advance) (page.earlier + page.rows.orEmpty()).takeLast(100) else emptyList())
     }
 
-    fun consume(page: RadioPageState, row: RadioPick, recent: List<TrackId> = page.recent) {
-        if (page.rows?.firstOrNull() === row) acceptStandby(page, row, recent)
+    @Synchronized fun consume(page: RadioPageState, row: RadioPick, recent: List<TrackId> = page.recent) {
+        if (mutable.value === page && page.rows?.firstOrNull() === row) acceptStandby(page, row, recent)
     }
 
-    @Synchronized fun acceptStandby(page: RadioPageState, row: RadioPick, recent: List<TrackId> = page.recent) {
-        if (retired || mutable.value !== page || page.rows?.none { it === row } != false) return
-        // Native standby may bypass an already queued or withdrawn candidate.
-        val consumed = page.rows.takeWhile { it !== row } + row
+    @Synchronized fun acceptStandby(staged: RadioPageState, row: RadioPick, recent: List<TrackId> = staged.recent) {
+        val page = mutable.value
+        // A dismissal can lose to frame zero but reach Main before its receipt. Only visibility
+        // edits retain the ranked list; a reset, refill or consumption replaces that generation.
+        if (retired || page.ranked !== staged.ranked || page.sources != staged.sources ||
+            staged.rows?.none { it === row } != false || page.rows?.none { it === row } != false) return
+        // Don't consume an earlier candidate restored by Undo after standby was staged.
+        val consumed = staged.rows.takeWhile { it !== row }.filterNot { it in page.hidden } + row
         consumed.forEach { pick -> when (pick) {
             is RadioRecommendation -> tracks.add(pick.track.id)
             is RadioPick.Stream -> recordings.add(pick.recording.mbid)

@@ -162,8 +162,9 @@ import soundq.design.generated.SoundQComposeTokens as T
             val info=list.layoutInfo
             val step=g.edgeStep(info.viewportStartOffset.toFloat(),info.viewportEndOffset.toFloat(),edge,speed,(now-previous)/1_000_000f)
             // A listener can scroll into Radio; a held reorder can only reach the final occurrence.
-            val last=if(step>0f)info.visibleItemsInfo.lastOrNull {it.key==order.last()} else null
-            val delta=if(last==null)step else minOf(step,(last.offset+last.size-info.viewportEndOffset).coerceAtLeast(0).toFloat())
+            val delta=if(step<=0f)step else info.visibleItemsInfo.lastOrNull()?.let {
+                g.boundScroll(step,it.index,it.offset+it.size,info.viewportEndOffset)
+            } ?: 0f
             previous=now
             if(delta!=0f) {
                 g.scrolled(list.scrollBy(delta))
