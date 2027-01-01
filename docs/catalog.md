@@ -355,6 +355,16 @@ The backend image includes the SoundCloud visibility adapter at
 cannot verify SoundCloud visibility. Manual previews do not use it.
 For other recordings use `radio-attach` with your own approved file.
 
+Radio and Discover use the same download processor. When both select the
+same eligible upload, a single worker fetches the full rendition, encodes
+it using the normal import settings, and checks the stored bytes. Concurrent
+requests wait for that file, even across accounts and server processes.
+An excerpt or a seekable preview is never promoted. Discover keeps different
+uploads distinct even if their tags and rounded lengths are identical.
+Each request still needs a checked source,
+and Radio also requires an active approval for that recording. A personal
+import that does not qualify for sharing stays outside the Radio pool.
+
 `catalog-admin radio-disconnect -origin "$ORIGIN_ID"` stops new access
 through that origin. Withdrawing a network source also cancels unresolved
 offers because they have no chosen provider yet. Refresh Radio to request
@@ -365,7 +375,8 @@ manual Discover search is independent.
 
 ### What stays on disk
 
-* The server stores a single job and file per recording ID. Listeners
+* Radio schedules one job per recording. The download is shared by exact
+  provider upload, not by title or by listener. Listeners
   must each receive a recommendation before playing that copy. An offer
   lasts 24 hours. A failed search cools down for 15 minutes.
 * Fresh Discover Weekly and New Releases pages can prepare up to 20
@@ -374,10 +385,14 @@ manual Discover search is independent.
 * Cleanup runs at startup and every ten minutes. It removes unsaved files
   after seven days without use, or sooner near the 10 GB temporary budget.
   Active offers and uploads protect their files. If protected files fill
-  the budget, new arrivals must wait for space.
+  the budget, Radio must wait for space. A personal import can still proceed.
+  An upload whose completion could not be confirmed remains quarantined
+  and counts against the budget; a timeout is not proof the writer stopped.
 * Keep and Like reuse the same object. The first save removes it from the
   temporary budget. Another listener saving it adds a membership, not a
-  second file. Cache cleanup never removes a promoted file.
+  second file. Cache cleanup never removes a promoted file. The first save
+  schedules the usual Library analysis (including tempo and key when
+  available). Preparing or playing a recommendation does not save it.
 
 ## Radio and playlists
 

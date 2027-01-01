@@ -67,6 +67,7 @@ func tasteSeeds(ctx context.Context, tx *sql.Tx, index taste.Index, excluded, bl
 		if !ok || slices.Contains(excluded, seed.MBID) || slices.Contains(blocked, seed.ArtistMBIDs[0]) {
 			continue
 		}
+		seed.FromLibrary = artists[n].FromLibrary
 		seeds = append(seeds, seed)
 	}
 	return seeds, nil

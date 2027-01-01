@@ -50,6 +50,34 @@ func TestRadioDiscoveryArtists(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestRadioDiscoveryLibraryBeforeCutoff(t *testing.T) {
+	var rows []catalog.Record
+	var imports []taste.Song
+	for i := range 16 {
+		name, id := fmt.Sprintf("Group %02d", i), uuid.NewString()
+		rows = append(rows, catalog.Record{Identity: catalog.Identity{Kind: catalog.Artist, MBID: id, Title: name}})
+		for j := range 32 {
+			rows = append(rows, catalog.Record{Identity: catalog.Identity{Kind: catalog.Song, MBID: uuid.NewString(), Title: fmt.Sprintf("Follow %02d", j), Artist: name, ArtistMBIDs: []string{id}, DurationMS: 120000}})
+		}
+		if i > 1 {
+			imports = append(imports, taste.Song{Artist: name, Title: "Known", Weight: 100})
+		}
+	}
+	idx := discoveryIndex(t, rows)
+	p := taste.Profile{Songs: imports}.WithListening(nil, []taste.Song{{Artist: "Group 01", Title: "Saved", Weight: 1}})
+	w := radioWindow{profile: p.Index()}
+	got, err := w.discoveryPostings(t.Context(), idx, []radio.Features{{Artist: "Group 00"}})
+	if err != nil || len(got) != 512 {
+		t.Fatalf("full discovery pool: %d, %v", len(got), err)
+	}
+	for i, rec := range got[:64] {
+		if rec.Artist != fmt.Sprintf("Group %02d", i/32) {
+			t.Fatalf("position %d: %s before context and Library batches finished", i, rec.Artist)
+		}
+	}
+}
+
 func TestRadioDiscoveryWindow(t *testing.T) {
 	a, b := uuid.NewString(), uuid.NewString()
 	rows := []catalog.Record{{Identity: catalog.Identity{Kind: catalog.Artist, MBID: a, Title: "Sun"}}, {Identity: catalog.Identity{Kind: catalog.Artist, MBID: b, Title: "Moon"}}}

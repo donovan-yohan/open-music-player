@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/openmusicplayer/backend/internal/catalog"
+	"github.com/openmusicplayer/backend/internal/taste"
 )
 
 const (
@@ -44,9 +45,11 @@ type Features struct {
 	Genre            string
 	LocalEnergy      *float64      // analyzed RMS energy, not on the catalog Vibe scale
 	Preference       int           // listener affinity, never an audio entitlement
+	LibraryMatch     bool          // taste evidence, independent of playback source
 	Connections      [MaxSeeds]int // verified relationships by original seed position
 	RecentRelease    bool
 	VerifiedArtistID uuid.UUID
+	otherArtists     *[]uuid.UUID // immutable after construction; keep Match comparable
 	BPM              float64
 	Camelot          string
 	Vibe             *Vibe
@@ -177,15 +180,61 @@ func ArtistPlaceholders() []string {
 	return []string{"", "unknown", "unknown artist", "various artists", "[unknown]"}
 }
 
+// ArtistCredit is the fallback key when at least one artist lacks an ID.
+// An empty key is never evidence, even against another empty key.
+func ArtistCredit(raw string) string {
+	key := taste.Key(raw)
+	if slices.Contains(ArtistPlaceholders(), key) {
+		return ""
+	}
+	return key
+}
+
+// AddRecordingArtists keeps a verified track credit alongside every credit
+// on its eligible catalog link. A collaboration still counts as one match.
+func (f *Features) AddRecordingArtists(ids []string) {
+	var others []uuid.UUID
+	if f.otherArtists != nil {
+		others = slices.Clone(*f.otherArtists)
+	}
+	for _, raw := range ids {
+		id, err := uuid.Parse(raw)
+		if err != nil || id == uuid.Nil || id.String() != raw || id == f.VerifiedArtistID {
+			continue
+		}
+		if f.VerifiedArtistID == uuid.Nil {
+			f.VerifiedArtistID = id
+		} else {
+			others = append(others, id)
+		}
+	}
+	if len(others) > 0 {
+		f.otherArtists = &others
+	}
+}
+
+func (f Features) VerifiedArtists(yield func(uuid.UUID) bool) {
+	if f.VerifiedArtistID == uuid.Nil || !yield(f.VerifiedArtistID) || f.otherArtists == nil {
+		return
+	}
+	for _, id := range *f.otherArtists {
+		if !yield(id) {
+			return
+		}
+	}
+}
+
 func sameArtist(a, b Features) bool {
 	if a.VerifiedArtistID != uuid.Nil && b.VerifiedArtistID != uuid.Nil {
-		return a.VerifiedArtistID == b.VerifiedArtistID
-	}
-	name := strings.TrimSpace(a.Artist)
-	if slices.Contains(ArtistPlaceholders(), strings.ToLower(name)) {
+		for id := range a.VerifiedArtists {
+			if id == b.VerifiedArtistID || (b.otherArtists != nil && slices.Contains(*b.otherArtists, id)) {
+				return true
+			}
+		}
 		return false
 	}
-	return strings.EqualFold(name, strings.TrimSpace(b.Artist))
+	name := ArtistCredit(a.Artist)
+	return name != "" && name == ArtistCredit(b.Artist)
 }
 
 func sameCamelot(candidate, seed Features) bool {

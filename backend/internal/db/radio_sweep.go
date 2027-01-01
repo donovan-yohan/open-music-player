@@ -28,6 +28,17 @@ func (p *RadioPool) Sweep(ctx context.Context) error {
 			return err
 		}
 	}
+	// A writer that never entered the PUT phase needs no storage cleanup.
+	if _, err := p.db.ExecContext(ctx, `DELETE FROM song_downloads WHERE file_size_bytes IS NULL AND hold_until<=now()`); err != nil {
+		return err
+	}
+	for range 64 {
+		if err := p.retireDownload(ctx); errors.Is(err, sql.ErrNoRows) {
+			break
+		} else if err != nil {
+			return err
+		}
+	}
 	for range 64 {
 		var key string
 		err := p.db.QueryRowContext(ctx, `UPDATE radio_retirements SET after_at=now()+interval '10 minutes'
@@ -66,7 +77,7 @@ func (p *RadioPool) retireOne(ctx context.Context) error {
   AND NOT EXISTS(SELECT 1 FROM radio_offers o WHERE o.source_id=m.source_id AND o.expires_at>now())
   AND NOT EXISTS(SELECT 1 FROM catalog_grants g WHERE g.source_id=m.source_id AND g.track_id IS NOT NULL)
   AND (m.origin_id IS NULL OR m.touched_at<now()-interval '7 days' OR
-    (SELECT COALESCE(sum(g.file_size_bytes),0) FROM catalog_grants g JOIN radio_media h USING(source_id) WHERE g.track_id IS NULL)>9990000000)
+    `+radioCacheBytes+`>9990000000)
   ORDER BY m.touched_at,m.source_id LIMIT 1 FOR UPDATE OF m SKIP LOCKED`).Scan(&id)
 	if err != nil {
 		return err
@@ -89,6 +100,9 @@ func (p *RadioPool) retireOne(ctx context.Context) error {
 	if key != "" {
 		if _, err = tx.ExecContext(ctx, `DELETE FROM catalog_grants WHERE source_id=$1 AND track_id IS NULL`, id); err != nil {
 			return err
+		}
+		if storage.IsDownloadSourceKey(key) {
+			return tx.Commit() // Shared download collection checks all references.
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO radio_retirements(storage_key,after_at) VALUES ($1,now())`, key); err != nil {
 			return err

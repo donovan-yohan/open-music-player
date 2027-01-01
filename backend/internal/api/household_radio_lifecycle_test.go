@@ -29,7 +29,7 @@ func radioFixturePool(t *testing.T, provider string, capture func(context.Contex
 		}
 		return []catalog.Source{link}, false
 	}
-	pool := db.NewRadioPool(f.db, nil, store, search, capture)
+	pool := db.NewRadioPool(f.db, nil, store, search, fixtureAcquirer(f, store, capture))
 	f.router.catalog.Pool = pool
 	f.router.catalog.Objects = store
 	expires := time.Now().UTC().Truncate(time.Second).Add(30 * 24 * time.Hour)
@@ -163,6 +163,58 @@ func TestHouseholdRadioRejectShortAudioAndRecoverLease(t *testing.T) {
 	if store.puts != 1 || calls.Load() != 2 {
 		t.Fatalf("puts=%d calls=%d", store.puts, calls.Load())
 	}
+}
+
+func TestHouseholdRadioLocalEligibilityBeforeCutoff(t *testing.T) {
+	f, _, pool, origin := radioFixturePool(t, "local", nil)
+	guest, lead := uuid.NewString(), uuid.NewString()
+	seed := catalogSong(lead, "Duet")
+	seed.ArtistMBIDs = append(seed.ArtistMBIDs, guest)
+	f.importRows(0, 1, seed)
+	data := catalogtest.Silence(36)
+	pin := fmt.Sprintf("sha256:%x", sha256.Sum256(data))
+	id := func(n int) string { return fmt.Sprintf("10000000-0000-4000-8000-%012d", n) }
+	const last = radio.CandidateLimit + 1
+	for i := 1; i <= last; i++ {
+		artist := guest
+		if i == last {
+			artist = lead
+		}
+		if _, err := pool.AttachRadio(t.Context(), origin, id(i), artist, fmt.Sprintf("Solo %d", i), seed.Artist, pin, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repo := db.NewLibraryRepository(f.db).WithRadioPool(pool)
+	check := func(label string, user uuid.UUID, first, count int, exclude ...string) {
+		t.Helper()
+		req, err := radio.NewContextRequest(nil, nil, 1, radio.Playlist, radio.Context{Kind: "song", Sources: "catalog", SeedMBID: seed.MBID, ExcludeMBIDs: exclude})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, rows, err := repo.RadioCandidates(t.Context(), user, req)
+		if err != nil || len(rows) != count {
+			t.Errorf("%s: want %d proposals, got %d: %v", label, count, len(rows), err)
+			return
+		}
+		for i, row := range rows {
+			if row.Proposal == nil || row.Proposal.MBID != id(first+i) {
+				t.Errorf("%s: proposal %d: want %s, got %+v", label, i, id(first+i), row.Proposal)
+				return
+			}
+		}
+	}
+	f.mustExec(`INSERT INTO weekly_profiles(user_id,state) VALUES($1,$2)`, f.account, `{"Artists":{"`+guest+`":{"blocked":true}}}`)
+	check("blocked guest", f.account, last, 1)
+	check("excluded lead", f.account, last, 0, id(last))
+	f.mustExec(`UPDATE radio_media SET record=jsonb_set(record,'{artistMbids}',jsonb_build_array($1::text,$2::text)) WHERE recording_id<$3`, lead, guest, id(last))
+	check("blocked secondary credit", f.account, last, 1)
+	check("other listener", f.other, 1, radio.CandidateLimit)
+	check("excluded first recording", f.other, 2, radio.CandidateLimit, id(1))
+	f.mustExec(`INSERT INTO catalog_source_rejections(user_id,recording_id,source_id)
+		SELECT $1,recording_id,provider_source FROM radio_media WHERE recording_id=$2`, f.other, id(1))
+	check("rejected source", f.other, 2, radio.CandidateLimit)
+	f.mustExec(`UPDATE catalog_grants SET revoked_at=now() WHERE recording_id=$1`, id(2))
+	check("revoked grant", f.other, 3, radio.CandidateLimit-1)
 }
 
 func TestHouseholdRadioLocalIntakeRejectionAndRetirement(t *testing.T) {

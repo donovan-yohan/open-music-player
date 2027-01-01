@@ -209,7 +209,10 @@ func (p ytdlpPreview) selectionArgs(s ytdlpSelection, source validators.SourceTy
 		"--socket-timeout", "4", "--retries", "0", "--fragment-retries", "0", "--extractor-retries", "0",
 		"--no-progress", "--no-simulate", "--no-part", "--no-mtime", "--fixup", "never",
 		"--match-filter", fmt.Sprintf("!is_live & !is_upcoming & %s = '%s'", s.field, s.value),
-		"--format", selector, "--format-sort-force", "--format-sort", sort,
+		"--format", selector,
+	}
+	if sort != "" {
+		args = append(args, "--format-sort-force", "--format-sort", sort)
 	}
 	if source == validators.SourceYouTube {
 		for _, runtime := range p.jsRuntimes {
