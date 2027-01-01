@@ -16,6 +16,9 @@ type Download struct {
 	Key, SHA256               string
 	Size                      int64
 	Rate, Frames, BitrateKbps int
+	// Internal transfer evidence only. No provider metadata or listener URL.
+	LyricProofHash string `json:"-"`
+	LyricStreamMS  int    `json:"-"`
 }
 
 func downloadTolerance(ms int) int { return min(ms/50, 2000) }

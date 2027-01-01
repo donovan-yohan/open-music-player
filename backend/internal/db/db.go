@@ -1555,6 +1555,14 @@ func (db *DB) Migrate() error {
 		CHECK (source_file_hash IS NULL OR (file_size_bytes IS NOT NULL AND NOT put_pending)),
 		CHECK (num_nonnulls(source_file_hash,sample_rate,frames,bitrate_kbps) IN (0,4))
 	);
+	-- Existing downloads lack checked transfer evidence. Never backfill it
+	-- from display metadata or a later listener's job.
+	ALTER TABLE song_downloads
+		ADD COLUMN IF NOT EXISTS lyric_stream_ms INTEGER CHECK (lyric_stream_ms BETWEEN 1000 AND 3600000),
+		ADD COLUMN IF NOT EXISTS lyric_proof_hash TEXT CHECK (
+			(lyric_proof_hash IS NULL AND lyric_stream_ms IS NULL) OR
+			(lyric_proof_hash IS NOT NULL AND lyric_proof_hash ~ '^[0-9a-f]{64}$'
+			 AND lyric_stream_ms IS NOT NULL AND source_file_hash IS NOT NULL));
 	CREATE INDEX IF NOT EXISTS idx_song_downloads_expiry ON song_downloads(hold_until);
 
 	-- Operator-provisioned objects are independent of tracks. Only an explicit

@@ -2,6 +2,8 @@ package processor
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -95,6 +97,13 @@ func (p *Processor) acquireSelected(ctx context.Context, job *download.DownloadJ
 		}
 		m.StorageKey, m.SourceFileHash, m.FileSizeBytes = d.Key, d.SHA256, d.Size
 		m.AudioQuality = AudioQuality{Codec: "mp3", BitrateKbps: d.BitrateKbps, SampleRateHz: d.Rate, Channels: 2, ContentType: "audio/mpeg"}
+		// Never accept a probe as the transfer. The receipt commits to the
+		// pinned sidecar, this exact selection and the just-verified object.
+		m.publicLyricProof = nil
+		if d.LyricProofHash != "" && d.LyricStreamMS > 0 && d.LyricProofHash == lyricTransferHash(d, m.Raw) {
+			m.publicLyricProof = checkedYouTubeFacts(m.SourceURL, m.SourceType, m.Raw)
+			m.AudioQuality.streamDurationMS = d.LyricStreamMS
+		}
 		m.shared = d
 		return nil
 	}
@@ -142,7 +151,7 @@ func (c *downloadClaim) inspect(file *os.File, m *TrackMetadata, quality AudioQu
 	sidecar := m.Raw
 	applyProviderInfo(m, c.source.Metadata())
 	m.publicLyricProof = nil
-	if sidecar["webpage_url"] == nil {
+	if _, present := sidecar["webpage_url"]; !present {
 		sidecar["webpage_url"] = m.Raw["webpage_url"]
 	}
 	if sameProviderFacts(sidecar, m.Raw) {
@@ -158,6 +167,13 @@ func (c *downloadClaim) inspect(file *os.File, m *TrackMetadata, quality AudioQu
 			d := catalog.Download{Key: c.key, SHA256: digest, Size: size, Rate: rate, Frames: frames, BitrateKbps: quality.BitrateKbps}
 			if err := checkDownloadDuration(d, m, c.source, c.requiredMS); err != nil {
 				return catalog.Download{}, err
+			}
+			if m.publicLyricProof != nil && quality.streamDurationMS > 0 {
+				d.LyricStreamMS = quality.streamDurationMS
+				d.LyricProofHash = lyricTransferHash(d, m.Raw)
+				if d.LyricProofHash == "" {
+					d.LyricStreamMS = 0
+				}
 			}
 			return d, nil
 		}
@@ -186,7 +202,23 @@ func checkDownloadDuration(d catalog.Download, m *TrackMetadata, source *preview
 	return nil
 }
 
+// Store only a digest and ffprobe duration. The selection is the sanitized
+// scalar projection (including the upload ID and format, never the media URL).
+// A new extractor pin invalidates old evidence without invalidating audio.
+func lyricTransferHash(d catalog.Download, selection map[string]any) string {
+	data, err := json.Marshal([]any{"soundq:youtube-lyrics:v1", playAlongYTDLPVersion,
+		d.Key, d.SHA256, d.Size, d.LyricStreamMS, selection})
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
 func sameProviderFacts(sidecar, selected map[string]any) bool {
+	// A postprocessed sidecar may omit the input format, not contradict it.
+	if format, present := sidecar["format_id"]; present && format != selected["format_id"] {
+		return false
+	}
 	for _, field := range []string{"webpage_url", "extractor_key", "title", "artist", "album", "duration", "availability", "live_status"} {
 		if sidecar[field] != selected[field] {
 			return false

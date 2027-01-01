@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -168,6 +170,111 @@ func changeSharedFixture(t *testing.T, dir, name, old, replacement string) {
 	}
 	if err := os.WriteFile(path, bytes.ReplaceAll(raw, []byte(old), []byte(replacement)), 0700); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSharedDownloadErrorContext(t *testing.T) {
+	f := newCatalogFixture(t, CatalogOptions{})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	repo := db.NewTrackRepository(f.db)
+	check := func(operation string, err error) {
+		t.Helper()
+		if !errors.Is(err, context.Canceled) || !strings.HasPrefix(err.Error(), operation+": ") {
+			t.Errorf("%s: missing context or cause: %v", operation, err)
+		}
+	}
+	_, err := f.db.RadioStatus(ctx)
+	check("read radio status", err)
+	_, err = repo.SharedDownloadsEnabled(ctx, "youtube")
+	check("check active radio origin", err)
+	_, _, err = repo.ClaimDownload(ctx, uuid.New())
+	check("reserve download key", err)
+	check("begin download put", repo.BeginDownloadPut(ctx, catalog.Download{}))
+	check("complete download receipt", repo.CompleteDownload(ctx, catalog.Download{}))
+	check("release unused download key", repo.AbandonDownload(ctx, "", false, false))
+	check("quarantine attempted download", repo.AbandonDownload(ctx, "", true, false))
+}
+
+func TestSharedRadioFirstLyricEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, file, from, to string
+	}{
+		{"public", "", "", ""},
+		{"unpinned-transfer", "yt-dlp", "2026.10.26", "2026.01.01"},
+		{"unlisted-transfer", "yt-dlp", "public", "unlisted"},
+		{"wrong-extractor", "yt-dlp", "Youtube", "Soundcloud"},
+		{"different-sidecar", "yt-dlp", "Fixture Artist", "Other Artist"},
+		{"different-transfer-format", "yt-dlp", `"_version":`, `"format_id":"low","_version":`},
+		{"null-transfer-page", "yt-dlp", `"_version":`, `"webpage_url":null,"_version":`},
+		{"changed-artist", "info", "Fixture Artist", "Other Artist"},
+		{"changed-format", "info", "high", "low"},
+		{"live-now", "info", "not_live", "is_live"},
+		{"legacy", "", "", ""},
+		{"altered-duration", "", "", ""},
+		{"corrupt-object", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, store, dir, audio := sharedDownloads(t)
+			if tc.file == "yt-dlp" {
+				changeSharedFixture(t, dir, tc.file, tc.from, tc.to)
+			}
+			ctx := t.Context()
+			d, err := downloadProcessor(f, store).AcquireRadio(ctx, sharedSource, 36000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.count("tracks", 0)
+			switch tc.name {
+			case "legacy":
+				// Recreate the deployed table shape with a completed file.
+				f.mustExec(`ALTER TABLE song_downloads DROP COLUMN lyric_proof_hash, DROP COLUMN lyric_stream_ms`)
+				if err := f.db.Migrate(); err != nil {
+					t.Fatal(err)
+				}
+				f.count("song_downloads WHERE lyric_proof_hash IS NULL AND lyric_stream_ms IS NULL", 1)
+			case "altered-duration":
+				f.mustExec(`UPDATE song_downloads SET lyric_stream_ms=lyric_stream_ms+1`)
+			case "corrupt-object":
+				store.data[d.Key][100] ^= 1
+				if _, err := manualDownload(ctx, downloadProcessor(f, store), f.other, sharedSource); !errors.Is(err, catalog.ErrChanged) {
+					t.Fatalf("corrupt shared object: %v", err)
+				}
+				f.count("tracks", 0)
+				f.count("user_library", 0)
+				store.data[d.Key][100] ^= 1
+				checkSharedObject(t, store, dir, audio)
+				return
+			}
+			if tc.file == "info" {
+				changeSharedFixture(t, dir, tc.file, tc.from, tc.to)
+			}
+			id, err := manualDownload(ctx, downloadProcessor(f, store), f.other, "https://music.youtube.com/watch?v=ABCDEFGHIJK")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if checkSharedObject(t, store, dir, audio) != d.Key {
+				t.Fatal("not the original Radio file")
+			}
+			source, _, err := db.NewPlayAlongRepository(f.db, "fixture").Get(ctx, f.other, id)
+			if err != nil || source.StorageKey != d.Key || source.SHA256 != d.SHA256 {
+				t.Fatalf("import did not bind verified Radio bytes: %v", err)
+			}
+			native, ok := source.NativeLyricSource()
+			if ok != (tc.name == "public") {
+				t.Fatalf("unexpected Radio-first lyric eligibility: %v", ok)
+			}
+			if ok {
+				out, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=duration", "-of", "csv=p=0", filepath.Join(dir, "source.mp3")).Output()
+				if err != nil {
+					t.Fatal(err)
+				}
+				seconds, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
+				if err != nil || native.DurationMS != int(seconds*1000+0.5) || native.Title != "Fixture" || native.Artist != "Fixture Artist" {
+					t.Fatalf("lost measured or native facts: %+v, probe=%q", native, out)
+				}
+			}
+		})
 	}
 }
 
@@ -510,14 +617,14 @@ func TestSharedRadioAndDiscover(t *testing.T) {
 			assertRadioCharge(t, f, 0)
 			f.count("user_library", 1)
 			f.count("user_library WHERE user_id=$1 AND track_id=$2 AND catalog_source_id IS NULL", 1, f.other, imported)
-			f.count("tracks WHERE storage_key=$1 AND id=$2 AND source_type='youtube'", 1, key, imported)
+			f.count("tracks WHERE storage_key=$1 AND id=$2 AND source_type='youtube' AND play_along_lyric_source IS NOT NULL", 1, key, imported)
 			f.count("catalog_grants WHERE storage_key=$1 AND source_id=$2 AND track_id IS NULL", 1, key, id)
 			f.count("song_downloads WHERE storage_key=$1 AND recording_id=$2", 1, key, song.MBID)
 			f.request(f.other, stream, nil, 404, nil)
 			f.request(f.other, prefix+"save", catalog.Save{SourceID: id}, 404, nil)
 			var save catalog.Receipt
 			f.request(f.account, prefix+"save", map[string]any{"sourceId": id, "like": true}, 200, &save)
-			f.count("tracks WHERE id=$1 AND storage_key=$2 AND source_type='catalog'", 1, save.TrackID, key)
+			f.count("tracks WHERE id=$1 AND storage_key=$2 AND source_type='catalog' AND play_along_lyric_source IS NULL", 1, save.TrackID, key)
 			f.count("user_library WHERE user_id=$1 AND track_id=$2 AND catalog_source_id=$3", 1, f.account, save.TrackID, id)
 			f.count("user_library WHERE user_id=$1 AND track_id=$2", 0, f.other, save.TrackID)
 			f.count("track_favorites WHERE user_id=$1 AND track_id=$2", 1, f.account, save.TrackID)

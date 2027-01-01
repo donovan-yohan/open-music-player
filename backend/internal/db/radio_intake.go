@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 	"unicode"
@@ -48,7 +49,10 @@ func (d *DB) RadioStatus(ctx context.Context) (json.RawMessage, error) {
    'queued',count(*) FILTER (WHERE priority>0),'coolingOff',count(*) FILTER(WHERE retry_at>now()),
    'retained',count(g.track_id),'cachedBytes',`+radioCacheBytes+`)
    FROM radio_media m LEFT JOIN catalog_grants g USING(source_id)`).Scan(&status)
-	return status, err
+	if err != nil {
+		return nil, fmt.Errorf("read radio status: %w", err)
+	}
+	return status, nil
 }
 
 func (d *DB) DisconnectRadio(ctx context.Context, id string) error {
