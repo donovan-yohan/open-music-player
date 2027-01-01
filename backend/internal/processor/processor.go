@@ -192,6 +192,9 @@ func (p *Processor) Process(ctx context.Context, job *download.DownloadJob, prog
 	job.Status = download.StatusProcessing
 	track, isNew, err := p.createTrack(ctx, job, metadata)
 	if err != nil {
+		if metadata.pendingImport {
+			p.abandonDownload(ctx, metadata.shared.Key, true, true)
+		}
 		return fmt.Errorf("track creation failed: %w", err)
 	}
 	if !isNew && metadata.shared.Key == "" && track.StorageKey.String != metadata.StorageKey {
@@ -291,6 +294,8 @@ type TrackMetadata struct {
 	candidateArtist  string              // artist the search result showed, before provider info replaces it
 	publicLyricProof *providerLyricProof // set only from the successful yt-dlp info file
 	shared           catalog.Download    // managed by the shared sweeper, never a private discard
+	pendingImport    bool                // publish this first write with its track
+	unsharedUpload   uuid.UUID           // exact selection, unsupported for Radio
 }
 
 func (p *Processor) downloadAndStore(ctx context.Context, job *download.DownloadJob) (*TrackMetadata, error) {
@@ -366,17 +371,16 @@ func (p *Processor) transfer(ctx context.Context, job *download.DownloadJob, met
 			return nil, err
 		}
 		if d.Key != "" {
-			err = p.trackRepo.BeginDownloadPut(ctx, d)
-			switch {
-			case err == nil:
-				key = d.Key
-				claim.attempted = true
-			case errors.Is(err, catalog.ErrUnavailable) && claim.requiredMS == 0:
-				// A full temporary cache must not block a personal import.
-				d = catalog.Download{}
-			default:
+			if claim.requiredMS == 0 {
+				err = p.trackRepo.BeginImportPut(ctx, d)
+			} else {
+				err = p.trackRepo.BeginDownloadPut(ctx, d)
+			}
+			if err != nil {
 				return nil, err
 			}
+			key = d.Key
+			claim.attempted = true
 		}
 	}
 	if err := p.storage.PutDownloadObject(ctx, key, file, size, quality.ContentType); err != nil {
@@ -387,7 +391,9 @@ func (p *Processor) transfer(ctx context.Context, job *download.DownloadJob, met
 		if err := d.Verify(ctx, p.storage); err != nil {
 			return nil, err
 		}
-		if err := p.trackRepo.CompleteDownload(ctx, d); err != nil {
+		if claim.requiredMS == 0 {
+			metadata.pendingImport = true
+		} else if err := p.trackRepo.CompleteDownload(ctx, d); err != nil {
 			return nil, fmt.Errorf("publish full download: %w", err)
 		}
 		metadata.shared = d
@@ -893,8 +899,12 @@ func (p *Processor) createTrack(ctx context.Context, job *download.DownloadJob, 
 		db.WithMetadataEnrichment(status, confidence, provenance, ""),
 		db.WithVersion(metadata.Version),
 	}
-	if metadata.shared.Key != "" {
+	if metadata.pendingImport {
+		opts = append(opts, db.WithPendingImport(metadata.shared))
+	} else if metadata.shared.Key != "" {
 		opts = append(opts, db.WithSharedDownload())
+	} else if metadata.unsharedUpload != uuid.Nil {
+		opts = append(opts, db.WithUnsharedUpload(metadata.unsharedUpload))
 	}
 	if evidence, ok := metadata.committedLyricEvidence(); ok {
 		opts = append(opts, db.WithPublicYouTubeLyricSource(evidence))

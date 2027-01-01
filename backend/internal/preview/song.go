@@ -220,6 +220,7 @@ type songTarget struct {
 	Protocol     string  `json:"protocol"`
 	License      string  `json:"license"`
 	Availability string  `json:"availability"`
+	rounded      bool
 }
 
 // Only a declaration on the exact public upload counts. Search text, artist
@@ -255,7 +256,8 @@ func (s ytdlpSelection) songTarget(data []byte, source validators.SourceType) (s
 	default:
 		return t, errPreviewAcquisition
 	}
-	// YouTube's page duration is whole seconds; its media URL carries the exact one.
+	// YouTube may supply a more precise duration on the selected media URL.
+	t.rounded = source == validators.SourceYouTube && !u.Query().Has("dur") && math.Trunc(t.Duration) == t.Duration
 	if exact, err := strconv.ParseFloat(u.Query().Get("dur"), 64); err == nil && source == validators.SourceYouTube && math.Abs(exact-t.Duration) <= 2 {
 		t.Duration = exact
 	}

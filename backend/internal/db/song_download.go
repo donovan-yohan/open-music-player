@@ -77,7 +77,7 @@ func reserveRadioSpace(ctx context.Context, tx *sql.Tx, bytes int64) error {
 		return err
 	}
 	if bytes == 0 {
-		return nil // Already charged before PUT.
+		return nil // No new temporary allocation.
 	}
 	var room bool
 	if err := tx.QueryRowContext(ctx, `SELECT `+radioCacheBytes+`+$1<=10000000000`, bytes).Scan(&room); err != nil {
@@ -93,12 +93,23 @@ func reserveRadioSpace(ctx context.Context, tx *sql.Tx, bytes int64) error {
 // crash from here until acknowledgement leaves the key quarantined and
 // charged, not eligible for a time-based delete or another PUT.
 func (r *TrackRepository) BeginDownloadPut(ctx context.Context, d catalog.Download) error {
+	return r.beginDownloadPut(ctx, d, d.Size)
+}
+
+// BeginImportPut preserves the upload claim even when temporary space is
+// full. Pending bytes still count against lookahead. They are not reusable
+// until the verified receipt and the durable track commit together.
+func (r *TrackRepository) BeginImportPut(ctx context.Context, d catalog.Download) error {
+	return r.beginDownloadPut(ctx, d, 0)
+}
+
+func (r *TrackRepository) beginDownloadPut(ctx context.Context, d catalog.Download, temporary int64) error {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err = reserveRadioSpace(ctx, tx, d.Size); err != nil {
+	if err = reserveRadioSpace(ctx, tx, temporary); err != nil {
 		return err
 	}
 	var key string
@@ -124,11 +135,17 @@ func (r *TrackRepository) AbandonDownload(ctx context.Context, key string, attem
 }
 
 func (r *TrackRepository) CompleteDownload(ctx context.Context, d catalog.Download) error {
-	var key string
-	return r.db.QueryRowContext(ctx, `UPDATE song_downloads SET source_file_hash=$2,put_pending=false,
+	_, err := completeDownload(ctx, r.db, d)
+	return err
+}
+
+func completeDownload(ctx context.Context, q trackQueryRower, d catalog.Download) (uuid.UUID, error) {
+	var upload uuid.UUID
+	err := q.QueryRowContext(ctx, `UPDATE song_downloads SET source_file_hash=$2,put_pending=false,
  sample_rate=$4,frames=$5,bitrate_kbps=$6,hold_until=now()+interval '1 minute'
  WHERE storage_key=$1 AND upload_id IS NOT NULL AND put_pending AND file_size_bytes=$3 AND hold_until>clock_timestamp()
- RETURNING storage_key`, d.Key, d.SHA256, d.Size, d.Rate, d.Frames, d.BitrateKbps).Scan(&key)
+ RETURNING upload_id`, d.Key, d.SHA256, d.Size, d.Rate, d.Frames, d.BitrateKbps).Scan(&upload)
+	return upload, err
 }
 
 // Take the same row lock as retirement before a new durable reference. Even a
@@ -136,8 +153,16 @@ func (r *TrackRepository) CompleteDownload(ctx context.Context, d catalog.Downlo
 // Use the upload identity from that row, never the caller's display metadata.
 func bindDownload(ctx context.Context, tx *sql.Tx, track *Track) error {
 	var upload uuid.UUID
-	err := tx.QueryRowContext(ctx, `SELECT upload_id FROM song_downloads WHERE storage_key=$1 AND source_file_hash=$2
+	var err error
+	if d := track.pendingImport; d != nil {
+		if d.Key != track.StorageKey.String || d.SHA256 != track.StoredSourceSHA256 || d.Size != track.FileSizeBytes.Int64 {
+			return catalog.ErrChanged
+		}
+		upload, err = completeDownload(ctx, tx, *d)
+	} else {
+		err = tx.QueryRowContext(ctx, `SELECT upload_id FROM song_downloads WHERE storage_key=$1 AND source_file_hash=$2
  AND file_size_bytes=$3 AND upload_id IS NOT NULL FOR SHARE`, track.StorageKey.String, track.StoredSourceSHA256, track.FileSizeBytes.Int64).Scan(&upload)
+	}
 	if err != nil {
 		return err
 	}

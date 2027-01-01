@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/openmusicplayer/backend/internal/catalog"
 	"github.com/openmusicplayer/backend/internal/romaji"
 	"github.com/openmusicplayer/backend/internal/textfold"
 )
@@ -47,7 +48,6 @@ type Track struct {
 	// Populated by GetByID for stored descriptors or on byte-qualified inserts.
 	StoredSourceSHA256   string          `json:"-"`
 	playAlongLyricSource json.RawMessage // ingestion only; never projected from a track API
-	sharedDownload       bool            // take the acquisition fence before creating this track
 	FileSizeBytes        sql.NullInt64
 	Codec                sql.NullString
 	BitrateKbps          sql.NullInt32
@@ -72,6 +72,10 @@ type Track struct {
 	AnalysisUpdatedAt   sql.NullTime
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
+
+	sharedDownload bool // take the acquisition fence before creating this track
+	pendingImport  *catalog.Download
+	unsharedUpload uuid.UUID
 }
 
 type Artist struct {
@@ -847,6 +851,10 @@ func (r *TrackRepository) CreateOrGet(ctx context.Context, track *Track) (*Track
 		if err := bindDownload(ctx, tx, track); err != nil {
 			return nil, false, err
 		}
+	} else if track.unsharedUpload != uuid.Nil {
+		// No cache receipt: deduplicate only the same provider upload and
+		// exact rendition. A fresh transfer can legitimately use a new key.
+		track.IdentityHash = "rendition:" + uuid.NewSHA1(track.unsharedUpload, []byte(track.StoredSourceSHA256)).String()
 	} else {
 		// A metadata match cannot stand in for a verified upload, including
 		// through promotion of a pre-versioning identity.
@@ -1115,9 +1123,23 @@ func WithDownloadStorage(key, digest string, size int64) TrackOption {
 	}
 }
 
+// WithUnsharedUpload identifies a checked Discover import without issuing
+// a Radio receipt. Its stored digest distinguishes different renditions.
+func WithUnsharedUpload(upload uuid.UUID) TrackOption {
+	return func(t *Track) { t.unsharedUpload = upload }
+}
+
 // WithSharedDownload marks a processor receipt, never an arbitrary upload.
 func WithSharedDownload() TrackOption {
 	return func(t *Track) { t.sharedDownload = true }
+}
+
+// WithPendingImport publishes a verified first write only with its durable track.
+func WithPendingImport(d catalog.Download) TrackOption {
+	return func(t *Track) {
+		t.sharedDownload = true
+		t.pendingImport = &d
+	}
 }
 
 // WithAudioQuality stores immutable facts probed from the single stored artifact.

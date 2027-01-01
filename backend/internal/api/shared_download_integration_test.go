@@ -49,8 +49,13 @@ func (s sharedStore) DeleteDownloadObject(ctx context.Context, k string) error {
 
 func generateSharedAudio(t *testing.T, dir, noise string) []byte {
 	t.Helper()
+	return generateAudioChannels(t, dir, noise, "2")
+}
+
+func generateAudioChannels(t *testing.T, dir, noise, channels string) []byte {
+	t.Helper()
 	file := filepath.Join(dir, "source.mp3")
-	if out, err := exec.CommandContext(t.Context(), "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=r=48000:"+noise, "-ac", "2", "-c:a", "libmp3lame", "-q:a", "0", file).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(t.Context(), "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=r=48000:"+noise, "-ac", channels, "-c:a", "libmp3lame", "-q:a", "0", file).CombinedOutput(); err != nil {
 		t.Fatalf("generate: %v %s", err, out)
 	}
 	audio, err := os.ReadFile(file)
@@ -200,18 +205,70 @@ func TestSharedDownloadDifferentUploadsWithIdenticalTags(t *testing.T) {
 	}
 }
 
+func TestSharedDownloadUnsupportedRenditionsStayDistinct(t *testing.T) {
+	// Mono is a valid Discover import but is not a stereo Radio master.
+	f, store, dir, _ := sharedDownloads(t)
+	p := downloadProcessor(f, store)
+	ctx := t.Context()
+	first := generateAudioChannels(t, dir, "d=36:seed=7", "1")
+	a, err := manualDownload(ctx, p, f.account, sharedSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := checkSharedObject(t, store, dir, first)
+	const other = "https://www.youtube.com/watch?v=ZYXWVUTSRQP"
+	for _, name := range []string{"info", "yt-dlp"} {
+		changeSharedFixture(t, dir, name, "ABCDEFGHIJK", "ZYXWVUTSRQP")
+	}
+	second := generateAudioChannels(t, dir, "d=36:seed=11", "1")
+	b, err := manualDownload(ctx, p, f.other, other)
+	if err != nil || b == a {
+		t.Fatalf("different mono uploads collapsed: sameTrack=%t err=%v", a == b, err)
+	}
+	again, err := manualDownload(ctx, p, f.other, other)
+	if err != nil || again != b {
+		t.Fatalf("same exact rendition did not deduplicate: %v", err)
+	}
+	if d, err := p.AcquireRadio(ctx, other, 36000); !errors.Is(err, catalog.ErrInvalid) || d.Key != "" {
+		t.Fatal("unsupported rendition became a Radio master")
+	}
+	f.count("song_downloads", 0)
+	f.count("user_library", 2)
+	f.count("tracks WHERE id=$1 AND storage_key=$2", 1, a, key)
+	f.count("tracks WHERE id=$1 AND source_file_hash=$2 AND file_size_bytes=$3", 1, b, fmt.Sprintf("sha256:%x", sha256.Sum256(second)), len(second))
+	if len(store.data) != 2 || store.deletes != 1 || !bytes.Equal(store.data[key], first) {
+		t.Fatal("did not preserve exactly the two imported originals")
+	}
+}
+
 func TestSharedDownloadPreciseMediaDuration(t *testing.T) {
+	checkSharedDuration(t, true)
+}
+
+func TestSharedDownloadRoundedMediaDuration(t *testing.T) {
+	checkSharedDuration(t, false)
+}
+
+func checkSharedDuration(t *testing.T, precise bool) {
+	t.Helper()
 	for _, start := range []string{"radio", "discover"} {
 		t.Run(start, func(t *testing.T) {
 			f, store, dir, _ := sharedDownloads(t)
-			changeSharedFixture(t, dir, "info", "/fixture\"", "/fixture?dur=35.100\"")
+			if precise {
+				changeSharedFixture(t, dir, "info", "/fixture\"", "/fixture?dur=35.100\"")
+			}
 			audio := generateSharedAudio(t, dir, "d=35.1:seed=7")
 			p := downloadProcessor(f, store)
 			ctx := t.Context()
+			wantedMS := 35100
 			radio := func() {
 				t.Helper()
-				if d, err := p.AcquireRadio(ctx, sharedSource, 35100); err != nil || !d.Matches(35100) {
-					t.Fatalf("Radio rejected exact media duration: %v", err)
+				d, err := p.AcquireRadio(ctx, sharedSource, 35100)
+				if err != nil || !d.Matches(35100) {
+					t.Fatalf("Radio rejected the matching recording: %v", err)
+				}
+				if !precise {
+					wantedMS = int(int64(d.Frames) * 1000 / int64(d.Rate))
 				}
 			}
 			if start == "radio" {
@@ -219,12 +276,36 @@ func TestSharedDownloadPreciseMediaDuration(t *testing.T) {
 			}
 			id, err := manualDownload(ctx, p, f.account, sharedSource)
 			if err != nil {
-				t.Fatalf("Discover rejected exact media duration: %v", err)
+				t.Fatalf("Discover rejected matching audio: %v", err)
 			}
 			radio()
 			key := checkSharedObject(t, store, dir, audio)
-			f.count("tracks WHERE id=$1 AND storage_key=$2 AND duration_ms=35100", 1, id, key)
+			f.count("tracks WHERE id=$1 AND storage_key=$2 AND duration_ms=$3", 1, id, key, wantedMS)
 			f.count("user_library", 1)
+		})
+	}
+}
+
+func TestSharedDownloadRoundingDoesNotAuthorizeDifferentAudio(t *testing.T) {
+	for _, tc := range []struct {
+		name, query, signal string
+		ms                  int
+	}{
+		{"precise-listing", "?dur=36.000", "d=35.1:seed=7", 35100},
+		{"short-audio", "", "d=34.5:seed=7", 34500},
+		{"different-recording", "", "d=35.1:seed=7", 36000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, store, dir, _ := sharedDownloads(t)
+			if tc.query != "" {
+				changeSharedFixture(t, dir, "info", "/fixture\"", "/fixture"+tc.query+"\"")
+			}
+			generateSharedAudio(t, dir, tc.signal)
+			d, err := downloadProcessor(f, store).AcquireRadio(t.Context(), sharedSource, tc.ms)
+			if !errors.Is(err, catalog.ErrChanged) || d.Key != "" || store.puts != 0 {
+				t.Fatalf("unrelated audio admitted: err=%v puts=%d", err, store.puts)
+			}
+			f.count("song_downloads", 0)
 		})
 	}
 }
@@ -560,12 +641,102 @@ func TestSharedDownloadExpiredConsumerCannotBind(t *testing.T) {
 	f.count("tracks", 0)
 }
 
+func fillTemporaryStorage(f *catalogFixture) {
+	f.mustExec(`INSERT INTO song_downloads(storage_key,hold_until,file_size_bytes,put_pending)
+ SELECT 'download-source/v1/'||gen_random_uuid()||'.mp3',now()+interval '1 hour',10000000,true FROM generate_series(1,1000)`)
+}
+
+func TestSharedDownloadPressureKeepsExactUploads(t *testing.T) {
+	f, store, dir, first := sharedDownloads(t)
+	fillTemporaryStorage(f)
+	ctx := t.Context()
+	calls := make(keptAnalysis, 4)
+	p := processor.New(&processor.ProcessorConfig{
+		TrackRepo: db.NewTrackRepository(f.db), LibraryRepo: db.NewLibraryRepository(f.db),
+		AnalysisRepo: db.NewAnalysisRepository(f.db), AnalyzerClient: calls, Storage: store,
+	})
+	defer func() {
+		if err := p.Shutdown(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	a, err := manualDownload(ctx, p, f.account, sharedSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := checkSharedObject(t, store, dir, first)
+	const other = "https://www.youtube.com/watch?v=ZYXWVUTSRQP"
+	for _, name := range []string{"info", "yt-dlp"} {
+		changeSharedFixture(t, dir, name, "ABCDEFGHIJK", "ZYXWVUTSRQP")
+	}
+	second := generateSharedAudio(t, dir, "d=36:seed=11")
+	b, err := manualDownload(ctx, p, f.other, other)
+	if err != nil || a == b {
+		t.Fatalf("Discover substituted the first upload under pressure: sameTrack=%t err=%v", a == b, err)
+	}
+	d, err := p.AcquireRadio(ctx, other, 36000)
+	if err != nil || d.Key == key || d.SHA256 != fmt.Sprintf("sha256:%x", sha256.Sum256(second)) || !bytes.Equal(store.data[d.Key], second) {
+		t.Fatalf("Radio could not reuse the retained second upload: %v", err)
+	}
+	f.count("tracks WHERE id=$1 AND storage_key=$2 AND source_file_hash=$3 AND file_size_bytes=$4", 1, b, d.Key, d.SHA256, len(second))
+	f.count("user_library WHERE user_id=$1 AND track_id=$2", 1, f.account, a)
+	f.count("user_library WHERE user_id=$1 AND track_id=$2", 1, f.other, b)
+	f.count("user_library", 2)
+	f.count("catalog_grants", 0)
+	assertRadioCharge(t, f, 10_000_000_000)
+	pulls, err := os.ReadFile(filepath.Join(dir, "pulls"))
+	if err != nil || string(pulls) != "xx" || store.puts != 2 || store.deletes != 0 {
+		t.Fatal("retained audio was downloaded again or discarded")
+	}
+	want := map[int64]string{a: key, b: d.Key}
+	for len(want) > 0 {
+		select {
+		case req := <-calls:
+			if want[req.TrackID] != req.StorageKey || req.StorageKey == "" {
+				t.Fatal("analysis was not bound to the selected upload")
+			}
+			delete(want, req.TrackID)
+		case <-time.After(5 * time.Second):
+			t.Fatal("analysis missing for a retained upload")
+		}
+	}
+}
+
+func TestSharedDownloadPressureCanceledBeforeBind(t *testing.T) {
+	f, store, dir, audio := sharedDownloads(t)
+	fillTemporaryStorage(f)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	job := &download.DownloadJob{ID: uuid.NewString(), UserID: f.account.String(), URL: sharedSource, SourceType: "youtube"}
+	err := downloadProcessor(f, store).Process(ctx, job, func(progress int) {
+		if progress == 50 {
+			f.count("song_downloads WHERE upload_id IS NOT NULL AND put_pending AND source_file_hash IS NULL", 1)
+			cancel()
+		}
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation after the acknowledged write: %v", err)
+	}
+	key := checkSharedObject(t, store, dir, audio)
+	f.count("song_downloads WHERE storage_key=$1 AND upload_id IS NULL AND NOT put_pending AND source_file_hash IS NULL", 1, key)
+	f.count("tracks", 0)
+	f.count("user_library", 0)
+	assertRadioCharge(t, f, 10_000_000_000+len(audio))
+	f.mustExec(`UPDATE song_downloads SET hold_until=now()-interval '1 second' WHERE storage_key=$1`, key)
+	if err := sharedRadio(f, store).Sweep(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertRadioCharge(t, f, 10_000_000_000)
+	if store.deletes != 1 || len(store.data) != 0 {
+		t.Fatal("abandoned import was not collected")
+	}
+}
+
 func TestSharedDownloadPressureDoesNotBlockDiscover(t *testing.T) {
 	f, store, _, audio := sharedDownloads(t)
 	ctx := t.Context()
 	p := downloadProcessor(f, store)
-	f.mustExec(`INSERT INTO song_downloads(storage_key,hold_until,file_size_bytes,put_pending)
- SELECT 'download-source/v1/'||gen_random_uuid()||'.mp3',now()+interval '1 hour',10000000,true FROM generate_series(1,1000)`)
+	fillTemporaryStorage(f)
 	if _, err := p.AcquireRadio(ctx, sharedSource, 36000); !errors.Is(err, catalog.ErrUnavailable) || store.puts != 0 {
 		t.Fatalf("temporary budget bypass: err=%v puts=%d", err, store.puts)
 	}
@@ -574,7 +745,10 @@ func TestSharedDownloadPressureDoesNotBlockDiscover(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.count("user_library WHERE user_id=$1 AND track_id=$2", 1, f.account, id)
-	f.count("song_downloads", 1000)
+	f.count("song_downloads WHERE put_pending AND source_file_hash IS NULL", 1000)
+	f.count("song_downloads", 1001)
+	f.count("song_downloads d JOIN tracks t USING(storage_key) WHERE t.id=$1 AND d.source_file_hash=t.source_file_hash", 1, id)
+	assertRadioCharge(t, f, 10_000_000_000)
 	f.count("catalog_grants", 0)
 	if store.puts != 1 || len(store.data) != 1 {
 		t.Fatal("wrong number of private objects")

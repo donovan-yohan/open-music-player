@@ -19,9 +19,12 @@ type DownloadSource struct {
 	egress  *previewEgress
 	proxy   string
 	info    map[string]any
+	rounded bool
 }
 
 func (s *DownloadSource) UploadID() string { return s.info["id"].(string) }
+
+func (s *DownloadSource) RoundedDuration() bool { return s.rounded }
 
 // Metadata returns only provider facts, never a previous listener's job fields.
 func (s *DownloadSource) Metadata() map[string]any {
@@ -113,7 +116,7 @@ func (p ytdlpPreview) withDownloadSource(ctx context.Context, key string, use fu
 	default:
 		return errPreviewSource
 	}
-	return use(&DownloadSource{p, egress, proxy, allowed})
+	return use(&DownloadSource{p, egress, proxy, allowed, target.rounded})
 }
 
 // Run applies only transport restrictions to the processor's full-quality

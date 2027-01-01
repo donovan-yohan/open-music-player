@@ -74,7 +74,9 @@ type downloadClaim struct {
 }
 
 func (p *Processor) acquireSelected(ctx context.Context, job *download.DownloadJob, m *TrackMetadata, source *preview.DownloadSource, requiredMS int) error {
-	if requiredMS != 0 && !catalog.CompatibleLengths(requiredMS, int(floatValue(source.Metadata(), "duration")*1000)) {
+	advertisedMS := int(floatValue(source.Metadata(), "duration") * 1000)
+	roundedMatch := source.RoundedDuration() && requiredMS < advertisedMS && advertisedMS-requiredMS < 1000
+	if requiredMS != 0 && !roundedMatch && !catalog.CompatibleLengths(requiredMS, advertisedMS) {
 		return catalog.ErrChanged
 	}
 	// Identity is the provider's exact upload, not the mutable permalink,
@@ -86,8 +88,8 @@ func (p *Processor) acquireSelected(ctx context.Context, job *download.DownloadJ
 	}
 	if !writer {
 		applyProviderInfo(m, source.Metadata())
-		if !d.Matches(m.DurationMs) {
-			return catalog.ErrChanged
+		if err := checkDownloadDuration(d, m, source, requiredMS); err != nil {
+			return err
 		}
 		if err := d.Verify(ctx, p.storage); err != nil {
 			return err
@@ -100,14 +102,23 @@ func (p *Processor) acquireSelected(ctx context.Context, job *download.DownloadJ
 	claim := &downloadClaim{source: source, key: d.Key, requiredMS: requiredMS}
 	defer func() {
 		if m.shared.Key == "" {
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), discardDownloadTimeout)
-			defer cancel()
-			// The lease also recovers a crashed writer or failed cleanup.
-			_ = p.trackRepo.AbandonDownload(cleanup, d.Key, claim.attempted, claim.acknowledged)
+			p.abandonDownload(ctx, d.Key, claim.attempted, claim.acknowledged)
 		}
 	}()
 	_, err = p.transfer(ctx, job, m, claim)
+	if err == nil && m.shared.Key == "" {
+		// This rendition cannot be offered through Radio. Discover still
+		// knows exactly which upload was selected, not just its tags.
+		m.unsharedUpload = upload
+	}
 	return err
+}
+
+func (p *Processor) abandonDownload(ctx context.Context, key string, attempted, acknowledged bool) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), discardDownloadTimeout)
+	defer cancel()
+	// Never erase a committed receipt if the caller lost the transaction ACK.
+	_ = p.trackRepo.AbandonDownload(cleanup, key, attempted, acknowledged)
 }
 
 // Inspect the exact spool without moving the upload cursor. An unsupported
@@ -137,8 +148,8 @@ func (c *downloadClaim) inspect(file *os.File, m *TrackMetadata, quality AudioQu
 		rate, frames, err := catalog.InspectDownload(data, digest)
 		if err == nil && rate == quality.SampleRateHz {
 			d := catalog.Download{Key: c.key, SHA256: digest, Size: size, Rate: rate, Frames: frames, BitrateKbps: quality.BitrateKbps}
-			if !d.Matches(m.DurationMs) {
-				return catalog.Download{}, catalog.ErrChanged
+			if err := checkDownloadDuration(d, m, c.source, c.requiredMS); err != nil {
+				return catalog.Download{}, err
 			}
 			return d, nil
 		}
@@ -147,6 +158,24 @@ func (c *downloadClaim) inspect(file *os.File, m *TrackMetadata, quality AudioQu
 		return catalog.Download{}, catalog.ErrInvalid
 	}
 	return catalog.Download{}, nil
+}
+
+// A whole-second YouTube listing without a media duration may be rounded
+// up. Allow only that last partial second, never a different Radio recording.
+// Check the same measured frames for a new transfer and a cached object.
+func checkDownloadDuration(d catalog.Download, m *TrackMetadata, source *preview.DownloadSource, requiredMS int) error {
+	if requiredMS != 0 && !d.Matches(requiredMS) {
+		return catalog.ErrChanged
+	}
+	if d.Matches(m.DurationMs) {
+		return nil
+	}
+	delta := int64(m.DurationMs)*int64(d.Rate) - int64(d.Frames)*1000
+	if !source.RoundedDuration() || d.Rate <= 0 || d.Frames <= 0 || delta <= 0 || delta >= 1000*int64(d.Rate) {
+		return catalog.ErrChanged
+	}
+	m.DurationMs = int(int64(d.Frames) * 1000 / int64(d.Rate))
+	return nil
 }
 
 func sameProviderFacts(sidecar, selected map[string]any) bool {
