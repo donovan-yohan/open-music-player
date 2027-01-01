@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"unicode"
 
@@ -269,12 +268,10 @@ func (w *radioWindow) hints() radioHints {
 	}
 	for _, group := range w.groups {
 		f := group.Features
-		h.credits = append(h.credits, taste.Key(f.Artist))
 		h.genres = append(h.genres, taste.Key(f.Genre))
 		h.addContextArtist(f)
 	}
 	for _, seed := range w.selected {
-		h.credits = append(h.credits, taste.Key(seed.Artist))
 		h.artistIDs = append(h.artistIDs, seed.ArtistMBIDs...)
 		h.direct = append(h.direct, seed.RelatedMBIDs...)
 		h.albums = append(h.albums, seed.Groups()...)
@@ -310,8 +307,18 @@ func (w *radioWindow) hints() radioHints {
 func (h *radioHints) addContextArtist(f radio.Features) {
 	if f.VerifiedArtistID != uuid.Nil {
 		h.artistIDs = append(h.artistIDs, f.VerifiedArtistID.String())
-	} else if name := taste.Key(f.Artist); !slices.Contains(radio.ArtistPlaceholders(), name) {
-		h.unverified = append(h.unverified, name)
+	}
+	h.addCredit(f.Artist, f.VerifiedArtistID != uuid.Nil)
+}
+
+// An unlinked candidate can match any usable credit. A verified candidate
+// needs either an ID match or an unlinked credit on the other side.
+func (h *radioHints) addCredit(raw string, verified bool) {
+	if name := radio.ArtistCredit(raw); name != "" {
+		h.credits = append(h.credits, name)
+		if !verified {
+			h.unverified = append(h.unverified, name)
+		}
 	}
 }
 

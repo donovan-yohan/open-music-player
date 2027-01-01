@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/openmusicplayer/backend/internal/catalog"
+	"github.com/openmusicplayer/backend/internal/taste"
 )
 
 const (
@@ -178,15 +179,22 @@ func ArtistPlaceholders() []string {
 	return []string{"", "unknown", "unknown artist", "various artists", "[unknown]"}
 }
 
+// ArtistCredit is the fallback key when at least one artist lacks an ID.
+// An empty key is never evidence, even against another empty key.
+func ArtistCredit(raw string) string {
+	key := taste.Key(raw)
+	if slices.Contains(ArtistPlaceholders(), key) {
+		return ""
+	}
+	return key
+}
+
 func sameArtist(a, b Features) bool {
 	if a.VerifiedArtistID != uuid.Nil && b.VerifiedArtistID != uuid.Nil {
 		return a.VerifiedArtistID == b.VerifiedArtistID
 	}
-	name := strings.TrimSpace(a.Artist)
-	if slices.Contains(ArtistPlaceholders(), strings.ToLower(name)) {
-		return false
-	}
-	return strings.EqualFold(name, strings.TrimSpace(b.Artist))
+	name := ArtistCredit(a.Artist)
+	return name != "" && name == ArtistCredit(b.Artist)
 }
 
 func sameCamelot(candidate, seed Features) bool {

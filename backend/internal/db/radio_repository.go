@@ -41,6 +41,11 @@ func (r *LibraryRepository) ownedRadio(ctx context.Context, tx *sql.Tx, userID u
 	request, seedIDs := w.request, w.seedIDs
 	scope := request.Context()
 	h := w.hints()
+	// Owned selections already contribute their actual credits in the seeds CTE.
+	if scope.SeedMBID != "" {
+		seed := w.selected[0]
+		h.addCredit(seed.Artist, len(seed.ArtistMBIDs) > 0)
+	}
 	const caseArgs = "$30, $31"
 	rows, err := tx.QueryContext(ctx, `
 		WITH seeds AS MATERIALIZED (
@@ -96,7 +101,9 @@ func (r *LibraryRepository) ownedRadio(ctx context.Context, tx *sql.Tx, userID u
 				WHEN link.mbid=ANY($27::uuid[]) OR link.artist_ids && $28::uuid[] OR link.album_ids && $29::uuid[] THEN 0
 				WHEN t.mb_verified AND (t.mb_artist_id=ANY($18::uuid[]) OR t.mb_artist_id IN (SELECT artist_id FROM seeds)) THEN 0
 				WHEN k.artist<>ALL($20::text[]) AND
-				     (k.artist=ANY($16::text[]) OR k.artist IN (SELECT artist FROM seeds)) THEN 0
+				     (k.artist=ANY($32::text[]) OR k.artist IN (SELECT artist FROM seeds WHERE artist_id IS NULL)
+				      OR ((NOT t.mb_verified OR t.mb_artist_id IS NULL) AND
+				          (k.artist=ANY($16::text[]) OR k.artist IN (SELECT artist FROM seeds)))) THEN 0
 				WHEN k.genre<>ALL($21::text[]) AND
 				     (k.genre=ANY($17::text[]) OR k.genre IN (SELECT genre FROM seeds)) THEN 1
 				WHEN (k.credit=ANY($19::text[]) OR
@@ -156,7 +163,7 @@ func (r *LibraryRepository) ownedRadio(ctx context.Context, tx *sql.Tx, userID u
 		scope.Kind != "", pq.Array(h.credits), pq.Array(h.genres), pq.Array(h.artistIDs), pq.Array(h.library),
 		pq.Array(radio.ArtistPlaceholders()), pq.Array(radio.GenrePlaceholders()), pq.Array(h.imports),
 		pq.Array(h.loneArtists), pq.Array(h.loneTitles), pq.Array(h.libraryIDs), pq.Array(h.importIDs),
-		pq.Array(h.direct), pq.Array(append(h.artistIDs, h.neighbors...)), pq.Array(h.albums), radioCaseFrom, radioCaseTo)
+		pq.Array(h.direct), pq.Array(append(h.artistIDs, h.neighbors...)), pq.Array(h.albums), radioCaseFrom, radioCaseTo, pq.Array(h.unverified))
 	if err != nil {
 		return nil, nil, fmt.Errorf("read radio candidate window: %w", err)
 	}

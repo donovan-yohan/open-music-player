@@ -24,7 +24,7 @@ const radioUnowned = `e.kind='song' AND mine.id IS NULL AND (e.released_on IS NU
 func (r *LibraryRepository) radioRecordings(ctx context.Context, tx *sql.Tx, user uuid.UUID, w radioWindow, seeds []radio.Seed) ([]radio.Candidate, error) {
 	c := w.request.Context()
 	h := w.hints()
-	// Verified context uses IDs, not a possibly shared artist label.
+	// A verified candidate may use only unverified context credits.
 	for _, seed := range seeds {
 		h.addContextArtist(seed.Features)
 	}
@@ -46,6 +46,7 @@ func (r *LibraryRepository) radioRecordings(ctx context.Context, tx *sql.Tx, use
     ORDER BY CASE
         WHEN e.mbid=ANY($5::uuid[]) THEN 0
         WHEN e.artist_ids && $6::uuid[] OR e.album_ids && $7::uuid[] OR k.credit=ANY($8::text[]) THEN 1
+        WHEN cardinality(e.artist_ids)=0 AND k.credit=ANY($17::text[]) THEN 1
         WHEN e.mbid=ANY($9::uuid[]) OR e.artist_ids && $9::uuid[] OR e.album_ids && $9::uuid[]
             OR k.credit=ANY($10::text[]) THEN 2
         WHEN e.mbid=ANY($11::uuid[]) OR e.artist_ids && $11::uuid[] OR e.album_ids && $11::uuid[]
@@ -53,7 +54,7 @@ func (r *LibraryRepository) radioRecordings(ctx context.Context, tx *sql.Tx, use
         ELSE 4 END,
         CASE WHEN $13::bigint>0 THEN hashtextextended(e.mbid::text,$13) END, e.weight DESC,e.mbid LIMIT $14`,
 		user, pq.Array(w.excluded), pq.Array(w.blocked), c.PlaylistID, pq.Array(h.direct), pq.Array(artists), pq.Array(h.albums),
-		pq.Array(h.unverified), pq.Array(h.libraryIDs), pq.Array(h.library), pq.Array(h.importIDs), pq.Array(h.imports), c.Variation, radio.CandidateLimit, radioCaseFrom, radioCaseTo)
+		pq.Array(h.unverified), pq.Array(h.libraryIDs), pq.Array(h.library), pq.Array(h.importIDs), pq.Array(h.imports), c.Variation, radio.CandidateLimit, radioCaseFrom, radioCaseTo, pq.Array(h.credits))
 	if err != nil {
 		return nil, err
 	}
