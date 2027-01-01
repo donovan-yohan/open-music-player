@@ -81,11 +81,17 @@ internal class CatalogListening(
         fun cancel() { calls.cancel(); job?.cancel() }
     }
     private inner class Follow(val page: ContextRadio, val optedIn: () -> Boolean, val skipFrom: String? = null,
-        val skipCurrent: (() -> Boolean)? = null) {
-        val selection = graph.contextStarts.observeSelection()
+        val skipCurrent: (() -> Boolean)? = null, val selection: () -> Boolean = graph.contextStarts.observeSelection()) {
         val sources = page.state.value.sources
         var pending: Job? = null
         fun enabled() = selection() && optedIn() && page.state.value.sources == sources
+        fun retirePending() {
+            // Detach before cancellation: the old finally must not hand back
+            // this stream or change the new owner's controls.
+            val old = pending
+            pending = null
+            old?.cancel()
+        }
     }
     private var follow: Follow? = null
     private var station: Station? = null
@@ -337,12 +343,26 @@ internal class CatalogListening(
 
     fun onEndModeChanged() {
         val item = now ?: return
-        if (follow?.enabled() == false && selected(item)) {
-            follow?.pending?.cancel()
-            exhausted(item)
+        if (!selected(item)) return
+        follow?.let { route ->
+            if (route.enabled()) return
+            route.retirePending()
+            val preference = graph.listeningPreferences
+            val mode = preference.state.value
+            // A new opt-in owns future work, never a held read. Keep the original
+            // selection fence even when the preference collector runs mid-write.
+            if (mode.ready && !mode.error && mode.mode == EndOfQueue.ContextRadio &&
+                route.sources == mode.mode.radioSources && route.page.state.value.sources == route.sources &&
+                route.selection() && route.page.current(route.page.state.value) && admitted(item.scope) &&
+                graph.session.discoveryCurrent(item.scope) && !player.awaitingCatalog) {
+                follow = Follow(route.page, { !preference.modeChangeInProgress && preference.state.value === mode },
+                    selection = route.selection)
+                now = item.stationState()
+            } else if (player.hasParkedNext() && route.selection()) now = item.stationState()
+            else exhausted(item)
             return
         }
-        if (station?.enabled() != false || !selected(item)) return
+        if (station?.enabled() != false) return
         cancelNext()
         exhausted(item)
     }
@@ -520,11 +540,7 @@ internal class CatalogListening(
         check(owns(item) && admitted(item.scope) && route.enabled() && route.sources == "all" &&
             graph.session.remoteCurrent(item.scope) && graph.session.discoveryCurrent(item.scope))
         player.enqueueDuringRadio(item.occurrence, row)
-        // Detach before cancellation: a retiring skip's finally cannot hand back
-        // the stream or advance its page across this accepted queue edit.
-        val old = route.pending
-        route.pending = null
-        old?.cancel()
+        route.retirePending()
         if (item.advancing) now = item.stationState()
         if (player.awaitingCatalog) playManual(route, item)
     }
