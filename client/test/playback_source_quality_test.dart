@@ -39,7 +39,7 @@ void main() {
       SignedAudioDescriptor(
         trackId: 18,
         url: 'https://objects.example/18.mp3',
-        expiresAt: DateTime.utc(2027),
+        expiresAt: DateTime.utc(2100),
         contentType: 'audio/mpeg',
         sizeBytes: 3355443,
         codec: 'mp3',

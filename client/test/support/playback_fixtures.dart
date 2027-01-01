@@ -104,7 +104,7 @@ PlaybackState testPlaybackState({PlaybackEngine? engine}) {
             {
               'trackId': id,
               'url': 'https://example.com/$id.mp3',
-              'expiresAt': DateTime.utc(2027).toIso8601String(),
+              'expiresAt': DateTime.utc(2100).toIso8601String(),
             },
         ],
         'unavailable': <Map<String, dynamic>>[],

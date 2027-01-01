@@ -38,7 +38,7 @@ void main() {
             source: SignedAudioDescriptor(
               trackId: int.parse(id),
               url: item.extras!['url'] as String,
-              expiresAt: DateTime.utc(2027),
+              expiresAt: DateTime.utc(2100),
               sourceDurationMs: durationMs,
             ),
             catalogDuration: const Duration(seconds: 5),

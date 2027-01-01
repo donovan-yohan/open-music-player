@@ -125,7 +125,7 @@ class _Harness {
               {
                 'trackId': id,
                 'url': 'https://example.com/$id.mp3',
-                'expiresAt': DateTime.utc(2027, 1, 1, 1).toIso8601String(),
+                'expiresAt': DateTime.utc(2100).toIso8601String(),
               },
           ],
           'unavailable': <Map<String, dynamic>>[],
