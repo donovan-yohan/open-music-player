@@ -11,11 +11,13 @@ class SongRadioPanel extends StatefulWidget {
   const SongRadioPanel(
       {super.key,
       required this.page,
+      this.excludedIds = const {},
       this.target,
       this.adding,
       this.onAdd,
       this.onSaved});
   final RecommendationPage page;
+  final Set<int> excludedIds;
   final CatalogPlaylist? target;
   final int? adding;
   final ValueChanged<int>? onAdd;
@@ -65,7 +67,11 @@ class _SongRadioPanelState extends State<SongRadioPanel> {
         builder: (_, __) {
           final request = page.revision;
           if (!_current(request)) return const SizedBox.shrink();
-          final rows = page.rows;
+          final rows = page.rows
+              ?.where((pick) =>
+                  pick is! OwnedPick ||
+                  !widget.excludedIds.contains(pick.track.id))
+              .toList();
           final target = widget.target;
           final empty = target != null && target.playlist.tracks!.isEmpty;
           final busy = widget.adding != null ||

@@ -21,7 +21,7 @@ import '../stems/prepared_stem_manifest.dart';
 import '../engine/playback_engine.dart';
 import '../engine/voice.dart' show JustAudioVoice;
 import '../engine/voice_pool.dart'
-    show AuthoredSeekRejection, VoicePlayAlongCapture;
+    show AuthoredSeekRejection, CandidateLoadFailure, VoicePlayAlongCapture;
 import '../storage/secure_storage.dart' show AuthSessionScope, SecureStorage;
 import '../engine/native_playback_backend.dart';
 import '../engine/tempo_automation.dart';
@@ -155,6 +155,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   RecommendationPage? _songPage;
   int? _originTrack;
   bool get isQueueRadioLoan => _catalog?.page != null;
+  BorrowedMixPreviewQueue? get radioLoan =>
+      isQueueRadioLoan ? _mixPreview?.queue : null;
   bool get allowsRadio => _queueController.session.continuationAllowed;
 
   CatalogApi? get _availableRadioSource {
@@ -307,7 +309,42 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   bool get shuffleEnabled => _shuffleEnabled;
   LoopMode get loopMode => _queueController.loopMode;
   bool get _shuffleEnabled => _queueController.shuffleEnabled;
-  bool get canSkipNext => _catalog?.canSkip ?? _queueController.canSkipNext;
+  bool get canSkipNext =>
+      _drainingRadioEdits != null ||
+      _hasRadioRequests ||
+      (_catalog?.canSkip ?? (_queueController.canSkipNext || _canSkipToRadio));
+  bool get _canSkipToRadio =>
+      _endOfQueueMode == EndOfQueueMode.contextRadio &&
+      _availableRadioSource != null &&
+      _mixPreview == null &&
+      _accountRetirement == null &&
+      _catalogIntent == null &&
+      !_isResolvingSignedUrl &&
+      _resolvingQueueEdits == 0 &&
+      _hasRadioTail &&
+      _queueController.ordinaryRadioPlaying;
+
+  String? _radioOwner(MediaItem? item) {
+    final owner = item?.extras?['likedAccountId'];
+    if (owner is! String ||
+        owner.isEmpty ||
+        item == null ||
+        item.extras?['audioUnavailable'] == true ||
+        item.extras?['preparedAudio'] == true ||
+        (localArtifactPath(item) == null &&
+            issuedRemoteUrlForItem(item) == null)) {
+      return null;
+    }
+    return owner;
+  }
+
+  bool get _hasRadioTail {
+    if (_radioOwner(currentItem) == null) return false;
+    final page = _playbackContext?.recommendations ?? _songPage;
+    if (page == null || page.sources != RadioSources.all) return true;
+    return page.current && (page.rows?.isEmpty != true || page.depleted);
+  }
+
   bool get canSkipPrevious => _queueController.canSkipPrevious;
   bool get hasPreviousInPlayOrder => _queueController.hasPreviousInPlayOrder;
 
@@ -378,6 +415,11 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   /// The queue row that plays after the current one in **play order**, or null
   /// at the end of the play order.
   QueueTrack? nextPlaybackTrack() {
+    final request = radioLoan?.requests.firstOrNull;
+    if (request != null) {
+      return playbackTrackForMediaItem(request.item,
+          queueItemId: request.queueItemId);
+    }
     final current = snapshot.currentQueueIndex;
     if (current == null) return null;
     return queueTrackForQueueIndex(
@@ -1555,6 +1597,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         }
         notifyListeners();
       }),
+      _queueController.engine.ordinaryPlaybackAdvances.listen((advance) {
+        if (advance.toMs < _queueController.engine.durationMs) _warmRadio();
+      }),
       _queueController.positionStream.listen((pos) {
         notifyListeners();
       }),
@@ -1640,10 +1685,33 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   EndOfQueueMode get endOfQueueMode => _endOfQueueMode;
 
   void setEndOfQueueMode(EndOfQueueMode mode) {
+    final enable = _endOfQueueMode == EndOfQueueMode.off &&
+        mode == EndOfQueueMode.contextRadio;
     if (_endOfQueueMode != mode) _retireLibraryEnd();
     _endOfQueueMode = mode;
     final api = _discoveryRadioSource;
     if (api != null) RecommendationPage.configure(api, mode);
+    if (enable) _enableActiveStream();
+  }
+
+  // The preference and its account source can arrive in either order. Only
+  // an explicit opt-in can renew an active or paused loan, never an old EOF.
+  bool get _mixedActive =>
+      _catalog?.mixed == true &&
+      _catalog?.returning == null &&
+      _catalogIntent == null &&
+      _accountRetirement == null &&
+      _mixPreview?.ownsIncumbent(_queueController) == true &&
+      _queueController.catalogRadioActive;
+
+  void _enableActiveStream() {
+    if (!_mixedActive) return;
+    final buffer = _catalog!;
+    if (_discoveryRadioSource == null) {
+      buffer.awaitingOptInSource = true;
+    } else if (identical(buffer.page, recommendations)) {
+      buffer.exhausted = false;
+    }
   }
 
   /// The app supplies the current account's Catalog only during ordinary
@@ -1653,21 +1721,83 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     _discoveryRadioSource = source;
     if (source != null) RecommendationPage.configure(source, _endOfQueueMode);
     if (_endOfQueueMode.radioSources != null) {
+      final enable = _catalog?.awaitingOptInSource == true;
       _retireLibraryEnd();
+      if (enable) _enableActiveStream();
     }
   }
+
+  // The ordinary rank POST also wakes backend preparation. Don't borrow a
+  // renderer, hold an expiring grant or consume a row before handoff.
+  Object? _warmRank;
+  void _warmRadio() {
+    if (_disposed ||
+        _endOfQueueMode != EndOfQueueMode.contextRadio ||
+        _isResolvingSignedUrl ||
+        _catalogIntent != null ||
+        _accountRetirement != null ||
+        _continuationAttempt != null ||
+        _resolvingQueueEdits != 0) {
+      return;
+    }
+    // A mixed stream may warm only the consumed page it borrowed. A direct
+    // audition, streams-only station or replaced origin cannot rank here.
+    if (_mixPreview != null &&
+        (_catalog?.page?.depleted != true ||
+            _catalog!.exhausted ||
+            !_queueController.engine.isPlaying ||
+            !_mixedActive)) {
+      return;
+    }
+    final page = recommendations;
+    if (page == null || page.failed || (page.rows != null && !page.depleted)) {
+      return;
+    }
+    final rank = page.warmToken;
+    if (identical(rank, _warmRank) ||
+        (_mixPreview == null &&
+            (!_queueController.ordinaryRadioPlaying ||
+                _radioOwner(currentItem) == null))) {
+      return;
+    }
+    final scope = _signedAudioUrlService.captureRequestScope();
+    if (scope == null || !page.api.client.acceptsAuthSession(scope)) {
+      return;
+    }
+    _warmRank = rank;
+    unawaited(page.read(next: true, queue: _radioIds));
+  }
+
+  bool get _implicitLibrary {
+    final origin = isQueueRadioLoan ? _mixPreview?.context : _playbackContext;
+    return _endOfQueueMode == EndOfQueueMode.contextRadio &&
+        origin?.kind == PlaybackContextKind.library &&
+        origin?.implicitLibrary == true;
+  }
+
+  Set<int> get radioExcludedIds => _radioIds;
+
+  Set<int> get _radioIds => _queueController
+      .radioExclusions(implicitLibrary: _implicitLibrary, loan: radioLoan)
+      .map((item) => item.id)
+      .followedBy(_recentTrackIds.reversed)
+      .map(int.tryParse)
+      .whereType<int>()
+      .where(RadioRecommendations.validTrackId)
+      .toSet();
 
   void _retireLibraryEnd() {
     if (_catalog == null) {
       // Retire even a deferred Library end, not the listener's selection.
       _cancelContinuation(keepAudition: true);
-    } else if (_catalogIntent?.automatic == true) {
+    } else if (_catalogIntent?.automatic == true || _returningToRank) {
       // A seek can supersede the return, but not restore the opt-in.
       _catalog!.exhausted = true;
       unawaited(leaveCatalog().catchError((Object _) {}));
     } else if (_catalog?.queueOwner != null) {
-      // Finish the current full song, but discard the future copy permanently.
+      // Finish the current full song, but discard the future copy.
       _catalog!
+        ..awaitingOptInSource = false
         ..exhausted = true
         ..clear();
     }
@@ -1713,11 +1843,14 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     return _queueController.manualCarryOver();
   }
 
-  void _cancelContinuation({bool keepAudition = false}) {
+  void _cancelContinuation(
+      {bool keepAudition = false, bool transportOnly = false}) {
     if (!keepAudition || _catalogIntent?.automatic == true) {
-      _cancelCatalogRequest();
+      _cancelCatalogRequest(
+          keepQueueEdits: transportOnly && _drainingRadioEdits != null);
     }
     _continuationAttempt = null;
+    _catalog?.pendingNext = null;
     _queueController.cancelContinuation();
   }
 
@@ -1733,28 +1866,14 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<void> _handleQueueExhausted(Object event) async {
     final intent = _catalogIntent;
     if (intent != null) {
-      if (!intent.automatic && _queueController.isCurrentExhaustion(event)) {
+      if ((!intent.automatic || _catalog?.pendingNext != null) &&
+          _queueController.isCurrentExhaustion(event)) {
         intent.deferredEnd = event;
       }
       return;
     }
     final buffer = _catalog;
-    if (buffer != null) {
-      bool current() => _queueController.isCurrentDiscoveryExhaustion(event);
-      if (!current()) return;
-      if (buffer.mixed && !buffer.exhausted) {
-        await _resumeAfterStream(buffer, end: event);
-        return;
-      }
-      if (!buffer.radio) return leaveCatalog();
-      try {
-        await _listen(buffer,
-            current: current, advancing: true, exhaustion: event);
-      } finally {
-        _finishDiscovery(event);
-      }
-      return;
-    }
+    if (buffer != null) return _advanceCatalog(buffer, end: event);
     final mode = _endOfQueueMode;
     if (mode.radioSources != null) {
       await _continueRecommendations(event);
@@ -1852,15 +1971,37 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     return _returnCatalog(keepAudition: false);
   }
 
-  Future<void> _returnCatalog({required bool keepAudition}) {
+  Future<void> _returnCatalog(
+      {required bool keepAudition,
+      _RadioHandback? handback,
+      Future<void> Function()? beforeRelease}) {
     final active = _catalog;
     if (active == null) return Future.value();
     final audio = catalogAudioForItem(currentItem);
     active.clear();
     // Retain the account listener until the controller actually returns (or
     // discards) this loan. A superseding queue has its own release path.
-    return active.returning ??=
-        _returnBorrowedQueue(keepAudition: keepAudition).whenComplete(() {
+    final returning = active.returning;
+    if (returning != null) return returning;
+    var result =
+        _returnBorrowedQueue(keepAudition: keepAudition, handback: handback);
+    if (handback != null) {
+      handback.selected = _selectAfterCatalogReturn();
+      active.returnedRank = handback;
+    }
+    if (beforeRelease != null) result = result.then((_) => beforeRelease());
+    return active.returning = result.whenComplete(() async {
+      if (handback != null) {
+        handback.transportReturned = true;
+        if (!handback.decoder.isCompleted) handback.decoder.complete();
+        // Drain through the last Play acknowledgement. Release synchronously
+        // with the empty check so another tap cannot fall between owners.
+        final cancelled = handback.cancelled;
+        while (!cancelled.isCompleted && active.editing != null) {
+          await Future.any([active.editing!, cancelled.future]);
+        }
+        active.returnedRank = null;
+      }
       active.returning = null;
       if (identical(_catalog, active) && _mixPreview == null) {
         audio?.release();
@@ -1962,6 +2103,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         if (!current()) return;
         _persistAdmittedQueue();
         await _queueController.play(guard: guard);
+        if (current()) context?.recommendations?.beginPlaylistPlayback();
       }, shouldRetry: recoverSigner ? canRetry : null);
     },
         generation: generation,
@@ -2209,7 +2351,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<void> endMixSeamPreview() =>
       _catalog == null ? _returnBorrowedQueue() : Future.value();
 
-  Future<void> _returnBorrowedQueue({bool keepAudition = false}) async {
+  Future<void> _returnBorrowedQueue(
+      {bool keepAudition = false, _RadioHandback? handback}) async {
     final loan = _mixPreview ?? _editedMixPreviewLoan;
     final edited = loan != null &&
         loan.installedIncarnation == null &&
@@ -2327,6 +2470,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         _playbackContext = loan.context;
         _mixPreview = null;
         incarnation = _queueController.queueIncarnation;
+        handback?.incarnation = incarnation;
         model = _queueController.engine.model;
       },
     );
@@ -2527,12 +2671,23 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     }
   }
 
+  void _acceptRadioRequests(_MixPreviewLoan loan, List<MediaItem> sources,
+      {required bool next, required AuthSessionScope scope}) {
+    loan.queue = _queueController.insertRadioRequests(loan.queue, sources,
+        next: next, scope: scope);
+    notifyListeners();
+  }
+
   /// Adds [track] to the active listening queue after the current item and any
   /// already-queued manual items, before the context tail. If nothing is
   /// playing yet, starts a fresh queue with just this track and plays it. This
   /// is the "Add to queue" action; it operates on the real playing queue, not
   /// the separate Redis edit-queue.
   Future<void> enqueue(Map<String, dynamic> track) async {
+    if (isQueueRadioLoan) {
+      await _queueDuringRadio([track]);
+      return;
+    }
     final accountGeneration = _accountGeneration;
     if (_catalog != null || _openingCatalog != null) await leaveCatalog();
     await accountRetirement;
@@ -2627,22 +2782,16 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     List<Map<String, dynamic>> tracks, {
     String origin = queueOriginManual,
   }) async {
+    if (isQueueRadioLoan && origin == queueOriginManual) {
+      return _queueDuringRadio(tracks, deduplicate: true);
+    }
     final accountGeneration = _accountGeneration;
     if (tracks.isNotEmpty && (_catalog != null || _openingCatalog != null)) {
       await leaveCatalog();
     }
     await accountRetirement;
     if (!_isCurrentAccount(accountGeneration) || tracks.isEmpty) return 0;
-    final claimed = <String>{
-      for (final item in queue)
-        if (item.id.trim().isNotEmpty) item.id.trim(),
-    };
-    final pending = <Map<String, dynamic>>[];
-    for (final track in tracks) {
-      final id = PlaybackSourceResolver.readTrackId(track).toString();
-      if (!claimed.add(id)) continue;
-      pending.add(track);
-    }
+    final pending = _unqueuedTracks(tracks, queue.map((item) => item.id));
     if (pending.isEmpty) return 0;
 
     final resolved = await _resolveQueueEdit(
@@ -2661,10 +2810,24 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     return _isCurrentAccount(accountGeneration) ? items.length : 0;
   }
 
+  List<Map<String, dynamic>> _unqueuedTracks(
+      List<Map<String, dynamic>> tracks, Iterable<String> ids) {
+    final claimed = {for (final id in ids) id.trim()};
+    return [
+      for (final track in tracks)
+        if (claimed.add(PlaybackSourceResolver.readTrackId(track).toString()))
+          track
+    ];
+  }
+
   /// Inserts [track] to play immediately after the current item ("Play next").
   /// Starts a fresh queue with just this track and plays it when nothing is
   /// playing yet.
   Future<void> playNext(Map<String, dynamic> track) async {
+    if (isQueueRadioLoan) {
+      await _queueDuringRadio([track], next: true);
+      return;
+    }
     final accountGeneration = _accountGeneration;
     if (_catalog != null || _openingCatalog != null) await leaveCatalog();
     await accountRetirement;
@@ -2790,7 +2953,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   @override
   Future<void> play() async {
     final returning = _catalog?.returning;
-    if (returning != null) return returning;
+    if (returning != null && _drainingRadioEdits == null) return returning;
     // Explicit Play takes over an ordinary Queue before renewal waits off-lane.
     // Close can still return an installed preview, but an uninstalled preview
     // can no longer cancel or restore over this ordinary Play.
@@ -2811,7 +2974,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     final incumbentScope = incumbent == null
         ? null
         : signedSourceBindingForItem(incumbent)?.authScope;
-    _cancelContinuation();
+    _cancelContinuation(transportOnly: true);
     final commandGeneration = ++_transportCommandGeneration;
     final playRequest = _playRequestGeneration;
     final account = _accountGeneration;
@@ -3365,19 +3528,19 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   @override
   Future<void> pause() async {
     final returning = _catalog?.returning;
-    if (returning != null) {
-      _cancelCatalogRequest();
+    if (returning != null && _drainingRadioEdits == null) {
+      _cancelCatalogRequest(keepQueueEdits: true);
       return returning;
     }
     _mixPreview?.resumeListening = false;
-    _cancelContinuation();
+    _cancelContinuation(transportOnly: true);
     _transportCommandGeneration++;
     _cancelPendingPlayRequests();
     await _queueController.pause();
   }
 
   Future<void> stop() async {
-    if (_catalog != null) return leaveCatalog();
+    if (_catalog != null && _drainingRadioEdits == null) return leaveCatalog();
     final stopEpoch = ++_playAlongStopEpoch;
     _playAlongStopping = stopEpoch;
     _cancelContinuation();
@@ -3397,7 +3560,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   }
 
   Future<void> seek(Duration position) {
-    _cancelContinuation();
+    _cancelContinuation(transportOnly: true);
     // Revoke submitted recording leases at intent, before this command waits
     // behind a native gain acknowledgement in the controller queue.
     _transportCommandGeneration++;
@@ -3425,12 +3588,12 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           stillCurrent();
     }, onAdmitted: () {
       _transportCommandGeneration++;
-      _cancelContinuation();
+      _cancelContinuation(transportOnly: true);
     });
   }
 
   Future<void> beginLocalScrub() {
-    _cancelContinuation();
+    _cancelContinuation(transportOnly: true);
     _transportCommandGeneration++;
     return _queueController.beginLocalScrub();
   }
@@ -3448,12 +3611,45 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<void> skipToNext() async {
     final buffer = _catalog;
     if (buffer != null) {
-      if (buffer.mixed &&
-          buffer.canSkip &&
-          _catalogIntent?.installed != false) {
-        await _resumeAfterStream(buffer);
-      } else if (buffer.radio) {
-        await _listen(buffer, current: () => true, advancing: true);
+      if (_catalogIntent?.installed != false) await _advanceCatalog(buffer);
+      return;
+    }
+    // A second headset Next can arrive after Pause but before the new row
+    // exists. It has no ordinary successor and must not revoke that handoff.
+    if (!_queueController.canSkipNext &&
+        _endOfQueueMode == EndOfQueueMode.contextRadio &&
+        _continuationAttempt != null) {
+      return;
+    }
+    if (!_queueController.canSkipNext && _canSkipToRadio) {
+      final page = recommendations;
+      if (page == null) return;
+      _cancelContinuation();
+      final command = ++_transportCommandGeneration;
+      final play = _playRequestGeneration;
+      final revision = page.revision;
+      bool current() =>
+          !_disposed &&
+          command == _transportCommandGeneration &&
+          play == _playRequestGeneration &&
+          _accountRetirement == null &&
+          _resolvingQueueEdits == 0 &&
+          identical(page, recommendations) &&
+          page.revision == revision;
+      final parking = _continuationAttempt = Object();
+      Object? event;
+      try {
+        event = await _queueController.parkRadioNext(current);
+        if (event != null && current()) {
+          await _continueRecommendations(event, resumeIfEmpty: true);
+        }
+      } finally {
+        if (identical(parking, _continuationAttempt)) {
+          _continuationAttempt = null;
+        }
+        if (event != null && _queueController.isCurrentExhaustion(event)) {
+          _queueController.cancelContinuation();
+        }
       }
       return;
     }
@@ -3833,7 +4029,7 @@ class _MixPreviewLoan {
   _MixPreviewLoan(this.queue, this.context, this.accountGeneration)
       : resumeListening = queue.wasPlaying;
 
-  final BorrowedMixPreviewQueue queue;
+  BorrowedMixPreviewQueue queue;
   final PlaybackContext? context;
   final int accountGeneration;
   int? installedIncarnation;

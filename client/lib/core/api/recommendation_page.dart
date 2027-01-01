@@ -162,6 +162,23 @@ class RecommendationPage extends ChangeNotifier {
   SongRadioMode _mode = SongRadioMode.playlist;
   SongRadioMode get mode => _mode;
   int? _variation;
+  int? _claimedVariation;
+  // The first Play adopts the visible preview. Navigation, rebuilding and
+  // resuming do not count as fresh starts, nor does a manual queue insertion.
+  void beginPlaylistPlayback() {
+    if (!current || playlistId == null || sources != RadioSources.all) return;
+    if (_claimedVariation != null && _claimedVariation == _variation) {
+      _variation = _random.nextInt(0x80000000);
+      _played.clear();
+      _streamed.clear();
+      _invalidate();
+    }
+    _claimedVariation = _variation ??= _random.nextInt(0x80000000);
+  }
+
+  // Change only when a rank is actually spent or the page is replaced.
+  Object _warmToken = Object();
+  Object get warmToken => _warmToken;
   // A mode change can replace a pending ranking, never a prepared song.
   Object _playbackOrigin = Object();
   Object get playbackOrigin => _playbackOrigin;
@@ -172,6 +189,7 @@ class RecommendationPage extends ChangeNotifier {
   void _resetRanking({bool changingMode = false}) {
     if (!changingMode) _playbackOrigin = Object();
     _revision = Object();
+    _warmToken = Object();
     _window = RadioWindow();
     _rows = null;
     _depleted = false;
@@ -248,6 +266,7 @@ class RecommendationPage extends ChangeNotifier {
     }
     final pending = _pending;
     if (pending != null) return pending.settled.future;
+    if (sources == RadioSources.all) _variation ??= _random.nextInt(0x80000000);
     final request = _pending = _RankingRead();
     unawaited(_read(request, queue));
     return request.settled.future;
@@ -321,6 +340,7 @@ class RecommendationPage extends ChangeNotifier {
     }
     _rows = List.unmodifiable(_rows!.where((p) => !identical(pick, p)));
     _depleted = _rows!.isEmpty;
+    _warmToken = Object();
     notifyListeners();
   }
 }

@@ -222,6 +222,7 @@ void main() {
           'sources': 'all',
           'mode': 'playlist',
           'playlistId': 14,
+          'variation': isA<int>(),
           'limit': 5
         });
         await tap(tester, find.byTooltip('Dismiss suggestion').last);

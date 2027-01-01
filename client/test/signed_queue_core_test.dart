@@ -579,11 +579,13 @@ final class _FixtureVoicePool extends VoicePool {
       {required String cueId,
       required bool Function() commit,
       bool Function()? canLoad,
+      bool classifyLoadFailure = false,
       Set<String>? authoredRenewalCueIds}) async {
     final accepted = await super.prepareSourceRenewal(model, positionMs,
         cueId: cueId,
         commit: commit,
         canLoad: canLoad,
+        classifyLoadFailure: classifyLoadFailure,
         authoredRenewalCueIds: authoredRenewalCueIds);
     if (accepted) await afterRenewalPublished?.call();
     return accepted;

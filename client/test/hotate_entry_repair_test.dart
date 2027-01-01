@@ -39,14 +39,15 @@ void main() {
   test(
       'accepted playback header/FC2/list/timeline and Home content bytes stay frozen',
       () {
-    // The only change in the frozen Queue suffix is the radio footer slot.
+    // Includes the radio footer slot and the 'Queued by you' label on manual
+    // rows. context_radio_test.dart checks the label and playback order.
     final queue = File('lib/screens/queue_screen.dart').readAsStringSync();
     expect(
         sha256
             .convert(utf8.encode(queue
                 .substring(queue.indexOf('  Widget _buildPlaybackQueueView('))))
             .toString(),
-        '2e80ee925cc7600dcfe8c6d39461ea22006f323c265efa61cff8b2ebba4e7055');
+        '4ec448380f65dc48ad2e09af8b350299883e6b5b7fbc2d508046c7e5ba7536e0');
     final home = File('lib/features/home/home_screen.dart').readAsStringSync();
     final unchangedHome = home.substring(
             0, home.indexOf('/// The single, terminal empty state')) +

@@ -577,12 +577,17 @@ void _testRadioReviewRegressions() {
       await h.playback.playTrack(_track(1, seconds: 5));
       h.advance(const Duration(seconds: 1));
       await pumpEventQueue();
+      final warmReads = mode == EndOfQueueMode.contextRadio ? 1 : 0;
+      expect(fixture.radioRequests, hasLength(warmReads));
+      final signs = fixture.signingBatches.length;
       await h.playback.seek(const Duration(seconds: 5));
       expect(h.playback.isPlaying, isTrue);
       await pumpEventQueue(); // settle the seek's voice-sync/buffering hold
       h.tick(); // completion at the explicitly positioned endpoint, no elapsed step
       await pumpEventQueue();
-      expect(fixture.radioRequests, isEmpty);
+      expect(fixture.radioRequests, hasLength(warmReads));
+      expect(fixture.signingBatches,
+          hasLength(signs + (mode == EndOfQueueMode.shuffleLibrary ? 1 : 0)));
       if (mode == EndOfQueueMode.shuffleLibrary) {
         expect(shuffle.calls, hasLength(1));
         expect(h.playback.currentItem?.id, '80');

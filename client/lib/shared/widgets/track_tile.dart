@@ -11,6 +11,7 @@ class TrackTile extends StatelessWidget {
   final String title;
   final String? artist;
   final String? album;
+  final String? originLabel;
   final String duration;
   final String? coverArtUrl;
   final TrackArtworkKind? artworkKind;
@@ -35,6 +36,7 @@ class TrackTile extends StatelessWidget {
     this.queueItemId,
     this.artist,
     this.album,
+    this.originLabel,
     required this.duration,
     this.coverArtUrl,
     this.artworkKind,
@@ -94,10 +96,20 @@ class TrackTile extends StatelessWidget {
               fullRowArtwork: fullRowArtwork,
               leading: leading ?? _buildCoverArt(context),
               title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
-              subtitle: subtitle.isEmpty
-                  ? null
-                  : Text(subtitle,
-                      maxLines: 1, overflow: TextOverflow.ellipsis),
+              subtitle: originLabel != null
+                  ? Row(children: [
+                      Flexible(
+                          child: Text(originLabel!,
+                              maxLines: 1, overflow: TextOverflow.ellipsis)),
+                      if (subtitle.isNotEmpty)
+                        Flexible(
+                            child: Text(' • $subtitle',
+                                maxLines: 1, overflow: TextOverflow.ellipsis)),
+                    ])
+                  : subtitle.isEmpty
+                      ? null
+                      : Text(subtitle,
+                          maxLines: 1, overflow: TextOverflow.ellipsis),
               analysis: analysis,
               trailing: _buildTrailingActions(context,
                   hideDuration: constraints.maxWidth < 360 &&
