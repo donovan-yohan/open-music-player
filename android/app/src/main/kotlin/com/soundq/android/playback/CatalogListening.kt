@@ -80,7 +80,8 @@ internal class CatalogListening(
         var job: Job? = null
         fun cancel() { calls.cancel(); job?.cancel() }
     }
-    private inner class Follow(val page: ContextRadio, val optedIn: () -> Boolean, val skipFrom: String? = null) {
+    private inner class Follow(val page: ContextRadio, val optedIn: () -> Boolean, val skipFrom: String? = null,
+        val skipCurrent: (() -> Boolean)? = null) {
         val selection = graph.contextStarts.observeSelection()
         val sources = page.state.value.sources
         var pending: Job? = null
@@ -225,8 +226,14 @@ internal class CatalogListening(
     }
 
     private fun continueLibrary(grant: MediaGrant, ended: () -> Boolean) {
-        // A slow explicit Next already owns this transition, including a real crossing during IO.
-        if (librarySkip?.let { it.skipFrom == player.currentMediaItem?.mediaId && it.enabled() } == true) return
+        // Join only the original live Next. Pause/resume can retain the occurrence
+        // and preference while retiring both command and native transport authority.
+        librarySkip?.let { skip ->
+            if (skip.skipFrom == player.currentMediaItem?.mediaId && skip.enabled() &&
+                skip.pending?.isActive == true && skip.skipCurrent?.invoke() == true) return
+            librarySkip = null
+            skip.pending?.cancel()
+        }
         requestLibrary(grant, null, ended)
     }
 
@@ -248,7 +255,7 @@ internal class CatalogListening(
             val page = graph.radios.queue(scope, anchor.mediaId, token, listOf(grant.track)) ?: return
             page.restrict(requireNotNull(mode.mode.radioSources))
             if (mode.mode == EndOfQueue.ContextRadio) {
-                val route = Follow(page, ::optedIn, skipFrom)
+                val route = Follow(page, ::optedIn, skipFrom, if (skipFrom != null) ::current else null)
                 if (skipFrom != null) librarySkip = route
                 advanceContext(route, null, ::current)
                 return

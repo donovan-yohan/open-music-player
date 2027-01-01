@@ -2167,6 +2167,46 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(1, requests.size)
     }
 
+    @Test fun heldOrdinaryNextRetiredByPauseCannotSuppressResumedNaturalEnd() = ordinaryNextAcrossEnd(pause = true)
+    @Test fun heldOrdinaryNextJoinsUninterruptedNaturalEnd() = ordinaryNextAcrossEnd(pause = false)
+
+    private fun ordinaryNextAcrossEnd(pause: Boolean) = Fixture().use { f ->
+        f.hw.publishNaturalEnd = true
+        val release = CountDownLatch(1)
+        val requests = CopyOnWriteArrayList<String>()
+        f.app.radioReply = { request ->
+            requests += request.body!!.utf8()
+            if (requests.size == 1) {
+                check(release.await(10, TimeUnit.SECONDS))
+                contextReply(ownedRank(17))
+            } else contextReply(ownedRank(28))
+        }
+        f.chooseEnd(EndOfQueue.Off)
+        val original = f.libraryQueue()
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        try {
+            f.drain("Next enabled") { f.projection.state.value.canNext }
+            f.projection.next()
+            f.drain("Next ranking held") { requests.size == 1 && !f.graph.catalogListening!!.contextTailEnabled() }
+            if (pause) {
+                f.controller.pause()
+                f.drain("paused incumbent") { !f.player.playWhenReady && !f.hw.isPlaying(0) }
+                f.controller.play()
+                f.drain("resumed incumbent") { f.player.isPlaying && f.hw.isPlaying(0) }
+            }
+            assertEquals(original.last().mediaId, f.player.currentMediaItem?.mediaId)
+            f.finishSong()
+            f.drain("real end before releasing rank") { f.player.playbackState == Player.STATE_ENDED }
+        } finally { release.countDown() }
+        f.drain("one valid successor") { f.player.mediaItemCount == original.size + 1 && f.player.isPlaying && f.hw.isPlaying(f.ordinarySlot()) }
+        f.settled()
+        assertEquals(if (pause) 28L else 17L, f.player.currentMediaItem!!.mediaMetadata.extras!!.getLong("trackId"))
+        assertEquals(if (pause) 2 else 1, requests.size)
+        assertEquals(original, original.indices.map(f.player::getMediaItemAt))
+        assertEquals(original.size + 1, f.player.mediaItemCount)
+        assertEquals(listOf(original.last().mediaId), f.completed)
+    }
+
     @Test fun heldOrdinaryNextCannotPassManualAdmission() = Fixture().use { f ->
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
