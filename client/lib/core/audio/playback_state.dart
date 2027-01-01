@@ -1732,7 +1732,6 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   void _warmRadio() {
     if (_disposed ||
         _endOfQueueMode != EndOfQueueMode.contextRadio ||
-        _mixPreview != null ||
         _isResolvingSignedUrl ||
         _catalogIntent != null ||
         _accountRetirement != null ||
@@ -1740,18 +1739,27 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         _resolvingQueueEdits != 0) {
       return;
     }
+    // A mixed stream may warm only the consumed page it borrowed. A direct
+    // audition, streams-only station or replaced origin cannot rank here.
+    if (_mixPreview != null &&
+        (_catalog?.page?.depleted != true ||
+            _catalog!.exhausted ||
+            !_mixedPlaying)) {
+      return;
+    }
     final page = recommendations;
     if (page == null || page.failed || (page.rows != null && !page.depleted)) {
       return;
     }
     final rank = page.warmToken;
-    if (identical(rank, _warmRank) || !_queueController.ordinaryRadioPlaying) {
+    if (identical(rank, _warmRank) ||
+        (_mixPreview == null &&
+            (!_queueController.ordinaryRadioPlaying ||
+                _radioOwner(currentItem) == null))) {
       return;
     }
     final scope = _signedAudioUrlService.captureRequestScope();
-    if (_radioOwner(currentItem) == null ||
-        scope == null ||
-        !page.api.client.acceptsAuthSession(scope)) {
+    if (scope == null || !page.api.client.acceptsAuthSession(scope)) {
       return;
     }
     _warmRank = rank;

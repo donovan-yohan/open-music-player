@@ -610,6 +610,57 @@ void main() {
     });
   }
 
+  for (final action in ['next', 'end', 'off', 'manual']) {
+    test('last mixed stream warms one shared next page: $action', () async {
+      final release = Completer<void>();
+      var reads = 0;
+      final f = CatalogPlaybackFixture(override: (o) async {
+        if (o.path != '/radio/recommendations') return null;
+        if (++reads == 1) return jsonReply(ranked([stream()]));
+        await release.future;
+        return jsonReply(ranked([owned(11), owned(12)]));
+      })
+        ..accountId = 'A';
+      addTearDown(f.dispose);
+      final p = f.player
+        ..setDiscoveryRadioSource(f.catalog)
+        ..setEndOfQueueMode(EndOfQueueMode.contextRadio);
+      await p.playQueue([local(7)]);
+      f.advance(60001);
+      await pumpEventQueue();
+      final audio = catalogAudioForItem(p.currentItem)!;
+      f.advance(500);
+      await pumpEventQueue();
+      f.advance(500);
+      await pumpEventQueue();
+      final ranks =
+          f.wire.requests.where((o) => o.path == '/radio/recommendations');
+      expect(ranks, hasLength(2));
+      expect(ranks.last.data['variation'], ranks.first.data['variation']);
+      expect(ranks.last.data['excludeMbids'], [songId]);
+      expect(ranks.last.data['excludeTrackIds'], contains(7));
+      expect(audio.available, isTrue);
+      expect(p.isPlaying, isTrue);
+      if (action == 'manual') await p.playNext(local(11));
+      if (action == 'off') p.setEndOfQueueMode(EndOfQueueMode.off);
+      final pending = action == 'next' ? p.skipToNext() : null;
+      if (pending == null) f.advance(2401);
+      await pumpEventQueue();
+      if (action == 'manual') expect(p.currentItem?.id, '11');
+      release.complete();
+      await pending;
+      await pumpEventQueue();
+      expect(p.currentItem?.id, action == 'off' ? '7' : '11');
+      expect(p.isPlaying, action != 'off');
+      if (action == 'manual') {
+        await p.skipToNext();
+        expect(p.currentItem?.id, '12');
+      }
+      expect(reads, 2);
+      expect(f.streamed, [copyId]);
+    });
+  }
+
   test('warm rank during playback and again after consumption without Queue UI',
       () async {
     var reads = 0;
