@@ -41,9 +41,11 @@ func (r *LibraryRepository) ownedRadio(ctx context.Context, tx *sql.Tx, userID u
 	request, seedIDs := w.request, w.seedIDs
 	scope := request.Context()
 	h := w.hints()
+	const caseArgs = "$30, $31"
 	rows, err := tx.QueryContext(ctx, `
 		WITH seeds AS MATERIALIZED (
-			SELECT input.position, t.id, lower(trim(t.artist)) AS artist, lower(trim(t.genre)) AS genre,
+			SELECT input.position, t.id, `+radioTasteKey("t.artist", caseArgs)+` AS artist,
+			       `+radioTasteKey("t.genre", caseArgs)+` AS genre,
 			       CASE WHEN t.mb_verified THEN t.mb_artist_id END AS artist_id,
 			       CASE WHEN t.mb_verified THEN t.mb_recording_id END AS recording_id
 			FROM unnest($2::bigint[]) WITH ORDINALITY AS input(id, position)
@@ -76,6 +78,11 @@ func (r *LibraryRepository) ownedRadio(ctx context.Context, tx *sql.Tx, userID u
 			LEFT JOIN track_metadata_overrides o ON $15 AND o.user_id=$1 AND o.track_id=t.id
 			LEFT JOIN catalog_entries link ON $14 AND link.kind='song' AND link.mbid=t.mb_recording_id
 				AND t.mb_verified AND t.private_owner_id IS NULL AND NOT t.metadata_user_edited
+			CROSS JOIN LATERAL (SELECT
+				`+radioTasteKey("t.artist", caseArgs)+` AS artist,
+				`+radioTasteKey("t.genre", caseArgs)+` AS genre,
+				`+radioTasteKey("coalesce(o.artist,t.artist)", caseArgs)+` AS credit,
+				`+radioTasteKey("coalesce(o.title,t.title)", caseArgs)+` AS title) k
 			WHERE (t.private_owner_id IS NULL OR t.private_owner_id = $1) AND `+radioEligibility+`
 			  AND (t.mb_recording_id IS NULL OR t.mb_recording_id <> ALL($11::uuid[]))
 			  AND (t.mb_artist_id IS NULL OR t.mb_artist_id <> ALL($12::uuid[]))
@@ -88,15 +95,15 @@ func (r *LibraryRepository) ownedRadio(ctx context.Context, tx *sql.Tx, userID u
 				WHEN NOT $15 THEN 0
 				WHEN link.mbid=ANY($27::uuid[]) OR link.artist_ids && $28::uuid[] OR link.album_ids && $29::uuid[] THEN 0
 				WHEN t.mb_verified AND (t.mb_artist_id=ANY($18::uuid[]) OR t.mb_artist_id IN (SELECT artist_id FROM seeds)) THEN 0
-				WHEN lower(trim(t.artist))<>ALL($20::text[]) AND
-				     (lower(trim(t.artist))=ANY($16::text[]) OR lower(trim(t.artist)) IN (SELECT artist FROM seeds)) THEN 0
-				WHEN lower(trim(t.genre))<>ALL($21::text[]) AND
-				     (lower(trim(t.genre))=ANY($17::text[]) OR lower(trim(t.genre)) IN (SELECT genre FROM seeds)) THEN 1
-				WHEN (lower(trim(coalesce(o.artist,t.artist)))=ANY($19::text[]) OR
+				WHEN k.artist<>ALL($20::text[]) AND
+				     (k.artist=ANY($16::text[]) OR k.artist IN (SELECT artist FROM seeds)) THEN 0
+				WHEN k.genre<>ALL($21::text[]) AND
+				     (k.genre=ANY($17::text[]) OR k.genre IN (SELECT genre FROM seeds)) THEN 1
+				WHEN (k.credit=ANY($19::text[]) OR
 				      link.mbid=ANY($25::uuid[]) OR link.artist_ids && $25::uuid[] OR link.album_ids && $25::uuid[]) AND
-				     (lower(trim(coalesce(o.artist,t.artist))),lower(trim(coalesce(o.title,t.title))))
+				     (k.credit,k.title)
 				     NOT IN (SELECT * FROM unnest($23::text[], $24::text[])) THEN 2
-				WHEN lower(trim(coalesce(o.artist,t.artist)))=ANY($22::text[]) OR
+				WHEN k.credit=ANY($22::text[]) OR
 				     link.mbid=ANY($26::uuid[]) OR link.artist_ids && $26::uuid[] OR link.album_ids && $26::uuid[] THEN 3
 				ELSE 4 END,
 				CASE WHEN $13::bigint>0 THEN hashint8extended(t.id,$13) END, t.id DESC LIMIT $5
@@ -149,7 +156,7 @@ func (r *LibraryRepository) ownedRadio(ctx context.Context, tx *sql.Tx, userID u
 		scope.Kind != "", pq.Array(h.credits), pq.Array(h.genres), pq.Array(h.artistIDs), pq.Array(h.library),
 		pq.Array(radio.ArtistPlaceholders()), pq.Array(radio.GenrePlaceholders()), pq.Array(h.imports),
 		pq.Array(h.loneArtists), pq.Array(h.loneTitles), pq.Array(h.libraryIDs), pq.Array(h.importIDs),
-		pq.Array(h.direct), pq.Array(append(h.artistIDs, h.neighbors...)), pq.Array(h.albums))
+		pq.Array(h.direct), pq.Array(append(h.artistIDs, h.neighbors...)), pq.Array(h.albums), radioCaseFrom, radioCaseTo)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read radio candidate window: %w", err)
 	}

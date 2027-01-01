@@ -38,21 +38,22 @@ func (r *LibraryRepository) radioRecordings(ctx context.Context, tx *sql.Tx, use
         e.xmin::text,exact.xmin::text, COALESCE(a.bpm,0),COALESCE(a.camelot,''),
         COALESCE(e.released_on BETWEEN CURRENT_DATE-90 AND CURRENT_DATE,false)`+radioRecording+`
     JOIN pool ON pool.recording_id=e.mbid
+    CROSS JOIN LATERAL (SELECT `+radioTasteKey("e.record->>'artist'", "$15, $16")+` AS credit) k
     LEFT JOIN mb_acousticbrainz a ON a.recording_mbid=e.mbid
     WHERE `+radioUnowned+`
         AND e.mbid <> ALL($2::uuid[]) AND NOT (e.artist_ids && $3::uuid[])
         AND NOT EXISTS (SELECT 1 FROM playlist_tracks p JOIN tracks t ON t.id=p.track_id WHERE p.playlist_id=$4 AND t.mb_recording_id=e.mbid)
     ORDER BY CASE
         WHEN e.mbid=ANY($5::uuid[]) THEN 0
-        WHEN e.artist_ids && $6::uuid[] OR e.album_ids && $7::uuid[] OR lower(trim(e.record->>'artist'))=ANY($8::text[]) THEN 1
+        WHEN e.artist_ids && $6::uuid[] OR e.album_ids && $7::uuid[] OR k.credit=ANY($8::text[]) THEN 1
         WHEN e.mbid=ANY($9::uuid[]) OR e.artist_ids && $9::uuid[] OR e.album_ids && $9::uuid[]
-            OR lower(trim(e.record->>'artist'))=ANY($10::text[]) THEN 2
+            OR k.credit=ANY($10::text[]) THEN 2
         WHEN e.mbid=ANY($11::uuid[]) OR e.artist_ids && $11::uuid[] OR e.album_ids && $11::uuid[]
-            OR lower(trim(e.record->>'artist'))=ANY($12::text[]) THEN 3
+            OR k.credit=ANY($12::text[]) THEN 3
         ELSE 4 END,
         CASE WHEN $13::bigint>0 THEN hashtextextended(e.mbid::text,$13) END, e.weight DESC,e.mbid LIMIT $14`,
 		user, pq.Array(w.excluded), pq.Array(w.blocked), c.PlaylistID, pq.Array(h.direct), pq.Array(artists), pq.Array(h.albums),
-		pq.Array(h.unverified), pq.Array(h.libraryIDs), pq.Array(h.library), pq.Array(h.importIDs), pq.Array(h.imports), c.Variation, radio.CandidateLimit)
+		pq.Array(h.unverified), pq.Array(h.libraryIDs), pq.Array(h.library), pq.Array(h.importIDs), pq.Array(h.imports), c.Variation, radio.CandidateLimit, radioCaseFrom, radioCaseTo)
 	if err != nil {
 		return nil, err
 	}

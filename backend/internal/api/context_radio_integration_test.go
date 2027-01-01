@@ -434,13 +434,19 @@ func TestContextRadioAlbumSurvivesMissingArtistIDs(t *testing.T) {
 }
 
 func TestContextRadioLibraryBeforeCatalogCutoff(t *testing.T) {
-	for _, scenario := range []string{"resolved", "credit", "selected", "full"} {
+	for _, scenario := range []string{"resolved", "credit", "normalized", "selected", "full"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newCatalogFixture(t, CatalogOptions{})
 			saved := catalogSong(uuid.NewString(), "Saved")
 			saved.Artist = "Local group"
 			follow := catalogSong(saved.ArtistMBIDs[0], "Follow-up")
 			follow.Artist, follow.Weight = saved.Artist, 1
+			if scenario == "normalized" {
+				saved.Artist, follow.Artist = "Café group", "CAFE\u0301  \u00a0Group"
+			}
+			if scenario == "selected" {
+				saved.Artist, follow.Artist = "Local   group", "Local   group"
+			}
 			other := catalogSong(uuid.NewString(), "Imported")
 			other.Artist = "Imported group"
 			seed := newRadioSeed(t, f.db, t.Context())
@@ -536,6 +542,30 @@ func TestContextRadioLibraryBeforeOwnedCutoff(t *testing.T) {
 	got = get(f.account, fmt.Sprintf(`{"context":"library","mode":"playlist","sources":"library","limit":1,"excludeTrackIds":[%d,%d]}`, first, second))
 	if len(got) != 1 || got[0].Track == nil || got[0].Track.ID != archive {
 		t.Fatal("lost linked owned recording before scoring")
+	}
+}
+
+func TestContextRadioNormalizedOwnedCutoff(t *testing.T) {
+	f := newCatalogFixture(t, CatalogOptions{})
+	seed := newRadioSeed(t, f.db, t.Context())
+	follow := seed(f.account, "Follow-up", "CAFE\u0301  \u00a0Group", "owned/follow", 180000, 0)
+	// Enough newer imported-artist tracks to crowd out an unlinked match.
+	f.mustExec(`WITH added AS (
+		INSERT INTO tracks(identity_hash,title,artist,storage_key,duration_ms)
+		SELECT 'old-'||i,'Track '||i,'Imported group','owned/old',180000 FROM generate_series(1,$2::int) i RETURNING id)
+		INSERT INTO user_library(user_id,track_id) SELECT $1,id FROM added`, f.account, radio.CandidateLimit)
+	// Fill the save window. Equivalent spellings of a lone save's own
+	// title must not consume the Library tier ahead of the follow-up.
+	seed(f.account, "First", "Café group", "owned/first", 180000, 0)
+	f.mustExec(`WITH added AS (
+		INSERT INTO tracks(identity_hash,title,artist,storage_key,duration_ms)
+		SELECT 'single-'||i,$2,'Solo '||i,'owned/single',180000 FROM generate_series(1,511) i RETURNING id)
+		INSERT INTO user_library(user_id,track_id) SELECT $1,id FROM added`, f.account, "E\u0301tude   one")
+	importsOf(t, f, f.account, replaceImport("none", "spotify", taste.Song{Artist: "Imported group", Title: "Known", Weight: 100}))
+	get := contextRadio(t, f, radioPresentAudio{})
+	got := get(f.account, `{"context":"library","mode":"playlist","sources":"library","limit":2}`)
+	if len(got) != 2 || got[0].Track == nil || got[0].Track.ID != follow || got[1].Track == nil || got[1].Track.Artist != "Imported group" {
+		t.Fatal("expected normalized Library follow-up before supplemental import, without lone-save self-credit")
 	}
 }
 

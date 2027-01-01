@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/lib/pq"
@@ -222,6 +224,32 @@ func (r *LibraryRepository) applyRecording(f *radio.Features, rec catalog.Record
 		}
 	}
 }
+
+// radioTasteKey mirrors taste.Key before the candidate limits. SQL fragments
+// are fixed column expressions and bind positions, never listener input.
+// Use the Unicode White_Space set rather than locale-dependent [[:space:]].
+func radioTasteKey(column, caseArgs string) string {
+	const spaces = `'[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+'`
+	return `translate(normalize(trim(regexp_replace((` + column + `) COLLATE "C", ` + spaces + `, ' ', 'g')), NFC), ` + caseArgs + `)`
+}
+
+// PostgreSQL lower() can be ASCII-only or locale-specific. Bind Go's simple
+// lowercase mapping once per query. Keep printable ASCII at the front so
+// translate doesn't scan the whole mapping for common unchanged characters.
+var radioCaseFrom, radioCaseTo = func() (string, string) {
+	var from strings.Builder
+	for r := ' '; r <= '~'; r++ {
+		from.WriteRune(r)
+	}
+	for _, span := range unicode.CaseRanges {
+		for r := rune(span.Lo); r <= rune(span.Hi); r++ {
+			if r > unicode.MaxASCII && unicode.ToLower(r) != r {
+				from.WriteRune(r)
+			}
+		}
+	}
+	return from.String(), strings.ToLower(from.String())
+}()
 
 // Retrieval hints for the bounded SQL windows, not scores. A matching label
 // cannot overrule different verified artists in the final ranking.
