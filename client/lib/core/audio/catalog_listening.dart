@@ -23,6 +23,9 @@ final class _RadioHandback {
   final cancelled = Completer<void>();
   int? incarnation;
   var decoder = Completer<void>();
+  bool transportReturned = false;
+  ({int command, Future<void> done})? advance;
+  Object? deferredEnd;
 
   bool owns(PlaybackState player) =>
       !cancelled.isCompleted &&
@@ -375,7 +378,56 @@ extension _CatalogListening on PlaybackState {
     return page.rows?.any((pick) => _eligibleRank(page, pick, ids)) == true;
   }
 
+  // A second request can still be signing after the restored cue starts.
+  // Only queue order waits for that edit; the ordinary transport is live.
+  _RadioHandback? get _drainingRadioEdits {
+    final handback = _catalog?.returnedRank;
+    if (handback == null ||
+        !handback.transportReturned ||
+        handback.incarnation == null ||
+        !handback.owns(this)) {
+      return null;
+    }
+    return handback;
+  }
+
   Future<void> _advanceCatalog(_CatalogBuffer buffer, {Object? end}) async {
+    final returned = _drainingRadioEdits;
+    if (returned != null) {
+      // A headset Next and the end of the audible cue can arrive in either
+      // order during signing. Join them and retain the earned end: treating
+      // that event as a second Next would select a paused row or skip it.
+      final command = _transportCommandGeneration;
+      final pending = returned.advance;
+      if (pending != null && pending.command == command) {
+        if (end != null) returned.deferredEnd = end;
+        return pending.done;
+      }
+      returned.deferredEnd = end;
+      final request = _playRequestGeneration;
+      bool current() =>
+          returned.owns(this) &&
+          _isCurrentPlayRequest(request) &&
+          _isCurrentAccount(returned.loan.accountGeneration) &&
+          command == _transportCommandGeneration &&
+          buffer.api.isCurrent;
+      Future<void> settle() async {
+        await buffer.returning;
+        if (!current() || _catalog != null) return;
+        final completed = returned.deferredEnd;
+        if (completed == null) return skipToNext();
+        if (!_queueController.isCurrentRadioExhaustion(completed)) return;
+        if (!_queueController.canSkipNext) {
+          return _handleQueueExhausted(completed);
+        }
+        await _queueController.continueExhaustedQueue(completed, const [],
+            radio: true, stillCurrent: current);
+      }
+
+      final done = settle();
+      returned.advance = (command: command, done: done);
+      return done;
+    }
     while (buffer.editing != null) {
       final transport = _transportCommandGeneration;
       final request = _playRequestGeneration;

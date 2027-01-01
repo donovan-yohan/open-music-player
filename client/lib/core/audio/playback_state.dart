@@ -310,6 +310,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   LoopMode get loopMode => _queueController.loopMode;
   bool get _shuffleEnabled => _queueController.shuffleEnabled;
   bool get canSkipNext =>
+      _drainingRadioEdits != null ||
       _hasRadioRequests ||
       (_catalog?.canSkip ?? (_queueController.canSkipNext || _canSkipToRadio));
   bool get _canSkipToRadio =>
@@ -1842,9 +1843,11 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     return _queueController.manualCarryOver();
   }
 
-  void _cancelContinuation({bool keepAudition = false}) {
+  void _cancelContinuation(
+      {bool keepAudition = false, bool transportOnly = false}) {
     if (!keepAudition || _catalogIntent?.automatic == true) {
-      _cancelCatalogRequest();
+      _cancelCatalogRequest(
+          keepQueueEdits: transportOnly && _drainingRadioEdits != null);
     }
     _continuationAttempt = null;
     _catalog?.pendingNext = null;
@@ -1989,6 +1992,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     if (beforeRelease != null) result = result.then((_) => beforeRelease());
     return active.returning = result.whenComplete(() async {
       if (handback != null) {
+        handback.transportReturned = true;
         if (!handback.decoder.isCompleted) handback.decoder.complete();
         // Drain through the last Play acknowledgement. Release synchronously
         // with the empty check so another tap cannot fall between owners.
@@ -2949,7 +2953,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   @override
   Future<void> play() async {
     final returning = _catalog?.returning;
-    if (returning != null) return returning;
+    if (returning != null && _drainingRadioEdits == null) return returning;
     // Explicit Play takes over an ordinary Queue before renewal waits off-lane.
     // Close can still return an installed preview, but an uninstalled preview
     // can no longer cancel or restore over this ordinary Play.
@@ -2970,7 +2974,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     final incumbentScope = incumbent == null
         ? null
         : signedSourceBindingForItem(incumbent)?.authScope;
-    _cancelContinuation();
+    _cancelContinuation(transportOnly: true);
     final commandGeneration = ++_transportCommandGeneration;
     final playRequest = _playRequestGeneration;
     final account = _accountGeneration;
@@ -3524,19 +3528,19 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   @override
   Future<void> pause() async {
     final returning = _catalog?.returning;
-    if (returning != null) {
+    if (returning != null && _drainingRadioEdits == null) {
       _cancelCatalogRequest(keepQueueEdits: true);
       return returning;
     }
     _mixPreview?.resumeListening = false;
-    _cancelContinuation();
+    _cancelContinuation(transportOnly: true);
     _transportCommandGeneration++;
     _cancelPendingPlayRequests();
     await _queueController.pause();
   }
 
   Future<void> stop() async {
-    if (_catalog != null) return leaveCatalog();
+    if (_catalog != null && _drainingRadioEdits == null) return leaveCatalog();
     final stopEpoch = ++_playAlongStopEpoch;
     _playAlongStopping = stopEpoch;
     _cancelContinuation();
@@ -3556,7 +3560,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   }
 
   Future<void> seek(Duration position) {
-    _cancelContinuation();
+    _cancelContinuation(transportOnly: true);
     // Revoke submitted recording leases at intent, before this command waits
     // behind a native gain acknowledgement in the controller queue.
     _transportCommandGeneration++;
@@ -3584,12 +3588,12 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           stillCurrent();
     }, onAdmitted: () {
       _transportCommandGeneration++;
-      _cancelContinuation();
+      _cancelContinuation(transportOnly: true);
     });
   }
 
   Future<void> beginLocalScrub() {
-    _cancelContinuation();
+    _cancelContinuation(transportOnly: true);
     _transportCommandGeneration++;
     return _queueController.beginLocalScrub();
   }
