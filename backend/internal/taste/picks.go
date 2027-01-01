@@ -38,7 +38,7 @@ func (i Index) Rank(revision, source string, now time.Time, seeds []catalog.Seed
 			continue
 		}
 		seen[r.MBID] = true
-		s := catalog.Suggestion{Hit: hit, Preference: i.Affinity(r.Artist, r.Title)}
+		s := catalog.Suggestion{Hit: hit, Preference: i.Affinity(r.Artist, r.Title), LibraryMatch: i.LibraryArtist(r.Artist)}
 		if len(r.ReleaseDate) == len(time.DateOnly) && r.ReleaseDate >= from {
 			releases = append(releases, s)
 		} else {
