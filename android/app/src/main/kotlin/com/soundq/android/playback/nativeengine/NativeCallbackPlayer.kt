@@ -277,11 +277,11 @@ internal class NativeCallbackPlayer(
         }
     }
 
-    /** A mixed radio stream parks at the traversal tail. Only new manual rows can
+    /** An automatic stream parks at the traversal tail. Only new manual rows can
      * follow it, even if Shuffle left already-heard rows after its physical index. */
     internal fun enqueueDuringRadio(occurrence: String, item: MediaItem) {
         val installed = checkNotNull(preview)
-        check(!released && intent && selected()?.mediaId == occurrence && assignmentCurrent())
+        check(!released && selected()?.mediaId == occurrence && assignmentCurrent())
         val parked = installed.queue
         check(installed.input.expected != null && (parked.cursor.ended || parked.radioSkip))
         val extras = requireNotNull(item.mediaMetadata.extras)

@@ -1395,7 +1395,7 @@ class SoundQLibraryService : MediaLibraryService() {
         override fun onAddMediaItems(mediaSession:MediaSession,controller:MediaSession.ControllerInfo,mediaItems:List<MediaItem>):ListenableFuture<List<MediaItem>> =
                 try {
                     val requests = browserRequests(controller, mediaItems)
-                    if (parkedQueue != null && player.playWhenReady) {
+                    if (parkedQueue != null && (player.playWhenReady || catalogListening?.hasAutomaticQueue == true)) {
                         require(own(controller) && requests.single().requestMetadata.extras?.getBoolean("manual") == true)
                         val listening = checkNotNull(catalogListening)
                         val row = resolve(requests).single()
