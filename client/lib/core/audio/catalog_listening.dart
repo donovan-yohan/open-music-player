@@ -223,13 +223,11 @@ extension _CatalogListening on PlaybackState {
     final buffer = _catalog!;
     final loan = _mixPreview;
     final item = currentItem;
-    final request = _playRequestGeneration;
-    final transport = _transportCommandGeneration;
+    // Pause and Play retire transport commands, not an edit of the same
+    // installed occurrence. A different loan, account or copy still wins.
     bool current() =>
         loan != null &&
         _isCurrentAccount(loan.accountGeneration) &&
-        _isCurrentPlayRequest(request) &&
-        transport == _transportCommandGeneration &&
         identical(buffer, _catalog) &&
         identical(item, currentItem) &&
         identical(loan, _mixPreview) &&
@@ -272,41 +270,21 @@ extension _CatalogListening on PlaybackState {
 
   bool get _hasRadioRequests => radioLoan?.hasRequests == true;
 
-  // Unlike an ordinary parked cue, this copy is released on return. Join
-  // the metadata read before giving it up for a potentially empty page.
-  Future<void> _skipCatalog(_CatalogBuffer buffer) async {
-    if (!buffer.mixed || _hasRadioRequests || buffer.editing != null) {
-      return _advanceCatalog(buffer);
+  bool _eligibleRank(RecommendationPage page, RadioPick pick, Set<int> ids) =>
+      switch (pick) {
+        OwnedPick(:final track) =>
+          !ids.contains(track.id) && !page.hidden(track.id),
+        StreamPick(:final recording) =>
+          !page.dismissed(recording.mbid) && page.api.allows(recording),
+      };
+
+  bool get _returningToRank {
+    final page = _catalog?.page;
+    if (page == null || _catalog?.pendingNext == null || _hasRadioRequests) {
+      return false;
     }
-    if (!buffer.canSkip || buffer.pendingNext != null) return;
-    final page = buffer.page!;
-    if (!page.depleted && page.rows != null) return _advanceCatalog(buffer);
-    final revision = page.revision;
-    final next = buffer.pendingNext = Object();
-    final transport = _transportCommandGeneration;
-    final request = _playRequestGeneration;
-    try {
-      await page
-          .read(next: true, queue: _radioIds)
-          .timeout(_continuationTimeout);
-      if (buffer.pendingNext != next ||
-          !identical(buffer, _catalog) ||
-          transport != _transportCommandGeneration ||
-          !_isCurrentPlayRequest(request) ||
-          buffer.editing != null ||
-          _hasRadioRequests ||
-          !identical(page, recommendations) ||
-          revision != page.revision ||
-          !buffer.canSkip ||
-          page.failed) {
-        return;
-      }
-    } on TimeoutException {
-      return;
-    } finally {
-      if (buffer.pendingNext == next) buffer.pendingNext = null;
-    }
-    return _advanceCatalog(buffer);
+    final ids = _radioIds;
+    return page.rows?.any((pick) => _eligibleRank(page, pick, ids)) == true;
   }
 
   Future<void> _advanceCatalog(_CatalogBuffer buffer, {Object? end}) async {
@@ -339,6 +317,12 @@ extension _CatalogListening on PlaybackState {
     }
     final loan = _mixPreview;
     if (loan == null || !loan.ownsIncumbent(_queueController)) return;
+    // Next has no EOF receipt. Keep the current decoder and the original
+    // loan until the shared rank walk admits a playable successor.
+    if (end == null && !_hasRadioRequests) {
+      if (!buffer.canSkip || buffer.pendingNext != null) return;
+      return _continueRecommendations(null, outgoing: buffer);
+    }
     final page = buffer.page!;
     final revision = page.revision;
     final transfer = end == null
@@ -368,24 +352,108 @@ extension _CatalogListening on PlaybackState {
     if (restored != null) await _continueRecommendations(restored);
   }
 
+  /// Publish the ordinary handback before advancing, but keep the copy alive
+  /// until Load succeeds. Only the same parked receipt may roll back a refusal.
+  Future<void> _returnToRank(_MixPreviewLoan loan, MediaItem item,
+      RecommendationPage page, OwnedPick pick, MediaItem source) async {
+    final transfer = _queueController.captureRadioSkip(item, loan.queue);
+    if (transfer == null) return;
+    final active = _catalog!;
+    final revision = page.revision;
+    final context = _playbackContext;
+    final resume = _queueController.engine.isPlaying;
+    final rollback = (
+      session: _queueController.session,
+      position: _queueController.livePosition
+    );
+    late final bool Function() selected;
+    final implicitLibrary = _implicitLibrary;
+    Future<void> advance() async {
+      bool current() =>
+          selected() &&
+          identical(_catalog, active) &&
+          !active.exhausted &&
+          loan.queue.signedSourcesCurrent &&
+          identical(page, recommendations) &&
+          revision == page.revision;
+      if (!current() || _mixPreview != null) return;
+      final event = transfer();
+      if (event == null) return;
+      bool parked() =>
+          current() && _queueController.isCurrentDiscoveryExhaustion(event);
+      _queueController.beginContinuation(event, radio: true);
+      try {
+        await _queueController.continueExhaustedQueue(
+            event, [markOrigin(source, queueOriginContinuation)],
+            implicitLibrary: implicitLibrary,
+            radio: true,
+            candidateCurrent: parked,
+            stillCurrent: () => current() && !page.hidden(pick.track.id));
+        if (currentItem?.id == source.id && revision == page.revision) {
+          page.consume(pick);
+        }
+      } on CandidateLoadFailure {
+        if (parked()) page.consume(pick);
+      } finally {
+        if (parked()) {
+          final restored = await _queueController.installCatalogSong(item,
+              rollback: rollback, guard: parked, onInstall: (incarnation) {
+            loan.installedIncarnation = incarnation;
+            _mixPreview = loan;
+            _playbackContext = context;
+          });
+          if (restored && resume) {
+            await _queueController.play(
+                guard: () => current() && loan.ownsIncumbent(_queueController));
+          }
+        }
+        _finishDiscovery(event);
+      }
+    }
+
+    final result = _returnCatalog(keepAudition: false, beforeRelease: advance);
+    selected = _selectAfterCatalogReturn();
+    await result;
+  }
+
   /// Stage only the next eligible rank. Manual and explicit rows therefore
   /// always precede radio, even when the listening queue is shuffled.
-  Future<void> _continueRecommendations(Object event,
-      {bool resumeIfEmpty = false}) async {
+  Future<void> _continueRecommendations(Object? event,
+      {bool resumeIfEmpty = false, _CatalogBuffer? outgoing}) async {
     final page = recommendations;
     final item = currentItem;
-    final owner = _radioOwner(item);
+    final owner = outgoing?.queueOwner ?? _radioOwner(item);
+    final loan = _mixPreview;
+    final resumeStream = outgoing != null && _queueController.engine.isPlaying;
     final scope = _signedAudioUrlService.captureRequestScope();
     final libraryOnly = page?.sources == RadioSources.library;
-    bool eligible() => libraryOnly
-        ? _queueController.isCurrentRadioExhaustion(event)
-        : _queueController.isCurrentDiscoveryExhaustion(event);
+    bool eligible() {
+      if (event != null) {
+        return libraryOnly
+            ? _queueController.isCurrentRadioExhaustion(event)
+            : _queueController.isCurrentDiscoveryExhaustion(event);
+      }
+      return outgoing != null &&
+          identical(outgoing, _catalog) &&
+          outgoing.mixed &&
+          !outgoing.exhausted &&
+          outgoing.editing == null &&
+          outgoing.returning == null &&
+          outgoing.replacement == null &&
+          !_hasRadioRequests &&
+          loan != null &&
+          identical(loan, _mixPreview) &&
+          loan.ownsIncumbent(_queueController) &&
+          loan.queue.signedSourcesCurrent &&
+          _queueController.captureRadioSkip(item, loan.queue) != null;
+    }
+
     if (page == null ||
         item == null ||
         owner == null ||
         scope == null ||
         !page.api.client.acceptsAuthSession(scope) ||
-        _mixPreview != null ||
+        (outgoing == null && loan != null) ||
         _isResolvingSignedUrl ||
         _resolvingQueueEdits != 0 ||
         !eligible()) {
@@ -394,6 +462,7 @@ extension _CatalogListening on PlaybackState {
     final origin = page.playbackOrigin;
     var revision = page.revision;
     final attempt = _continuationAttempt = Object();
+    outgoing?.pendingNext = attempt;
     final account = _accountGeneration;
     var request = _playRequestGeneration;
     var command = _transportCommandGeneration;
@@ -401,7 +470,16 @@ extension _CatalogListening on PlaybackState {
     var budget = _continuationTimeout;
     Duration remaining() => budget - elapsed.elapsed;
     Future<bool> open(_CatalogBuffer buffer, bool Function() current) {
-      final opening = _listen(buffer, current: current, exhaustion: event);
+      final opening = _listen(buffer,
+          current: current, exhaustion: event, mixedNext: outgoing != null);
+      // Capture only the command claimed synchronously by this Load. On a
+      // timeout we must still own the parked cue, never a later Pause or Stop.
+      if (identical(_openingCatalog, buffer) &&
+          _playRequestGeneration == request + 1 &&
+          _transportCommandGeneration == command + 1) {
+        request = _playRequestGeneration;
+        command = _transportCommandGeneration;
+      }
       Never expire() {
         if (identical(_openingCatalog, buffer)) _cancelCatalogRequest();
         throw TimeoutException('Radio continuation expired', budget);
@@ -429,7 +507,9 @@ extension _CatalogListening on PlaybackState {
         (page.sources == RadioSources.catalog || page.revision == revision) &&
         identical(attempt, _continuationAttempt) &&
         _resolvingQueueEdits == 0 &&
-        _queueController.isCurrentExhaustion(event);
+        (event != null
+            ? _queueController.isCurrentExhaustion(event)
+            : outgoing?.pendingNext == attempt);
     bool valid() =>
         active() &&
         identical(item, currentItem) &&
@@ -441,7 +521,7 @@ extension _CatalogListening on PlaybackState {
         request == _playRequestGeneration &&
         command == _transportCommandGeneration;
     bool owned() => valid() && commandsCurrent();
-    _queueController.beginContinuation(event, radio: true);
+    if (event != null) _queueController.beginContinuation(event, radio: true);
     try {
       if (await _accountIdProvider?.call() != owner || !owned()) return;
       // Claim the station before the first read so Exit can cancel it.
@@ -471,26 +551,20 @@ extension _CatalogListening on PlaybackState {
             return;
           }
         }
-        if (libraryOnly && canSkipNext) {
+        if (event != null && libraryOnly && canSkipNext) {
           await _queueController.continueExhaustedQueue(event, const [],
               radio: true, stillCurrent: () => active() && commandsCurrent());
           return;
         }
         if (page.depleted || (page.rows == null && !page.failed)) continue;
         final pick = page.rows?.firstOrNull;
-        if (pick == null) {
-          // Only a deliberate early Next parked a sounding occurrence. Resume
-          // through ordinary source renewal, never replay a natural EOF or a
-          // queue returned by an audition.
-          if (resumeIfEmpty && owned()) await play();
-          return;
+        if (pick == null) return;
+        if (!_eligibleRank(page, pick, ids)) {
+          page.consume(pick);
+          continue;
         }
         switch (pick) {
           case OwnedPick(:final track):
-            if (ids.contains(track.id) || page.hidden(track.id)) {
-              page.consume(pick);
-              continue;
-            }
             final payload = buildPlaybackPayload(
                 id: track.id,
                 title: track.title,
@@ -526,6 +600,10 @@ extension _CatalogListening on PlaybackState {
               page.consume(pick);
               continue;
             }
+            if (event == null) {
+              await _returnToRank(loan!, item, page, pick, resolved.single);
+              return;
+            }
             try {
               await _queueController.continueExhaustedQueue(
                   event, [markOrigin(resolved.single, queueOriginContinuation)],
@@ -546,37 +624,44 @@ extension _CatalogListening on PlaybackState {
             return;
           case StreamPick(:final recording):
             if (libraryOnly) return;
-            if (page.dismissed(recording.mbid) || !page.api.allows(recording)) {
-              page.consume(pick);
-              continue;
-            }
             final buffer = _CatalogBuffer(page.api,
                 direct: recording, queueOwner: owner, page: page);
+            final prior = request;
             final accepted = await open(
                 buffer, () => valid() && !page.dismissed(recording.mbid));
             if (accepted || identical(_catalog, buffer)) {
               if (revision == page.revision) page.consume(pick);
               return;
             }
-            if (!valid() ||
-                _playRequestGeneration != request + 1 ||
-                _transportCommandGeneration != command + 1) {
-              return;
-            }
+            if (request == prior || !owned()) return;
             page.consume(pick);
-            request = _playRequestGeneration;
-            command = _transportCommandGeneration;
         }
       }
     } catch (_) {
       /* An unavailable page cannot change listening mode. */
     } finally {
+      // A parked Next owns the pause until a successor or another command
+      // takes over, including timeout and exhaustion of the page budget.
+      if ((resumeIfEmpty || resumeStream) &&
+          !_queueController.engine.isPlaying &&
+          owned()) {
+        try {
+          if (await _accountIdProvider?.call() == owner && owned()) {
+            await play();
+          }
+        } catch (_) {
+          // Ordinary Play owns renewal and any refusal feedback.
+        }
+      }
+      if (outgoing?.pendingNext == attempt) outgoing!.pendingNext = null;
       if (identical(attempt, _continuationAttempt)) {
         _continuationAttempt = null;
-        if (libraryOnly) {
-          _queueController.finishContinuation(event);
-        } else {
-          _finishDiscovery(event);
+        if (event != null) {
+          if (libraryOnly) {
+            _queueController.finishContinuation(event);
+          } else {
+            _finishDiscovery(event);
+          }
         }
       }
     }
@@ -593,6 +678,7 @@ extension _CatalogListening on PlaybackState {
   Future<bool> _listen(_CatalogBuffer buffer,
       {required bool Function() current,
       bool advancing = false,
+      bool mixedNext = false,
       Object? exhaustion}) async {
     final api = buffer.api;
     final queueOwner = advancing ? null : buffer.queueOwner;
@@ -623,7 +709,7 @@ extension _CatalogListening on PlaybackState {
       return false;
     }
     if (exhaustion == null) {
-      _cancelContinuation();
+      if (!mixedNext) _cancelContinuation();
     } else {
       if (!_queueController.isCurrentDiscoveryExhaustion(exhaustion)) {
         return false;
@@ -634,7 +720,7 @@ extension _CatalogListening on PlaybackState {
       await leaveCatalog();
       return false;
     }
-    if (!advancing) _catalog?.clear();
+    if (!advancing && !mixedNext) _catalog?.clear();
     final intent = _catalogIntent = _CatalogIntent(buffer);
     final account = _accountGeneration;
     final generation = ++_playRequestGeneration;

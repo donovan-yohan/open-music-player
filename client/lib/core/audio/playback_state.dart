@@ -1694,17 +1694,17 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   }
 
   // The preference and its account source can arrive in either order. Only
-  // an explicit opt-in can renew a still-playing loan, never an old EOF.
-  bool get _mixedPlaying =>
+  // an explicit opt-in can renew an active or paused loan, never an old EOF.
+  bool get _mixedActive =>
       _catalog?.mixed == true &&
       _catalog?.returning == null &&
       _catalogIntent == null &&
       _accountRetirement == null &&
       _mixPreview?.ownsIncumbent(_queueController) == true &&
-      _queueController.catalogRadioPlaying;
+      _queueController.catalogRadioActive;
 
   void _enableActiveStream() {
-    if (!_mixedPlaying) return;
+    if (!_mixedActive) return;
     final buffer = _catalog!;
     if (_discoveryRadioSource == null) {
       buffer.awaitingOptInSource = true;
@@ -1744,7 +1744,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     if (_mixPreview != null &&
         (_catalog?.page?.depleted != true ||
             _catalog!.exhausted ||
-            !_mixedPlaying)) {
+            !_queueController.engine.isPlaying ||
+            !_mixedActive)) {
       return;
     }
     final page = recommendations;
@@ -1788,7 +1789,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     if (_catalog == null) {
       // Retire even a deferred Library end, not the listener's selection.
       _cancelContinuation(keepAudition: true);
-    } else if (_catalogIntent?.automatic == true) {
+    } else if (_catalogIntent?.automatic == true || _returningToRank) {
       // A seek can supersede the return, but not restore the opt-in.
       _catalog!.exhausted = true;
       unawaited(leaveCatalog().catchError((Object _) {}));
@@ -1846,6 +1847,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       _cancelCatalogRequest();
     }
     _continuationAttempt = null;
+    _catalog?.pendingNext = null;
     _queueController.cancelContinuation();
   }
 
@@ -1861,7 +1863,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<void> _handleQueueExhausted(Object event) async {
     final intent = _catalogIntent;
     if (intent != null) {
-      if (!intent.automatic && _queueController.isCurrentExhaustion(event)) {
+      if ((!intent.automatic || _catalog?.pendingNext != null) &&
+          _queueController.isCurrentExhaustion(event)) {
         intent.deferredEnd = event;
       }
       return;
@@ -1965,15 +1968,19 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     return _returnCatalog(keepAudition: false);
   }
 
-  Future<void> _returnCatalog({required bool keepAudition}) {
+  Future<void> _returnCatalog(
+      {required bool keepAudition, Future<void> Function()? beforeRelease}) {
     final active = _catalog;
     if (active == null) return Future.value();
     final audio = catalogAudioForItem(currentItem);
     active.clear();
     // Retain the account listener until the controller actually returns (or
     // discards) this loan. A superseding queue has its own release path.
-    return active.returning ??=
-        _returnBorrowedQueue(keepAudition: keepAudition).whenComplete(() {
+    final returning = active.returning;
+    if (returning != null) return returning;
+    var result = _returnBorrowedQueue(keepAudition: keepAudition);
+    if (beforeRelease != null) result = result.then((_) => beforeRelease());
+    return active.returning = result.whenComplete(() {
       active.returning = null;
       if (identical(_catalog, active) && _mixPreview == null) {
         audio?.release();
@@ -3581,7 +3588,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<void> skipToNext() async {
     final buffer = _catalog;
     if (buffer != null) {
-      if (_catalogIntent?.installed != false) await _skipCatalog(buffer);
+      if (_catalogIntent?.installed != false) await _advanceCatalog(buffer);
       return;
     }
     // A second headset Next can arrive after Pause but before the new row

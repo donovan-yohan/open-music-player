@@ -246,23 +246,25 @@ class QueueTimelineController {
 
   bool get ordinaryRadioPlaying => !_isMixPreviewQueue && _radioPlaying;
 
-  bool get catalogRadioPlaying =>
+  bool get catalogRadioActive =>
       _isMixPreviewQueue &&
       _engine.positionMs < _engine.durationMs &&
       _currentClip()?.catalogAudio?.available == true &&
-      _radioPlaying;
+      (_engine.isPlaying
+          ? _radioPlaying
+          : _radioSession && _processingState == ProcessingState.ready);
+
+  bool get _radioSession =>
+      !_disposed &&
+      _loopMode == LoopMode.off &&
+      _session.continuationAllowed &&
+      !_session.hasExplicitPlacements &&
+      _signedStaging == null &&
+      !_engine.hasSignedQueueLease &&
+      !_engine.usesNativeBackend;
 
   bool get _radioPlaying {
-    if (_disposed ||
-        !_engine.isPlaying ||
-        _loopMode != LoopMode.off ||
-        !_session.continuationAllowed ||
-        _session.hasExplicitPlacements ||
-        _signedStaging != null ||
-        _engine.hasSignedQueueLease ||
-        _engine.usesNativeBackend) {
-      return false;
-    }
+    if (!_radioSession || !_engine.isPlaying) return false;
     final clip = _currentClip();
     return clip != null && _engine.pool.startedForAdvance(clip);
   }
@@ -1193,6 +1195,7 @@ class QueueTimelineController {
     MediaItem item, {
     required bool Function() guard,
     required void Function(int incarnation) onInstall,
+    ({MixSession session, Duration position})? rollback,
   }) {
     bool current() =>
         guard() &&
@@ -1202,6 +1205,8 @@ class QueueTimelineController {
         !_engine.isPlaying;
     return _enqueueCommand(
         () => _setQueue([item],
+            session: rollback?.session,
+            initialPosition: rollback?.position ?? Duration.zero,
             isMixPreview: true,
             measuredHandback: true,
             renewalCanLoad: current,
