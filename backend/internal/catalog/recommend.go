@@ -41,16 +41,18 @@ func (in Recommendation) Valid() bool {
 
 type Seed struct {
 	Record
-	Position  int // original zero-based position, before filtering unlinked tracks
-	BPM       float64
-	Camelot   string
-	Neighbors []string
+	Position    int // original zero-based position, before filtering unlinked tracks
+	BPM         float64
+	Camelot     string
+	Neighbors   []string
+	FromLibrary bool // personal seed backed by current Library evidence
 }
 
 type Suggestion struct {
 	Hit
-	Harmonic   bool
-	Preference int // Personal tie-break; never qualifies a recording on its own.
+	Harmonic     bool
+	Preference   int // Personal tie-break; never qualifies a recording on its own.
+	LibraryMatch bool
 }
 
 func intersects(a, b []string) bool {
@@ -73,6 +75,7 @@ type rankedSuggestion struct {
 	entry                                             Entry
 	strongest, coverage, weight, affinity, preference int
 	artist                                            string
+	libraryMatch                                      bool
 }
 
 // Connection describes a verified recording relationship. Personal taste,
@@ -102,7 +105,7 @@ func rankSuggestions(seeds []Seed, hits []Suggestion) []rankedSuggestion {
 	var ranked []rankedSuggestion
 	for _, hit := range hits {
 		row := hit.Record
-		c := rankedSuggestion{entry: hit.Entry, weight: row.Weight, preference: hit.Preference}
+		c := rankedSuggestion{entry: hit.Entry, weight: row.Weight, preference: hit.Preference, libraryMatch: hit.LibraryMatch}
 		if len(row.ArtistMBIDs) > 0 {
 			c.artist = row.ArtistMBIDs[0]
 		}
@@ -111,6 +114,7 @@ func rankSuggestions(seeds []Seed, hits []Suggestion) []rankedSuggestion {
 			if rank == 0 {
 				continue
 			}
+			c.libraryMatch = c.libraryMatch || s.FromLibrary
 			if affinity > 0 && (c.affinity == 0 || affinity < c.affinity) {
 				c.affinity = affinity
 			}
@@ -132,6 +136,12 @@ func rankSuggestions(seeds []Seed, hits []Suggestion) []rankedSuggestion {
 		}
 	}
 	slices.SortFunc(ranked, func(a, b rankedSuggestion) int {
+		if a.libraryMatch != b.libraryMatch {
+			if a.libraryMatch {
+				return -1
+			}
+			return 1
+		}
 		return cmp.Or(cmp.Compare(b.coverage, a.coverage), cmp.Compare(b.strongest, a.strongest),
 			cmp.Compare(a.affinity, b.affinity), cmp.Compare(b.preference, a.preference),
 			cmp.Compare(b.weight, a.weight), strings.Compare(a.entry.MBID, b.entry.MBID))

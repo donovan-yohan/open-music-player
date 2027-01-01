@@ -44,6 +44,37 @@ func TestRankUsesPositiveEvidenceAndRecentSeedOrder(t *testing.T) {
 	}
 }
 
+func TestContextArtistCredit(t *testing.T) {
+	a, b := uuid.New(), uuid.New()
+	duet := Features{Artist: "Shared"}
+	duet.AddRecordingArtists([]string{b.String(), a.String()})
+	other := Features{Artist: "Alias"}
+	other.AddRecordingArtists([]string{uuid.NewString(), a.String()})
+	for _, tc := range []struct {
+		left, right Features
+		want        bool
+	}{
+		{duet, other, true},
+		{duet, Features{VerifiedArtistID: b}, true},
+		{duet, Features{Artist: "Shared", VerifiedArtistID: uuid.New()}, false},
+		{Features{Artist: "Café group"}, Features{Artist: "CAFE\u0301 \u00a0Group", VerifiedArtistID: a}, true},
+		{Features{Artist: "Café group", VerifiedArtistID: b}, Features{Artist: "CAFE\u0301 \u00a0Group", VerifiedArtistID: a}, false},
+		{Features{Artist: "Unknown Artist", VerifiedArtistID: a}, Features{Artist: "Alias", VerifiedArtistID: a}, true},
+		{Features{Artist: "Unknown\u00a0 Artist"}, Features{Artist: "UNKNOWN\u00a0 ARTIST"}, false},
+		{Features{Artist: "Various   Artists"}, Features{Artist: "Various Artists", VerifiedArtistID: a}, false},
+		{Features{Artist: "Cafe group"}, Features{Artist: "Café group"}, false},
+	} {
+		for range 2 {
+			candidate := tc.left
+			candidate.ConsiderPlaylist([]PlaylistGroup{{Features: tc.right, Songs: 1}})
+			if sameArtist(tc.left, tc.right) != tc.want || (candidate.artistSongs > 0) != tc.want {
+				t.Errorf("artist match for %q and %q: want %t", tc.left.Artist, tc.right.Artist, tc.want)
+			}
+			tc.left, tc.right = tc.right, tc.left
+		}
+	}
+}
+
 func TestRankRejectsFalseArtistAndInvalidAnalysisEvidence(t *testing.T) {
 	a, b := uuid.New(), uuid.New()
 	for _, c := range []struct {

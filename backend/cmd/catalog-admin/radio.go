@@ -42,15 +42,11 @@ func (r *radioCommand) flags(op string, f *flag.FlagSet) {
 func (r radioCommand) run(ctx context.Context, d *db.DB, op string, env func(string) string, in io.Reader, out *json.Encoder) error {
 	switch op {
 	case "radio-status":
-		var status []byte
-		err := d.QueryRowContext(ctx, `SELECT json_build_object('origins',(SELECT coalesce(json_agg(json_build_object('id',id,'provider',provider,'expires',expires_at) ORDER BY provider),'[]') FROM radio_origins WHERE enabled AND expires_at>now()),
-   'queued',count(*) FILTER (WHERE priority>0),'coolingOff',count(*) FILTER(WHERE retry_at>now()),
-   'retained',count(g.track_id),'cachedBytes',coalesce(sum(g.file_size_bytes) FILTER(WHERE g.track_id IS NULL),0))
-   FROM radio_media m LEFT JOIN catalog_grants g USING(source_id)`).Scan(&status)
+		status, err := d.RadioStatus(ctx)
 		if err != nil {
 			return errors.New("cannot read radio status; verify server migration")
 		}
-		return out.Encode(json.RawMessage(status))
+		return out.Encode(status)
 	case "radio-connect":
 		expires, err := time.Parse(time.RFC3339, r.expiry)
 		if err != nil || !r.save {

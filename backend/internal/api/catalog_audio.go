@@ -89,7 +89,11 @@ func (h *CatalogHandlers) save(w http.ResponseWriter, r *http.Request, user uuid
 			return nil, err
 		}
 	}
-	return h.Repository.Save(r.Context(), user, mbid, in, grant)
+	receipt, err := h.Repository.Save(r.Context(), user, mbid, in, grant)
+	if err == nil && in.SourceID != "" && h.AnalyzeKeptSong != nil {
+		h.AnalyzeKeptSong(receipt.TrackID, grant)
+	}
+	return receipt, err
 }
 
 // Only bound object reads occupy transfer slots. A Keep waiting on a database

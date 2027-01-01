@@ -50,9 +50,9 @@ The daily store uses a separate `taste-musicbrainz-v1` source per account. A dur
 
 ## One listening profile
 
-For local ranking, SoundQ combines the reviewed imports with the account's most recent 512 play events and 256 favorites. Only currently accessible Library tracks with usable credits, duration and storage information contribute. A favorite or play can introduce an artist. Repeated skips reduce the local signal without adding an artist, deleting an import or treating one skip as a dislike.
+The listener’s current Library is the primary source for local ranking. SoundQ reads the latest 512 saves by membership time, 512 play events and 256 favorites in separate windows. An unplayed save counts less than a play. A play or favorite can bring in a song outside the save window. Only currently accessible Library tracks with usable credits, duration and storage information contribute local evidence. Skips alone do not seed a song, even if saved. Repeated skips dampen positive listening evidence without erasing a reviewed preference.
 
-For you, Release radar, playlist starters and [contextual radio](radio-api.md) all read this profile. The combined result is never written back to the imports or sent to an artist matcher. Only the reviewed imports supply samples for matching. Withdrawing one service leaves the other and genuine listening intact.
+Reviewed YouTube Music and Spotify imports supplement this profile for For you, Release radar and [contextual radio](radio-api.md). Bounded artist lookups start with a Library artist and alternate with import-only artists while both are available. For a shared credit, the strongest Library title represents the artist even if an imported title has a higher weight. Only reviewed imports supply samples for optional online matching. The combined profile is never sent to a matcher or written back to the imports. Removing one service leaves the other, saves and genuine listening intact.
 
 ## Reading picks
 
@@ -70,7 +70,7 @@ For you, Release radar, playlist starters and [contextual radio](radio-api.md) a
 
 Each shelf has at most 20 distinct [catalog entries](../../docs/catalog.md). The two shelves do not overlap. Release radar needs a complete first-release day from today or the previous 89 calendar days in the server's location. It orders days newest first before applying the cap. Older, partial or unknown dates can appear under For you. Future dates are excluded. Imported artist/title pairs, known Library recordings, negative recording feedback and blocked artists are filtered. The account's current feedback and membership apply even to a cached online snapshot. These picks do not assert that a listener has never heard a recording.
 
-For you takes the best remaining song from each artist before repeating an artist. An artist's strongest song sets its weight, plus a quarter of its other weights capped at 35 extra points.
+For you takes the best remaining song from each artist before repeating an artist. Library-backed matches lead import-only matches within each artist pass and within each Release radar day. An artist's strongest song sets its weight, plus a quarter of its other weights capped at 35 extra points.
 
 With a published catalog, SoundQ looks up one representative song per credit for up to 32 artists. If an edition is ambiguous but the artist is clear, the server can use that artist alone. It skips conflicting artists. The server expands eligible seeds through the existing catalog relationships and ranks a shortlist of at most 512 recordings. Only a published catalog can supply authorized copy actions.
 
@@ -86,7 +86,7 @@ The same preference index can suggest a first track for an empty private playlis
 
 Android and Flutter clients that support `context-radio-v3` request the same [playlist recommendations](radio-api.md#context-requests) for empty and populated private playlists. The server uses the listening profile when there are no playlist tracks to match.
 
-Older clients can still request `GET /starters` without a body or query parameters. This read does not require a catalog, online matching, a playlist ID or previous plays. It returns up to ten owned songs, for example:
+Older clients can still request `GET /starters` without a body or query parameters. This route deliberately uses `ActiveIndex`: reviewed imports, plays and favorites, without passive saves. A save alone cannot nominate a legacy starter. This read does not require a catalog, online matching, a playlist ID or previous plays. It returns up to ten owned songs, for example:
 
 ```json
 {"tracks":[{"id":12,"title":"Saved Harbor","artist":"Ária"}]}

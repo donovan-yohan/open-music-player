@@ -377,6 +377,18 @@ func (db *DB) Migrate() error {
 		)
 	);
 
+	-- Track commit precedes Library attachment and job completion. Direct
+	-- queue jobs need not have a download_jobs row. This is a replay fence,
+	-- not a playback grant or a second job lifecycle.
+	CREATE TABLE IF NOT EXISTS download_import_receipts (
+		job_id UUID PRIMARY KEY,
+		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		track_id BIGINT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+		binding BYTEA NOT NULL CHECK (octet_length(binding) = 32)
+	);
+	CREATE INDEX IF NOT EXISTS idx_download_import_user ON download_import_receipts(user_id);
+	CREATE INDEX IF NOT EXISTS idx_download_import_track ON download_import_receipts(track_id);
+
 	CREATE TABLE IF NOT EXISTS download_jobs (
 		id UUID PRIMARY KEY,
 		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1537,6 +1549,34 @@ func (db *DB) Migrate() error {
 		FOREIGN KEY(kind,recording_id) REFERENCES catalog_entries(kind,mbid) ON DELETE CASCADE
 	);
 
+	-- A provider upload, not a title, account or recording guess, owns one
+	-- create-only download attempt. An empty receipt is a bounded claim. The
+	-- same immutable key fences completion, later adoption and retirement.
+	CREATE TABLE IF NOT EXISTS song_downloads (
+		storage_key TEXT PRIMARY KEY CHECK (storage_key ~ '^download-source/v1/[0-9a-f-]{36}[.]mp3$'),
+		upload_id UUID UNIQUE,
+		hold_until TIMESTAMPTZ NOT NULL,
+		source_file_hash TEXT CHECK (source_file_hash ~ '^sha256:[0-9a-f]{64}$'),
+		file_size_bytes BIGINT CHECK (file_size_bytes BETWEEN 1 AND 10000000),
+		sample_rate INTEGER CHECK (sample_rate IN (44100,48000)),
+		frames INTEGER CHECK (frames BETWEEN 1 AND 600*sample_rate),
+		bitrate_kbps INTEGER CHECK (bitrate_kbps>0),
+		recording_id UUID,
+		put_pending BOOLEAN NOT NULL DEFAULT FALSE,
+		CHECK (NOT put_pending OR file_size_bytes IS NOT NULL),
+		CHECK (source_file_hash IS NULL OR (file_size_bytes IS NOT NULL AND NOT put_pending)),
+		CHECK (num_nonnulls(source_file_hash,sample_rate,frames,bitrate_kbps) IN (0,4))
+	);
+	-- Existing downloads lack checked transfer evidence. Never backfill it
+	-- from display metadata or a later listener's job.
+	ALTER TABLE song_downloads
+		ADD COLUMN IF NOT EXISTS lyric_stream_ms INTEGER CHECK (lyric_stream_ms BETWEEN 1000 AND 3600000),
+		ADD COLUMN IF NOT EXISTS lyric_proof_hash TEXT CHECK (
+			(lyric_proof_hash IS NULL AND lyric_stream_ms IS NULL) OR
+			(lyric_proof_hash IS NOT NULL AND lyric_proof_hash ~ '^[0-9a-f]{64}$'
+			 AND lyric_stream_ms IS NOT NULL AND source_file_hash IS NOT NULL));
+	CREATE INDEX IF NOT EXISTS idx_song_downloads_expiry ON song_downloads(hold_until);
+
 	-- Operator-provisioned objects are independent of tracks. Only an explicit
 	-- Save binds one to a shared track. Withdrawal retires the grant, not the
 	-- retained asset receipt or any saved music.
@@ -1544,7 +1584,7 @@ func (db *DB) Migrate() error {
 		source_id UUID PRIMARY KEY,
 		recording_id UUID NOT NULL,
 		track_id BIGINT UNIQUE REFERENCES tracks(id) ON DELETE RESTRICT,
-		storage_key TEXT UNIQUE NOT NULL CHECK (storage_key ~ '^catalog-audio/v1/[0-9a-f-]{36}[.]mp3$'),
+		storage_key TEXT NOT NULL,
 		source_file_hash TEXT NOT NULL CHECK (source_file_hash ~ '^sha256:[0-9a-f]{64}$'),
 		file_size_bytes BIGINT NOT NULL CHECK (file_size_bytes BETWEEN 1 AND 10000000),
 		sample_rate INTEGER NOT NULL CHECK (sample_rate IN (44100,48000)),
@@ -1556,6 +1596,18 @@ func (db *DB) Migrate() error {
 		ready_at TIMESTAMPTZ,
 		revoked_at TIMESTAMPTZ
 	);
+	-- An approved network recording can reference the download processor's
+	-- exact master. A disconnected, retained receipt stays revoked; only a
+	-- fresh approval can bind the same file to a new presentation.
+	DO $$ BEGIN
+		IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='catalog_grants'::regclass AND conname='catalog_grants_audio_key') THEN
+			ALTER TABLE catalog_grants DROP CONSTRAINT IF EXISTS catalog_grants_storage_key_check,
+				DROP CONSTRAINT IF EXISTS catalog_grants_storage_key_key,
+				ADD CONSTRAINT catalog_grants_audio_key CHECK (storage_key ~ '^(catalog-audio|download-source)/v1/[0-9a-f-]{36}[.]mp3$');
+		END IF;
+	END $$;
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_catalog_grants_live_key ON catalog_grants(storage_key)
+		WHERE revoked_at IS NULL OR storage_key LIKE 'catalog-audio/%';
 	CREATE INDEX IF NOT EXISTS idx_catalog_grants_recording ON catalog_grants (recording_id);
 
 	-- A household has one procurement queue, off until an operator connects

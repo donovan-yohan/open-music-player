@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/openmusicplayer/backend/internal/catalog"
 	"github.com/openmusicplayer/backend/internal/romaji"
 	"github.com/openmusicplayer/backend/internal/textfold"
 )
@@ -71,6 +72,10 @@ type Track struct {
 	AnalysisUpdatedAt   sql.NullTime
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
+
+	sharedDownload bool // take the acquisition fence before creating this track
+	pendingImport  *catalog.Download
+	importJob      *downloadImport
 }
 
 type Artist struct {
@@ -765,7 +770,7 @@ func getByIdentityHash(ctx context.Context, queryRower trackQueryRower, identity
 			   source_url, source_type, storage_key, file_size_bytes,
 			   codec, bitrate_kbps, sample_rate_hz, channels, content_type,
 			   metadata_json, metadata_status, metadata_confidence, metadata_provenance,
-			   cover_art_url, metadata_user_edited, created_at, updated_at
+			   cover_art_url, metadata_user_edited, created_at, updated_at, source_file_hash
 		FROM tracks
 		WHERE identity_hash = $1 AND private_owner_id IS NULL
 	`
@@ -778,7 +783,7 @@ func getByIdentityHash(ctx context.Context, queryRower trackQueryRower, identity
 		&t.SourceURL, &t.SourceType, &t.StorageKey, &t.FileSizeBytes,
 		&t.Codec, &t.BitrateKbps, &t.SampleRateHz, &t.Channels, &t.ContentType,
 		&metadataJSON, &t.MetadataStatus, &t.MetadataConfidence, &metadataProvenance,
-		&t.CoverArtURL, &t.MetadataUserEdited, &t.CreatedAt, &t.UpdatedAt,
+		&t.CoverArtURL, &t.MetadataUserEdited, &t.CreatedAt, &t.UpdatedAt, &t.StoredSourceSHA256,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -841,7 +846,27 @@ func (r *TrackRepository) CreateOrGet(ctx context.Context, track *Track) (*Track
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	legacyHashes := legacyIdentityHashes(track)
+	// Provider eligibility can change between attempts. Resolve the job
+	// before either a new shared binding or an unshared rendition lock.
+	if imp := track.importJob; imp != nil {
+		if original, err := imp.replay(ctx, tx); err != nil || original != nil {
+			return original, false, err
+		}
+	}
+	var legacyHashes []string
+	if track.sharedDownload {
+		if err := bindDownload(ctx, tx, track); err != nil {
+			return nil, false, err
+		}
+	} else if imp := track.importJob; imp != nil {
+		// No cache receipt: deduplicate only the same provider upload and
+		// exact rendition. A fresh transfer can legitimately use a new key.
+		track.IdentityHash = imp.renditionIdentity(track.StoredSourceSHA256)
+	} else {
+		// A metadata match cannot stand in for a verified upload, including
+		// through promotion of a pre-versioning identity.
+		legacyHashes = legacyIdentityHashes(track)
+	}
 	// Lock both the requested forward identity and every possible legacy
 	// identity in a stable order. Two distinct provider versions can otherwise
 	// both observe the same legacy row, then one UPDATE affects zero rows after
@@ -855,6 +880,12 @@ func (r *TrackRepository) CreateOrGet(ctx context.Context, track *Track) (*Track
 
 	existing, err := getByIdentityHash(ctx, tx, track.IdentityHash)
 	if err == nil {
+		if track.sharedDownload && (existing.StorageKey != track.StorageKey || existing.FileSizeBytes != track.FileSizeBytes || existing.StoredSourceSHA256 != track.StoredSourceSHA256) {
+			return nil, false, errors.New("shared upload does not match stored track")
+		}
+		if err := track.importJob.record(ctx, tx, existing); err != nil {
+			return nil, false, err
+		}
 		if err := tx.Commit(); err != nil {
 			return nil, false, err
 		}
@@ -922,11 +953,14 @@ func (r *TrackRepository) CreateOrGet(ctx context.Context, track *Track) (*Track
 	}
 
 	if err := createTrack(ctx, tx, track); err != nil {
-		if errors.Is(err, ErrDuplicateTrack) {
+		if !track.sharedDownload && track.importJob == nil && errors.Is(err, ErrDuplicateTrack) {
 			_ = tx.Rollback()
 			existing, getErr := r.GetByIdentityHash(ctx, track.IdentityHash)
 			return existing, false, getErr
 		}
+		return nil, false, err
+	}
+	if err := track.importJob.record(ctx, tx, track); err != nil {
 		return nil, false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1099,6 +1133,19 @@ func WithDownloadStorage(key, digest string, size int64) TrackOption {
 	return func(t *Track) {
 		WithStorage(key, size)(t)
 		t.StoredSourceSHA256 = digest
+	}
+}
+
+// WithSharedDownload marks a processor receipt, never an arbitrary upload.
+func WithSharedDownload() TrackOption {
+	return func(t *Track) { t.sharedDownload = true }
+}
+
+// WithPendingImport publishes a verified first write only with its durable track.
+func WithPendingImport(d catalog.Download) TrackOption {
+	return func(t *Track) {
+		t.sharedDownload = true
+		t.pendingImport = &d
 	}
 }
 

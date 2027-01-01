@@ -47,7 +47,7 @@ func (r *CatalogRepository) LibraryStarters(ctx context.Context, user uuid.UUID)
 		return nil, "", fmt.Errorf("query library starters: %w", err)
 	}
 	defer rows.Close()
-	index := p.Index()
+	index := p.ActiveIndex()
 	var candidates []radio.Candidate
 	for rows.Next() {
 		var c radio.Candidate
@@ -81,7 +81,7 @@ func (r *CatalogRepository) CurrentTaste(ctx context.Context, user uuid.UUID, re
 	}
 	// Local evidence can disappear during a storage probe without changing
 	// the import revision or removing the suggested track itself.
-	index := p.Index()
+	index := p.ActiveIndex()
 	for _, m := range matches {
 		c := m.Candidate
 		if index.Affinity(c.Artist, c.Title) != c.Features.Preference {
