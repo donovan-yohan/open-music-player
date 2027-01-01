@@ -47,6 +47,15 @@ func (w *radioWindow) offeredSeed(ctx context.Context, tx *sql.Tx, user uuid.UUI
 	return nil
 }
 
+// Apply the same listener and source checks before the local cutoff and
+// when hydrating the combined pool. Index-only proposals may lack media.
+const radioProposalEligible = `(m.retry_at IS NULL OR m.retry_at<=now())
+ AND NOT EXISTS(SELECT 1 FROM user_library l JOIN tracks t ON t.id=l.track_id WHERE l.user_id=$1 AND t.mb_recording_id=z.id)
+ AND NOT EXISTS(SELECT 1 FROM playlist_tracks pt JOIN tracks t ON t.id=pt.track_id WHERE pt.playlist_id=$3 AND t.mb_recording_id=z.id)
+ AND NOT EXISTS(SELECT 1 FROM catalog_source_rejections x WHERE x.user_id=$1 AND x.recording_id=z.id AND x.source_id IN (m.source_id,m.provider_source))
+ AND ((m.origin_id IS NULL AND EXISTS(SELECT 1 FROM radio_origins WHERE enabled AND expires_at>now() AND provider<>'local')) OR
+ EXISTS(SELECT 1 FROM radio_origins p JOIN catalog_grants g ON g.source_id=m.source_id WHERE p.id=m.origin_id AND p.enabled AND p.expires_at>now() AND g.ready_at IS NOT NULL AND g.revoked_at IS NULL AND g.expires_at>now()))`
+
 // Only immutable recording facts cross from discovery into the shared queue.
 // Exclude failed matches before ranking, so they cannot starve the next page.
 func (r *LibraryRepository) proposals(ctx context.Context, tx *sql.Tx, user uuid.UUID, w radioWindow, seeds []radio.Seed, existing []radio.Candidate) ([]radio.Candidate, error) {
@@ -67,9 +76,13 @@ func (r *LibraryRepository) proposals(ctx context.Context, tx *sql.Tx, user uuid
 		}
 	}
 	if len(artists) > 0 {
-		rows, err := tx.QueryContext(ctx, `SELECT m.record FROM radio_media m JOIN radio_origins p ON m.origin_id=p.id
-    WHERE p.provider='local' AND p.enabled AND p.expires_at>now() AND m.record->'artistMbids' ?| $1::text[]
-    ORDER BY m.recording_id LIMIT $2`, pq.Array(artists), radio.CandidateLimit)
+		rows, err := tx.QueryContext(ctx, `SELECT m.record FROM radio_media m JOIN radio_origins origin ON m.origin_id=origin.id
+    CROSS JOIN LATERAL (SELECT m.recording_id AS id) z
+    WHERE origin.provider='local' AND m.record->'artistMbids' ?| $2::text[]
+    AND NOT (m.record->'artistMbids' ?| $4::text[]) AND m.recording_id <> ALL($5::uuid[])
+    AND `+radioProposalEligible+`
+    ORDER BY m.recording_id LIMIT $6`, user, pq.Array(artists), w.request.Context().PlaylistID,
+			pq.Array(w.blocked), pq.Array(w.excluded), radio.CandidateLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -118,12 +131,7 @@ func (r *LibraryRepository) proposals(ctx context.Context, tx *sql.Tx, user uuid
  FROM unnest($2::uuid[]) WITH ORDINALITY z(id,pos)
  LEFT JOIN mb_acousticbrainz a ON a.recording_mbid=z.id
  LEFT JOIN radio_media m ON m.recording_id=z.id
- WHERE (m.retry_at IS NULL OR m.retry_at<=now())
- AND NOT EXISTS(SELECT 1 FROM user_library l JOIN tracks t ON t.id=l.track_id WHERE l.user_id=$1 AND t.mb_recording_id=z.id)
- AND NOT EXISTS(SELECT 1 FROM playlist_tracks pt JOIN tracks t ON t.id=pt.track_id WHERE pt.playlist_id=$3 AND t.mb_recording_id=z.id)
- AND NOT EXISTS(SELECT 1 FROM catalog_source_rejections x WHERE x.user_id=$1 AND x.recording_id=z.id AND x.source_id IN (m.source_id,m.provider_source))
- AND ((m.origin_id IS NULL AND EXISTS(SELECT 1 FROM radio_origins WHERE enabled AND expires_at>now() AND provider<>'local')) OR
- EXISTS(SELECT 1 FROM radio_origins p JOIN catalog_grants g ON g.source_id=m.source_id WHERE p.id=m.origin_id AND p.enabled AND p.expires_at>now() AND g.ready_at IS NOT NULL AND g.revoked_at IS NULL AND g.expires_at>now()))
+ WHERE `+radioProposalEligible+`
  ORDER BY z.pos`, user, pq.Array(ids), w.request.Context().PlaylistID)
 	if err != nil {
 		return nil, err
