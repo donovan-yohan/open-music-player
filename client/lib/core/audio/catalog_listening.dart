@@ -14,6 +14,25 @@ final class _CatalogIntent {
   Object? deferredEnd;
 }
 
+/// A manual winner or an installed rank retires the old EOF before Catalog
+/// releases the queue. Edits follow that queue, not the outgoing cue.
+final class _RadioHandback {
+  _RadioHandback(this.loan);
+  final _MixPreviewLoan loan;
+  late final bool Function() selected;
+  final cancelled = Completer<void>();
+  int? incarnation;
+  var decoder = Completer<void>();
+
+  bool owns(PlaybackState player) =>
+      !cancelled.isCompleted &&
+      loan.queue.signedSourcesCurrent &&
+      (incarnation == null
+          ? identical(player._mixPreview, loan)
+          : player._mixPreview == null &&
+              incarnation == player._queueController.queueIncarnation);
+}
+
 /// Metadata and a single future buffer, never a second queue or cursor. The
 /// audible copy is attached to the controller's accepted MediaItem only.
 final class _CatalogBuffer {
@@ -57,12 +76,7 @@ final class _CatalogBuffer {
   Future<void>? returning;
   // After handback the ordinary queue owns edits, even while Radio still
   // retains the outgoing copy for rollback of a refused decoder Load.
-  ({
-    _MixPreviewLoan loan,
-    Object event,
-    Future<void> decoderSettled,
-    Completer<void> cancelled
-  })? returnedRank;
+  _RadioHandback? returnedRank;
   Future<void>? editing;
   int? replacement;
 
@@ -245,23 +259,21 @@ extension _CatalogListening on PlaybackState {
     final loan = returned?.loan ?? _mixPreview;
     if (loan == null) return Future.value(0);
     final item = currentItem;
-    Iterable<String> ids() =>
-        returned == null ? loan.queue.trackIds : queue.map((row) => row.id);
+    Iterable<String> ids() => returned?.incarnation == null
+        ? loan.queue.trackIds
+        : queue.map((row) => row.id);
     // Pause and Play retire transport commands, not an edit of the same
     // installed occurrence. A different loan, account or copy still wins.
     bool current() =>
         _isCurrentAccount(loan.accountGeneration) &&
         identical(buffer, _catalog) &&
-        identical(item, currentItem) &&
         (returned == null
-            ? identical(loan, _mixPreview) &&
+            ? identical(item, currentItem) &&
+                identical(loan, _mixPreview) &&
                 loan.ownsIncumbent(_queueController) &&
                 buffer.returning == null
-            : buffer.returnedRank == returned &&
-                !returned.cancelled.isCompleted &&
-                _mixPreview == null &&
-                loan.queue.signedSourcesCurrent &&
-                _queueController.isCurrentRadioExhaustion(returned.event)) &&
+            : identical(buffer.returnedRank, returned) &&
+                returned.owns(this)) &&
         buffer.replacement == null &&
         buffer.api.isCurrent &&
         _openingCatalog == null;
@@ -291,8 +303,8 @@ extension _CatalogListening on PlaybackState {
       // Signing may finish before the outgoing Load drains. Check ownership
       // on its far side, immediately before admitting the ordinary splice.
       if (returned != null) {
-        await returned.decoderSettled;
-        if (!current()) return 0;
+        await returned.decoder.future;
+        if (!current() || returned.incarnation == null) return 0;
       }
       final owner = await _accountIdProvider?.call();
       if (!current()) return 0;
@@ -405,20 +417,26 @@ extension _CatalogListening on PlaybackState {
         ? _queueController.captureRadioSkip(currentItem, loan.queue)
         : _queueController.captureRadioReturn(end, loan.queue);
     if (transfer == null) return;
+    if (loan.queue.hasRequests) {
+      final handback = _RadioHandback(loan);
+      return _returnCatalog(
+          keepAudition: false,
+          handback: handback,
+          beforeRelease: () async {
+            if (!handback.selected() || !identical(buffer, _catalog)) return;
+            final restored = transfer();
+            if (restored == null) return;
+            await _queueController.continueExhaustedQueue(restored, const [],
+                radio: true,
+                stillCurrent: () =>
+                    handback.selected() && loan.queue.signedSourcesCurrent);
+          });
+    }
     final result = leaveCatalog();
     // Pause, Stop and Exit can join the return without changing its transport.
     final selected = _selectAfterCatalogReturn();
     await result;
     if (!selected() || _catalog != null) return;
-    if (loan.queue.hasRequests) {
-      final restored = transfer();
-      if (restored != null) {
-        await _queueController.continueExhaustedQueue(restored, const [],
-            radio: true,
-            stillCurrent: () => selected() && loan.queue.signedSourcesCurrent);
-      }
-      return;
-    }
     if (buffer.exhausted ||
         !identical(page, recommendations) ||
         revision != page.revision) {
@@ -435,6 +453,7 @@ extension _CatalogListening on PlaybackState {
     final transfer = _queueController.captureRadioSkip(item, loan.queue);
     if (transfer == null) return;
     final active = _catalog!;
+    final handback = _RadioHandback(loan);
     final revision = page.revision;
     final context = _playbackContext;
     final resume = _queueController.engine.isPlaying;
@@ -442,11 +461,10 @@ extension _CatalogListening on PlaybackState {
       session: _queueController.session,
       position: _queueController.livePosition
     );
-    late final bool Function() selected;
     final implicitLibrary = _implicitLibrary;
     Future<void> advance() async {
       bool current() =>
-          selected() &&
+          handback.selected() &&
           identical(_catalog, active) &&
           !active.exhausted &&
           loan.queue.signedSourcesCurrent &&
@@ -457,14 +475,6 @@ extension _CatalogListening on PlaybackState {
       if (event == null) return;
       bool parked() =>
           current() && _queueController.isCurrentDiscoveryExhaustion(event);
-      final cancelled = Completer<void>();
-      final decoder = Completer<void>();
-      active.returnedRank = (
-        loan: loan,
-        event: event,
-        decoderSettled: decoder.future,
-        cancelled: cancelled
-      );
       _queueController.beginContinuation(event, radio: true);
       try {
         await _queueController.continueExhaustedQueue(
@@ -479,20 +489,23 @@ extension _CatalogListening on PlaybackState {
       } on CandidateLoadFailure {
         if (active.editing == null && parked()) page.consume(pick);
       } finally {
-        decoder.complete();
+        handback.decoder.complete();
         // Exit or a new selection must not wait for the old edit's signer.
+        final cancelled = handback.cancelled;
         while (!cancelled.isCompleted && active.editing != null) {
           await Future.any([active.editing!, cancelled.future]);
         }
-        active.returnedRank = null;
         // A splice retires the discovery receipt but keeps the original
         // Next. Pause cancels that command; Off only cancels Radio.
         if (_queueController.isCurrentRadioExhaustion(event) &&
             _queueController.canSkipNext) {
+          // Resolve later taps now, but compute their insertion index only
+          // after the winning manual cue has taken the transport.
+          handback.decoder = Completer<void>();
           await _queueController.continueExhaustedQueue(event, const [],
               radio: true,
               stillCurrent: () =>
-                  selected() &&
+                  handback.selected() &&
                   identical(_catalog, active) &&
                   active.api.isCurrent &&
                   loan.queue.signedSourcesCurrent);
@@ -512,9 +525,8 @@ extension _CatalogListening on PlaybackState {
       }
     }
 
-    final result = _returnCatalog(keepAudition: false, beforeRelease: advance);
-    selected = _selectAfterCatalogReturn();
-    await result;
+    await _returnCatalog(
+        keepAudition: false, handback: handback, beforeRelease: advance);
   }
 
   /// Stage only the next eligible rank. Manual and explicit rows therefore

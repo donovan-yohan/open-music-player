@@ -1969,7 +1969,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   }
 
   Future<void> _returnCatalog(
-      {required bool keepAudition, Future<void> Function()? beforeRelease}) {
+      {required bool keepAudition,
+      _RadioHandback? handback,
+      Future<void> Function()? beforeRelease}) {
     final active = _catalog;
     if (active == null) return Future.value();
     final audio = catalogAudioForItem(currentItem);
@@ -1978,9 +1980,24 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     // discards) this loan. A superseding queue has its own release path.
     final returning = active.returning;
     if (returning != null) return returning;
-    var result = _returnBorrowedQueue(keepAudition: keepAudition);
+    var result =
+        _returnBorrowedQueue(keepAudition: keepAudition, handback: handback);
+    if (handback != null) {
+      handback.selected = _selectAfterCatalogReturn();
+      active.returnedRank = handback;
+    }
     if (beforeRelease != null) result = result.then((_) => beforeRelease());
-    return active.returning = result.whenComplete(() {
+    return active.returning = result.whenComplete(() async {
+      if (handback != null) {
+        if (!handback.decoder.isCompleted) handback.decoder.complete();
+        // Drain through the last Play acknowledgement. Release synchronously
+        // with the empty check so another tap cannot fall between owners.
+        final cancelled = handback.cancelled;
+        while (!cancelled.isCompleted && active.editing != null) {
+          await Future.any([active.editing!, cancelled.future]);
+        }
+        active.returnedRank = null;
+      }
       active.returning = null;
       if (identical(_catalog, active) && _mixPreview == null) {
         audio?.release();
@@ -2330,7 +2347,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<void> endMixSeamPreview() =>
       _catalog == null ? _returnBorrowedQueue() : Future.value();
 
-  Future<void> _returnBorrowedQueue({bool keepAudition = false}) async {
+  Future<void> _returnBorrowedQueue(
+      {bool keepAudition = false, _RadioHandback? handback}) async {
     final loan = _mixPreview ?? _editedMixPreviewLoan;
     final edited = loan != null &&
         loan.installedIncarnation == null &&
@@ -2448,6 +2466,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         _playbackContext = loan.context;
         _mixPreview = null;
         incarnation = _queueController.queueIncarnation;
+        handback?.incarnation = incarnation;
         model = _queueController.engine.model;
       },
     );
