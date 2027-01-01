@@ -39,7 +39,8 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
     val hasPhone=playback.queue.any {it.ref is com.soundq.android.playback.PlaybackRef.Device}
     val mixed=playback.source!=com.soundq.android.playback.PlaybackSource.Queue
     val temporary=playback.source==com.soundq.android.playback.PlaybackSource.DiscoveryPreview
-    val automatic=listening?.automaticPage?.takeIf { it.scope.epoch==scope?.epoch }
+    val automatic=listening?.takeIf { it.matches(playback) && it.scope.epoch==scope?.epoch }
+    val parked=key(automatic?.occurrence) { automatic?.parked?.collectAsState()?.value }
     val route=remember(model,scope,playback.queueRevision,playback.connection,mixed) {
         if(mixed)null else model.controller.captureReorder {(scope?.let(model.graph.session::current)==true||model.graph.phoneAudio.current(accountEpoch))}
     }
@@ -104,11 +105,16 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
     var menu by remember {mutableStateOf(false)}
     var clear by remember {mutableStateOf<QueueClearCapture?>(null)}
     var queueMessage by remember {mutableStateOf<String?>(null)}
-    val browseRadio=if(listeningList&&scope!=null) {
+    val queueRadio=if(listeningList&&scope!=null) {
         model.graph.trackDetails.capturePlayer(scope,playback){model.playback.value}?.let {capture->
             rememberQueueRadio(model,playback,capture,libraryActions,valid,onPlayer)
         }
     } else null
+    val page=automatic?.automaticPage ?: queueRadio?.page
+    val preference by model.graph.listeningPreferences.state.collectAsState()
+    val sources=preference.mode.radioSources.takeIf { preference.ready && !preference.error }
+    val excluded=queueRadio?.excluded ?: parked?.excluded.orEmpty()
+    val upcoming=if(page!=null&&sources!=null) upcomingRadio(page,sources,excluded) else emptyList()
     val rows=remember(playback.queue,playback.selectedOccurrence,mixed) {playback.queue.map {item ->
         QueueRowVisual(item.occurrenceId,item.title,item.artist,item.occurrenceId==playback.selectedOccurrence,item.durationMs,
             supporting=if(mixed)null else item.queueCaption())
@@ -117,7 +123,7 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
         Box {
             SoundQIconButton(SoundQIcon.More,"Queue actions",{menu=true},outlined=false)
             DropdownMenu(menu,{menu=false}) {
-                if(browseRadio!=null)DropdownMenuItem(text={Text("Browse similar songs")},onClick={menu=false;browseRadio()})
+                if(queueRadio!=null)DropdownMenuItem(text={Text("Browse similar songs")},onClick={menu=false;queueRadio.browse()})
                 DropdownMenuItem(text={Text(if(!listeningList)"Listening queue" else if(editorReturnView)"Return to arrangement" else "Arrangement list")},onClick={
                     menu=false;gesture.cancel();preview=null
                     if(listeningList) {sourceContext=false;showTimeline=editorReturnView}
@@ -144,7 +150,7 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
         if(listeningList)
             Text("Listening queue",Modifier.fillMaxWidth().padding(horizontal=20.dp,vertical=4.dp),style=SoundQ.typography.caption,color=SoundQ.colors.muted)
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            if(temporary)RadioListeningList(model,playback,automatic,onPlayer)
+            if(temporary)RadioListeningList(playback,parked?.requests.orEmpty(),upcoming,onPlayer)
             else if(timelineVisible)com.soundq.android.product.timeline.TimelinePanel(model,editorSelection,{editorSelection=it},valid,onAdmission={timelineAdmission.set(it)},modifier=Modifier.fillMaxSize(),
                 presentation=presentation,viewport=timelineViewport,overview=timelineOverview,snapState=timelineSnap,listState=timelineList,expanded=expanded.toMap(),onExpanded={id,value->expanded[id]=value},onPreviewDocument={base,candidate,owner->
                     if(model.timeline.value.document===base) {
@@ -156,6 +162,7 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
             else SoundQOccurrenceQueue(rows,
                 model.controller::select,{_,_->},model.controller::remove,modifier=Modifier.fillMaxSize(),revision=route ?: playback.connection,gestureState=gesture,
                 onReorder={intent -> route?.move(intent.occurrence,intent.originalOrder,intent.to)==true},bounded=true,
+                footer={radioSuggestions(upcoming)},
                 metadata={row->LibraryMetadataContent(memberDurationMetadata(row.durationMs))},artwork={occurrence->
                     val item=playback.queue.singleOrNull {it.occurrenceId==occurrence}
                     val rowValid={valid()&&model.playback.value.let {now->now.connection==playback.connection&&now.source==playback.source&&now.accountEpoch==playback.accountEpoch&&now.sessionIdentity==playback.sessionIdentity&&now.sourceQueueIncarnation==playback.sourceQueueIncarnation&&now.queue.singleOrNull {it.occurrenceId==occurrence}==item}}
@@ -165,16 +172,10 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
                         sourceOwner=listOf(playback.connection,playback.source,playback.accountEpoch,playback.sessionIdentity,playback.sourceQueueIncarnation,item))
                 })
         }
-        if ((browseRadio != null || automatic != null) && scope != null) {
+        if (page != null && scope != null) {
             val current = { valid() && (listening == null || listening.matches(model.playback.value)) }
             QueueRadioSwitch(model.graph.listeningPreferences, current)
-            val preference by model.graph.listeningPreferences.state.collectAsState()
-            if (preference.mode.radioSources != null) {
-                val page = automatic ?: remember(scope.epoch, playback.queueRevision, playback.selectedOccurrence) {
-                    queueRadioPage(model, playback, scope)
-                }
-                page?.let { RadioModes(it, current) }
-            }
+            if (sources != null) RadioModes(page, current)
         }
         // The player draws its own top edge, so a rule belongs here only above a message.
         if(auditionMessage!=null||queueMessage!=null)SoundQDivider()

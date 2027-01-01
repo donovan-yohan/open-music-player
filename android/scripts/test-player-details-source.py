@@ -50,6 +50,7 @@ object PerformanceCommands {
  }
 }
 class Harness {
+ fun canSkipRadio(occurrence:String)=false
  var contextError:String?=null;var contextIntent=0L
  val mutable=MutableStateFlow(PlaybackProjection());val state=mutable;var closed=false;val device=Facade();var controller:Facade?=device;val handler=Handler();val tick=Any();val connection=Connection();var queueRevision=0L;var projectedRevision=-1L;var projectedQueue=listOf<QueueOccurrence>()
  // No scratch capability/lease is owned here; retirement must not simulate one.

@@ -63,7 +63,8 @@ class LibraryRepository(val session: AccountSession, private val fetch: (Account
         internal val lifetime:Long, internal val mutation:Long, internal val source:Any, internal val total:Int,
         internal val validPages:Boolean,
     ) {
-        internal val wholeLibrary = query == LibraryQuery(sort=query.sort,ascending=query.ascending)
+        internal val wholeLibrary = query.text.isBlank() && query.genre.isBlank() &&
+            !query.liked && query.verified == null && query.collection == null
     }
     // One metadata receipt, never a queue. Only an exact, contiguous browse append can
     // extend the same source. A same-value refresh still retires the previous receipt.

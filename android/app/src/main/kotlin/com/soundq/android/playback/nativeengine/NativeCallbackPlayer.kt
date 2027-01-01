@@ -115,20 +115,20 @@ internal class NativeCallbackPlayer(
             private set
         fun acknowledgePause(cursor: Long) { position = cursor }
     }
-    internal class ParkedQueue(val items: List<MediaItem>, val index: Int, internal val cursor: ParkedCursor) {
+    internal class ParkedQueue(val items: List<MediaItem>, val index: Int, internal val cursor: ParkedCursor, val radioSkip: Boolean) {
         val position get() = cursor.position
     }
     private class Preview(val input: DiscoveryPreviewInput, val scope: AccountScope,
-        val queue: ParkedQueue, val order: List<Int>, val durations: Map<String, Long>,
+        var queue: ParkedQueue, var order: List<Int>, val durations: Map<String, Long>,
         var firstPlayCurrent: (() -> Boolean)?)
-    private class PreviewPreparation(val input: DiscoveryPreviewInput, val scope: AccountScope) {
+    private class PreviewPreparation(val input: DiscoveryPreviewInput, val scope: AccountScope, val automaticTail: Boolean) {
         val drained = CompletableDeferred<Boolean>()
     }
     private var previewPreparation: PreviewPreparation? = null
     private var previewStartFence: Deferred<Boolean>? = null
     @Volatile private var preview: Preview? = null
     internal var onCatalogEnd: ((String) -> Boolean)? = null
-    internal var onNaturalQueueEnd: ((MediaGrant, () -> Boolean) -> Unit)? = null
+    internal var onNaturalQueueEnd: ((MediaGrant, Deferred<Boolean>?, () -> Boolean) -> Unit)? = null
     internal var awaitingCatalog = false
         private set
     // Once the ordinary queue is live, only its retained selection owns the
@@ -152,14 +152,14 @@ internal class NativeCallbackPlayer(
     /** Called on Main. Native loads a paused spare deck; old audio remains selected and playing. */
     internal suspend fun prepareDiscoveryPreview(item: MediaItem, input: DiscoveryPreviewInput, scope: AccountScope,
         beforeCommit: (suspend (() -> Boolean) -> Boolean)? = null, firstPlayCurrent: (() -> Boolean)? = null,
-        current: () -> Boolean): Boolean {
+        radioSkip: Boolean = false, automaticTail: Boolean = false, current: () -> Boolean): Boolean {
         while (true) {
             if (!current() || released || arrangement != null) return false
             val previous = previewPreparation ?: break
             previous.input.cancel()
             if (!previous.drained.await()) return false
         }
-        val request = PreviewPreparation(input, scope)
+        val request = PreviewPreparation(input, scope, automaticTail)
         previewPreparation = request
         // Catalog audio loads on a separate deck. Keep the Library standby through a failed open.
         if (input.expected == null || successor?.natural?.destination != NaturalDestination.HiddenRecommendation)
@@ -212,7 +212,7 @@ internal class NativeCallbackPlayer(
             }
             val previous = preview
             val parked = previous?.queue ?: ParkedQueue(items, index,
-                restoredPark ?: ParkedCursor(position, ended = playback == Player.STATE_ENDED))
+                restoredPark ?: ParkedCursor(position, ended = playback == Player.STATE_ENDED), radioSkip)
             val next = Preview(input, scope, parked, previous?.order ?: order, previous?.durations ?: durations.toMap(), firstPlayCurrent)
             previewPreparation = null
             retireSelection(forPreview = true, park = parked.cursor.takeIf { previous == null })
@@ -255,14 +255,95 @@ internal class NativeCallbackPlayer(
         }
     }
 
-    /** Keep the ended queue or its temporary radio song until the spare decoder confirms this source. */
+    /** Main only. Next can request a fresh grant, never synthesize a renderer receipt. */
+    internal fun contextSkipGrant(occurrence: String): MediaGrant? {
+        if (captureNaturalSuccessorOwner(contextRadio = true)?.occurrence != occurrence) return null
+        return activeGrant
+    }
+
+    internal fun beginContextSkip(occurrence: String, grant: MediaGrant): (() -> Boolean)? {
+        if (contextSkipGrant(occurrence) !== grant || revokeNaturalSuccessor()) return null
+        // Revoking a silent cut increments successorRevision. Capture after revocation,
+        // then let the usual prepare path join that decoder's exact drain.
+        val transport = transportRevision
+        val queue = successorRevision
+        val seek = explicitSeek
+        val outgoing = selected()
+        return {
+            !released && intent && transport == transportRevision && queue == successorRevision &&
+                seek == explicitSeek && selected() === outgoing && activeGrant === grant && assignmentCurrent() &&
+                repeat == Player.REPEAT_MODE_OFF && immediateSuccessor() == null &&
+                (playback == Player.STATE_READY || playback == Player.STATE_ENDED)
+        }
+    }
+
+    /** An automatic stream parks at the traversal tail. Only new manual rows can
+     * follow it, even if Shuffle left already-heard rows after its physical index. */
+    internal fun enqueueDuringRadio(occurrence: String, item: MediaItem) {
+        val installed = checkNotNull(preview)
+        check(!released && selected()?.mediaId == occurrence && assignmentCurrent())
+        val parked = installed.queue
+        check(installed.input.expected != null && (parked.cursor.ended || parked.radioSkip))
+        val extras = requireNotNull(item.mediaMetadata.extras)
+        require(extras.getBoolean("manual") && !extras.getBoolean("localOnly") && item.localConfiguration?.uri?.scheme == "soundq")
+        val next = parked.index + 1
+        val future = installed.order.drop(installed.order.indexOf(parked.index) + 1)
+        val playNext = extras.getBoolean("playNext")
+        val at = if (playNext) next else next + future.size
+        val rows = parked.items.toMutableList().apply { add(at, item) }
+        validate(rows)
+        installed.order = NativeCallbackTraversal.insert(installed.order, at, 1, parked.index,
+            manual = true, continuation = false, oldManual = future.toSet(), shuffled = shuffle, prioritizePlayNext = playNext)
+        installed.queue = ParkedQueue(rows, parked.index, parked.cursor, parked.radioSkip)
+    }
+
+    /** Match playParkedNext's traversal, not the physical rows after a shuffled selection. */
+    internal fun parkedRequests(): List<MediaItem> {
+        val installed = preview ?: return emptyList()
+        val parked = installed.queue
+        val at = installed.order.indexOf(parked.index)
+        if (at < 0) return emptyList()
+        return installed.order.drop(at + 1).map(parked.items::get)
+            .takeWhile { it.mediaMetadata.extras?.getBoolean("manual") == true }
+    }
+
+    internal fun hasParkedNext() = preview?.let { it.order.lastOrNull() != it.queue.index } == true
+
+    internal fun playParkedNext(occurrence: String): Boolean {
+        val installed = preview ?: return false
+        if (released || !intent || selected()?.mediaId != occurrence || !assignmentCurrent()) return false
+        val at = NativeCallbackTraversal.next(installed.order, installed.queue.index, Player.REPEAT_MODE_OFF, true) ?: return false
+        if (installed.queue.items[at].mediaMetadata.extras?.getBoolean("manual") != true) return false
+        finishDiscoveryPreview(publish = false)
+        restoredPark = null
+        previewQueueTransient = false
+        index = at
+        position = 0
+        intent = true
+        applyPrepare(null, allowSavedResume = false, naturalAdvance = true)
+        invalidateState()
+        return true
+    }
+
+    /** Keep the outgoing queue or its temporary radio song until the spare decoder confirms this source. */
     internal suspend fun continueContextRadio(item: MediaItem, from: String?, wire: () -> Boolean, current: () -> Boolean): Boolean {
+        // A changed Radio source can leave the former automatic spare inside
+        // authorization or native unload. Contention is not a failed rank.
+        previewPreparation?.let { previous ->
+            if (!previous.automaticTail || !previous.drained.await() || previewPreparation != null)
+                throw PreviewHandoffUnavailable()
+        }
         if (released || !intent || repeat != Player.REPEAT_MODE_OFF || naturalCommands != null ||
-            previewPreparation != null || arrangement != null || cueReserved || !current()) return false
+            arrangement != null || cueReserved || !current()) return false
         val parked = preview
         if (parked == null) {
-            if (from != null || playback != Player.STATE_ENDED || immediateSuccessor() != null) return false
-        } else if (from == null || selected()?.mediaId != from || parked.input.expected == null || !parked.queue.cursor.ended) return false
+            if (immediateSuccessor() != null) return false
+            if (from == null) {
+                if (playback != Player.STATE_ENDED) return false
+            } else if (selected()?.mediaId != from || !assignmentCurrent() ||
+                playback != Player.STATE_READY && playback != Player.STATE_ENDED) return false
+        } else if (from == null || selected()?.mediaId != from || parked.input.expected == null ||
+            !parked.queue.cursor.ended && !parked.queue.radioSkip) return false
         val previous = parked?.queue?.items ?: items
         val next = previous + item
         validate(next)
@@ -298,7 +379,7 @@ internal class NativeCallbackPlayer(
             val ready = awaitDeckReady(deck, identity, ::valid, ::permitted, acquired)
             if (!owner.controlDeck(deck, 7, volume.toDouble(), ::permitted) || !valid()) return false
             if (parked != null) finishDiscoveryPreview(publish = false)
-            else retireSelection(natural = true, keepSpare = true)
+            else retireSelection(natural = from == null, keepSpare = true)
             restoredPark = null
             previewQueueTransient = false
             items = next
@@ -512,16 +593,21 @@ internal class NativeCallbackPlayer(
         grants[c.outgoingUri] === c.outgoingGrant && grants[c.uri] === c.grant
 
 
-    internal fun captureNaturalSuccessorOwner(): NaturalSuccessorOwner? {
+    internal fun captureNaturalSuccessorOwner(contextRadio: Boolean = false): NaturalSuccessorOwner? {
         val outgoing = selected() ?: return null
         val grant = activeGrant ?: return null
+        // An ordinary Library grant may be playing its linked original. It can still
+        // own a native handoff, but cannot authorize a mixed-source Radio request.
+        if (contextRadio && grant.phoneAdmission != null) return null
         // The single radio attempt includes preparation, which joins the operation tail. A promoted
         // song can still be binding its history after the previous decoder has drained.
         if (successor == null && tail?.isCompleted == false) return null
         if (released || retiringSuccessors != 0 || arrangement != null || preview != null || previewPreparation != null || previewQueueTransient ||
             !selectedLoaded || playback != Player.STATE_READY || !intent || !acknowledgedPlaying || seekAwaitingObservation() || cueReserved || naturalCommands != null ||
             repeat != Player.REPEAT_MODE_OFF || NativeCallbackTraversal.next(activeOrder(), index, repeat, true) != null ||
-            grant.device != null || grant.localOnly || grant.originalOnly || !assignmentCurrent() || !graph.session.remoteCurrent(grant.scope) ||
+            grant.device != null || grant.localOnly || grant.originalOnly ||
+            outgoing.mediaMetadata.extras?.getString("soundqJam") != null ||
+            !assignmentCurrent() || !graph.session.remoteCurrent(grant.scope) ||
             !QueuePolicy.acceptsAppend(items.size, 1)) return null
         return NaturalSuccessorOwner(outgoing.mediaId, ordinaryIdentity, transportRevision, explicitSeek, successorRevision, eofCount)
     }
@@ -3335,14 +3421,17 @@ internal class NativeCallbackPlayer(
     private fun offerLibraryEnd(outgoing: MediaItem) {
         val offer = onNaturalQueueEnd ?: return
         val grant = activeGrant ?: return
-        if (repeat != Player.REPEAT_MODE_OFF || previewQueueTransient || previewPreparation != null ||
+        // An independent audition still owns its handoff. A radio preparation can
+        // instead be the same live Next, or a retired request still unloading.
+        val preparing = previewPreparation
+        if (repeat != Player.REPEAT_MODE_OFF || previewQueueTransient || preparing?.automaticTail == false ||
             naturalCommands != null || cueReserved || grant.device != null || grant.localOnly || grant.originalOnly ||
             grant.phoneAdmission != null || outgoing.localConfiguration?.uri?.scheme != "soundq" ||
             outgoing.mediaMetadata.extras?.getString("soundqJam") != null || immediateSuccessor() != null) return
         val transport = transportRevision
         val queue = successorRevision
         val seek = explicitSeek
-        offer(grant) {
+        offer(grant, preparing?.drained) {
             !released && intent && playback == Player.STATE_ENDED && transport == transportRevision &&
                 queue == successorRevision && seek == explicitSeek && selected() === outgoing &&
                 activeGrant === grant && assignmentCurrent()

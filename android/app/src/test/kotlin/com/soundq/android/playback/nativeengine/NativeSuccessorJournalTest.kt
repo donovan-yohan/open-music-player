@@ -3001,6 +3001,24 @@ class NativeSuccessorJournalTest {
         }
     }
 
+    @Test fun borrowedOriginalCanOwnNativeHandoffButNotAContextRadioSkip() {
+        Fixture(authoredSuccessor = false).use { f ->
+            f.startTail()
+            val occurrence = f.items.first().mediaId
+            assertNotNull(f.grants.getValue(f.uris.first()).phoneAdmission)
+            assertNull(f.player.contextSkipGrant(occurrence))
+            assertNull(f.player.captureNaturalSuccessorOwner(contextRadio = true))
+            assertEquals(occurrence, f.captureNaturalOwner().occurrence)
+        }
+        Fixture(authoredSuccessor = false, encoded = true).use { f ->
+            f.startTail()
+            val grant = f.grants.getValue(f.uris.first())
+            assertNull(grant.phoneAdmission)
+            assertEquals(f.captureNaturalOwner(), f.player.captureNaturalSuccessorOwner(contextRadio = true))
+            assertSame(grant, f.player.contextSkipGrant(f.items.first().mediaId))
+        }
+    }
+
     @Test fun readinessFirstSeenAtOrAfterEofIsNeverAccepted() = Fixture(authoredSuccessor = false).use { f ->
         f.startTail()
         val permit = f.captureNaturalOwner()

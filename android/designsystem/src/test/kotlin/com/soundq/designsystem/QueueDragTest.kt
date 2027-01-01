@@ -18,6 +18,19 @@ class QueueDragTest {
         drag.follow(100f,measured)
         assertEquals(0,drag.target)
     }
+    @Test fun delayedHeldFrameCannotSkipTheFinalRowOrContinueThroughRadio() {
+        val drag=QueueDragSession(order,"a",30f,0f,60f)
+        drag.follow(260f,measured)
+        val step=drag.edgeStep(0f,260f,48f,0.56f,900f)
+        // Row c ends flush with the viewport; d is not measured yet.
+        assertTrue(step>360f)
+        val approach=drag.boundScroll(step,2,260,260)
+        assertTrue(approach>0f && approach<=100f)
+        assertEquals(80f,drag.boundScroll(step,3,340,260),0f)
+        assertEquals(0f,drag.boundScroll(step,3,260,260),0f)
+        assertEquals(0f,drag.boundScroll(step,4,300,260),0f)
+        assertEquals(-9f,drag.boundScroll(-9f,4,300,260),0f)
+    }
     @Test fun heldEdgeFramesAdvanceWithoutAnotherPointerEvent() {
         val drag=QueueDragSession(order,"a",30f,0f,60f)
         drag.follow(400f,measured)

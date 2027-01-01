@@ -10,6 +10,7 @@ import com.soundq.android.data.MutationOutcome
 import com.soundq.android.data.Track
 import com.soundq.android.data.TrackId
 import com.soundq.android.data.offline.DownloadStatus
+import com.soundq.android.playback.PlaybackProjection
 import com.soundq.android.product.ProductViewModel
 import mockwebserver3.*
 import okio.Buffer
@@ -195,6 +196,16 @@ class SongRadioJourneyTest {
             compose.waitUntil(12000) { graph.playlistDetail.capturePlayback() != null }
             compose.waitUntil(12000) { graph.playlistSync.canStart() }
             compose.onNodeWithText("Sync source").assertDoesNotExist()
+            // The fixture account can restore a paused Queue from a preceding journey.
+            // Establish an empty baseline before any Song radio action, not after Undo.
+            compose.waitUntil(12000) { model.playback.value.connection == PlaybackProjection.Connection.Connected }
+            compose.runOnIdle {
+                model.controller.pause()
+                model.controller.clear()
+            }
+            compose.waitUntil(12000) { compose.runOnIdle {
+                acknowledgedQueueObservation(model).readback.acknowledged(0, null)
+            } }
             capture("detail")
             compose.onNodeWithContentDescription("Playlist actions").performClick()
             compose.onNode(hasText("Sync source") and hasAnyAncestor(isDialog())).assertIsDisplayed().assertIsEnabled()

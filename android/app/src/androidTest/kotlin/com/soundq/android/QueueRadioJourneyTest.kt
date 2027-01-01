@@ -40,7 +40,11 @@ class QueueRadioJourneyTest {
 
     @Test fun wholeLibraryCanRecommendEarlierSongsWithoutReplayingRequests() = exerciseQueue(wholeLibrary = true)
 
-    private fun exerciseQueue(wholeLibrary: Boolean) {
+    @Test fun legacyLibraryOnlyFilteredQueueStillPrepares() = exerciseQueue(wholeLibrary = false, libraryOnly = true)
+
+    @Test fun legacyLibraryOnlyWholeQueueStillPrepares() = exerciseQueue(wholeLibrary = true, libraryOnly = true)
+
+    private fun exerciseQueue(wholeLibrary: Boolean, libraryOnly: Boolean = false) {
         val app = instrumentation.targetContext.applicationContext as CallbackFrontendFixtureApplication
         val graph = app.graph
         val server = ProductTransportFixture.server
@@ -85,6 +89,11 @@ class QueueRadioJourneyTest {
             graph.session.retire()
             compose.signInThroughSettings("radio@example.test", "test-only-password") { graph.session.state.value is AuthState.SignedIn }
             compose.waitUntil(15000) { graph.library.state.value.rows.size == songs.size && graph.listeningPreferences.capture() != null }
+            // A whole-Library tap with Radio already on starts a personal station instead.
+            val settings = graph.listeningPreferences
+            if (settings.state.value.mode != EndOfQueue.Off) {
+                assertTrue(settings.setMode(settings.capture()!!, EndOfQueue.Off) { graph.session.state.value is AuthState.SignedIn })
+            }
             val model = compose.runOnIdle { ViewModelProvider(compose.activity)[ProductViewModel::class.java] }
             fun playing(id: Long, origin: QueueOrigin) {
                 try {
@@ -138,7 +147,12 @@ class QueueRadioJourneyTest {
             assertEquals((context.dropLast(1) + listOf(1, 3)).map { it.toLong() }, original.map { it.trackId })
             assertEquals(listOf(original[original.lastIndex - 1]), original.filter { it.manual })
             compose.onNodeWithContentDescription("Open listening queue").performClick()
-            compose.onNodeWithText("Queued by you").assertIsDisplayed()
+            val queueList = compose.onNode(hasScrollToIndexAction() and hasAnyAncestor(isDialog()))
+            fun visibleRequest() {
+                queueList.performScrollToNode(hasText("Queued by you"))
+                compose.onNodeWithText("Queued by you").assertIsDisplayed()
+            }
+            visibleRequest()
             if (wholeLibrary) {
                 compose.onNodeWithContentDescription("Queue actions").performClick()
                 compose.onNodeWithText("Browse similar songs").performClick()
@@ -154,10 +168,27 @@ class QueueRadioJourneyTest {
             radio.assertIsOff().performClick()
             compose.waitUntil(10000) { graph.listeningPreferences.state.value.mode == EndOfQueue.ContextRadio }
             radio.assertIsOn()
-            // The earlier Library-only choice still owns the private, pre-EOF native standby.
-            val settings = graph.listeningPreferences
-            assertTrue(settings.setMode(settings.capture()!!, EndOfQueue.SimilarTrackRadio) { true })
-            radio.assertIsOn()
+            fun visiblePick(id: Int) {
+                val pick = hasContentDescription("${songs[id - 1]}, Harbour") and hasAnyAncestor(isDialog()) and
+                    SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.Disabled)
+                // History can push the lazy footer below the viewport after each handoff.
+                queueList.performScrollToIndex(model.playback.value.queue.lastIndex)
+                compose.waitUntil(8000) { compose.onAllNodes(pick).fetchSemanticsNodes().size == 1 }
+                val row = compose.onNode(pick).performScrollTo().assertIsDisplayed().assertIsNotEnabled()
+                val header = compose.onNodeWithText("Up next from radio").assertIsDisplayed()
+                assertTrue(header.fetchSemanticsNode().boundsInRoot.bottom <= row.fetchSemanticsNode().boundsInRoot.top)
+            }
+            visiblePick(4)
+            assertEquals("all", browsing.single().getString("sources"))
+            assertEquals(if (wholeLibrary) "[2]" else "[2,1]", browsing.single().getJSONArray("seedTrackIds").toString())
+            assertEquals(if (wholeLibrary) "[2,1]" else "[2,1,3]", browsing.single().getJSONArray("excludeTrackIds").toString())
+            if (libraryOnly) {
+                assertTrue(settings.setMode(settings.capture()!!, EndOfQueue.SimilarTrackRadio) { true })
+                compose.waitUntil(8000) { browsing.size == 2 }
+                visiblePick(4)
+                assertEquals("library", browsing.last().getString("sources"))
+                radio.assertIsOn()
+            }
             paused(original.size)
             assertEquals(original, model.playback.value.queue)
             capture("on")
@@ -173,18 +204,30 @@ class QueueRadioJourneyTest {
                 compose.showSourceListeningQueue()
             }
             radio.assertIsOn()
-            compose.onNodeWithText("Queued by you").assertIsDisplayed()
+            visibleRequest()
             paused(original.size)
             assertEquals(original, model.playback.value.queue)
+            visiblePick(4)
+            assertEquals(if (libraryOnly) 2 else 1, browsing.size)
             compose.onNode(hasContentDescription("Play") and hasAnyAncestor(isDialog())).performClick()
             playing(2L, QueueOrigin.Context)
             playing(1L, QueueOrigin.Manual)
             assertTrue(ranks.isEmpty())
             playing(3L, QueueOrigin.Context)
-            compose.waitUntil(8000) { ranks.isNotEmpty() }
-            assertEquals("[3,1,2]", ranks.first().getJSONArray("excludeTrackIds").toString())
+            compose.waitUntil(8000) { compose.runOnIdle {
+                val native = app.callbackPlayer as NativeCallbackPlayer
+                native.isPlaying && native.currentMediaItem?.mediaMetadata?.extras?.getLong("trackId") == 3L &&
+                    native.captureNaturalSuccessorOwner()?.let(native::preparedNaturalSuccessor)
+                        ?.item?.mediaMetadata?.extras?.getLong("trackId") == 4L
+            } }
+            // Queue already accepted this rank before either the request or the source finished.
+            assertTrue(ranks.isEmpty())
+            visiblePick(4)
             playing(4L, QueueOrigin.Continuation)
+            visiblePick(5)
+            capture("first")
             playing(5L, QueueOrigin.Continuation)
+            visiblePick(6)
             compose.waitUntil(8000) { compose.runOnIdle {
                 val native = app.callbackPlayer as NativeCallbackPlayer
                 native.captureNaturalSuccessorOwner()?.let(native::preparedNaturalSuccessor)
@@ -202,14 +245,19 @@ class QueueRadioJourneyTest {
             radio.assertIsOn().performClick()
             compose.waitUntil(8000) { graph.listeningPreferences.state.value.mode == EndOfQueue.Off }
             radio.assertIsOff()
+            compose.onNodeWithText("Up next from radio").assertDoesNotExist()
             assertTrue(model.playback.value.isPlaying)
             assertEquals(current.selectedOccurrence, model.playback.value.selectedOccurrence)
             compose.waitUntil(18000) { !model.playback.value.isPlaying && compose.runOnIdle { app.callbackPlayer.playbackState == Player.STATE_ENDED } }
             assertEquals(current.queue, model.playback.value.queue)
             assertEquals(current.selectedOccurrence, model.playback.value.selectedOccurrence)
             assertFalse(catalog.get())
-            assertTrue(ranks.all { it.optString("mode") == "playlist" && it.getString("sources") == "library" })
-            assertEquals(listOf("[3,1,2]", "[4,3,1,2]", "[5,4,3,1,2]"), ranks.map { it.getJSONArray("seedTrackIds").toString() })
+            val sources = if (libraryOnly) "library" else "all"
+            assertTrue(ranks.all { it.optString("mode") == "playlist" && it.getString("sources") == sources })
+            assertEquals(if (libraryOnly) 2 else 1, browsing.size)
+            assertEquals(listOf("[4,3,1,2]", "[5,4,3,1,2]"), ranks.map { it.getJSONArray("seedTrackIds").toString() })
+            val variation = (browsing + ranks).map { it.getInt("variation") }.distinct().single()
+            assertTrue(variation > 0)
             capture("off")
         } catch (error: Throwable) {
             runCatching { capture("failure") }

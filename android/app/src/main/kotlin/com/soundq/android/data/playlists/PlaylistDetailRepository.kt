@@ -10,7 +10,7 @@ data class PlaylistDetailState(val id: PlaylistId? = null, val detail: PlaylistD
 class PlaylistDetailRequest internal constructor(internal val scope: AccountScope, internal val version: Long, val id: PlaylistId)
 class PlaylistPlaybackCapture internal constructor(internal val scope: AccountScope, internal val version: Long, internal val detail: PlaylistDetail, internal val playbackVersion:Long)
 class PlaylistDetailRepository(private val api: SoundQApi) {
-    internal var onAccepted: ((AccountScope, PlaylistId, PlaylistDetail?) -> Unit)? = null
+    internal var onAccepted: ((AccountScope, PlaylistId, PlaylistDetail?, Boolean) -> Unit)? = null
     private val mutable = MutableStateFlow(PlaylistDetailState())
     val state: StateFlow<PlaylistDetailState> = mutable
     private var version = 0L
@@ -54,7 +54,7 @@ class PlaylistDetailRepository(private val api: SoundQApi) {
     @Synchronized internal fun ownsManagement(value: PlaylistDetail) = managementDetail() === value
     @Synchronized internal fun publishManagement(before: PlaylistDetail, after: PlaylistDetail?):Boolean {
         if (!ownsManagement(before)) return false
-        selected?.let { onAccepted?.invoke(it.scope, it.id, after) }
+        selected?.let { onAccepted?.invoke(it.scope, it.id, after, false) }
         if (after == null) retire() else {
             mutable.value = mutable.value.copy(detail = after, error = null, loading = false)
         }
@@ -66,7 +66,7 @@ class PlaylistDetailRepository(private val api: SoundQApi) {
         try {
             val detail = api.playlistDetail(request.scope, request.id, ::owns)
             synchronized(this) { if (owns()) {
-                onAccepted?.invoke(request.scope, request.id, detail)
+                onAccepted?.invoke(request.scope, request.id, detail, true)
                 mutable.value = PlaylistDetailState(id = request.id, detail = detail)
             } }
         } catch (error: Exception) {

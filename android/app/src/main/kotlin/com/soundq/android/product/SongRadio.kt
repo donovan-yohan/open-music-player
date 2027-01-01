@@ -3,6 +3,7 @@ package com.soundq.android.product
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Text
@@ -75,33 +76,40 @@ internal fun queueRadioPage(model: ProductViewModel, playback: PlaybackProjectio
     return model.graph.radios.queue(scope, anchor.occurrenceId, anchor.radioToken, seeds)
 }
 
-@Composable internal fun RadioListeningList(model: ProductViewModel, playback: PlaybackProjection,
-    page: ContextRadio?, onPlayer: () -> Unit) {
-    val preference by model.graph.listeningPreferences.state.collectAsStateWithLifecycle()
-    val upcoming = if (page != null && preference.mode.radioSources != null) {
-        val state by page.state.collectAsStateWithLifecycle()
-        LaunchedEffect(page, state.request, preference.mode) {
-            val snapshot = page.restrict(preference.mode.radioSources ?: return@LaunchedEffect)
-            if (snapshot.ranked == null && !snapshot.failed) {
-                val job = currentCoroutineContext().job
-                page.load(snapshot, emptySet()) { job.isActive }
-            }
+/** Observe the same remaining page as Browse and autoplay; a queue edit is not a request to rerank. */
+@Composable internal fun upcomingRadio(page: ContextRadio, sources: String, excluded: Set<TrackId>): List<RadioPick> = key(page) {
+    val state by page.state.collectAsStateWithLifecycle()
+    LaunchedEffect(page, state.request, sources) {
+        val snapshot = page.restrict(sources)
+        if (snapshot.ranked == null && !snapshot.failed) {
+            val job = currentCoroutineContext().job
+            page.load(snapshot, if (page.key.playlistId == null) excluded else emptySet()) { job.isActive }
         }
-        state.rows.orEmpty().takeIf { state.sources == preference.mode.radioSources }.orEmpty()
-    } else emptyList()
+    }
+    if (state.sources == sources && page.current(state)) state.rows.orEmpty().outside(excluded, emptySet()) else emptyList()
+}
+
+internal fun LazyListScope.radioSuggestions(upcoming: List<RadioPick>) {
+    if (upcoming.isEmpty()) return
+    item { Text("Up next from radio", Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+        style = SoundQ.typography.caption, color = SoundQ.colors.muted) }
+    items(upcoming) { row ->
+        val (title, artist) = when (row) {
+            is RadioRecommendation -> row.track.title to row.track.artist
+            is RadioPick.Stream -> row.recording.title to row.recording.artist
+        }
+        SoundQMediaRow(title, artist, false, {}, null, enabled = false)
+    }
+}
+
+@Composable internal fun RadioListeningList(playback: PlaybackProjection, requests: List<QueueOccurrence>,
+    upcoming: List<RadioPick>, onPlayer: () -> Unit) {
     LazyColumn(Modifier.fillMaxSize()) {
         item { SoundQMediaRow(playback.title.orEmpty(), playback.artist, true, onPlayer, null) }
-        if (upcoming.isNotEmpty()) {
-            item { Text("Up next from radio", Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                style = SoundQ.typography.caption, color = SoundQ.colors.muted) }
-            items(upcoming) { row ->
-                val (title, artist) = when (row) {
-                    is RadioRecommendation -> row.track.title to row.track.artist
-                    is RadioPick.Stream -> row.recording.title to row.recording.artist
-                }
-                SoundQMediaRow(title, artist, false, {}, null, enabled = false)
-            }
+        items(requests, key = { it.occurrenceId }) { row ->
+            SoundQMediaRow(row.title, row.artist, false, {}, null, supporting = row.queueCaption(), enabled = false)
         }
+        radioSuggestions(upcoming)
     }
 }
 
@@ -112,9 +120,11 @@ internal fun queueRadioPage(model: ProductViewModel, playback: PlaybackProjectio
     }
 }
 
+internal class QueueRadio(val page: ContextRadio, val excluded: Set<TrackId>, val browse: () -> Unit)
+
 @Composable internal fun rememberQueueRadio(model: ProductViewModel, playback: PlaybackProjection,
     capture: PlayerDetailsCapture, libraryActions: LibraryPlaylistActions?, visible: () -> Boolean,
-    onStation: () -> Unit): (() -> Unit)? {
+    onStation: () -> Unit): QueueRadio? {
     // Reuse the player's accepted server occurrence, not its ticking clock or a cached Library row.
     val source = remember(capture.scope.epoch, playback.sessionIdentity, playback.sourceQueueIncarnation,
         playback.selectionIncarnation, playback.selectedOccurrence, playback.queueRevision) {
@@ -136,7 +146,7 @@ internal fun queueRadioPage(model: ProductViewModel, playback: PlaybackProjectio
             visible() && capture.valid() && model.playback.value.queueRevision == playback.queueRevision
         }
     } ?: return null
-    return rememberSongRadio(model, source, null, libraryActions, { true }, onStation)
+    return QueueRadio(source.page, source.query.excluded, rememberSongRadio(model, source, null, libraryActions, { true }, onStation))
 }
 
 @Composable private fun rememberSongRadio(model: ProductViewModel, source: RadioSource,
