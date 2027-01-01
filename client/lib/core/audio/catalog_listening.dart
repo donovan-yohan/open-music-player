@@ -61,7 +61,7 @@ final class _CatalogBuffer {
   Future<CatalogAudio?> prepare(bool Function() current) {
     // A refresh, Mix change or edit can replace the page while the last song
     // plays. Drop both stale bytes and cached empty prefetch results.
-    if (_slot != null && _candidateEpoch != page?.revision) clear();
+    if (_slot != null && _candidateEpoch != page?.revision) clearCandidate();
     return _slot ??= _fetch(current);
   }
 
@@ -139,6 +139,11 @@ final class _CatalogBuffer {
 
   void clear({bool adopted = false}) {
     pendingNext = null;
+    clearCandidate(adopted: adopted);
+  }
+
+  // Retrying a rank must not retire the command that owns the next rank.
+  void clearCandidate({bool adopted = false}) {
     _request?.cancel();
     _request = null;
     _requestedStream = false;
@@ -196,7 +201,9 @@ extension _CatalogListening on PlaybackState {
     final audio = catalogAudioForItem(currentItem);
     audio?.acceptDisposition();
     final pending = _catalog;
-    if (pending != null && pending._ready?.available == false) pending.clear();
+    if (pending != null && pending._ready?.available == false) {
+      pending.clearCandidate();
+    }
     _retireRejectedCopy();
   }
 
@@ -281,7 +288,11 @@ extension _CatalogListening on PlaybackState {
       final end = intent.deferredEnd;
       buffer.pendingNext = null;
       _cancelCatalogRequest();
-      if (end != null) unawaited(_handleQueueExhausted(end));
+      if (end != null) {
+        // The edit now owns completion, not the cancelled rank walk.
+        _continuationAttempt = null;
+        unawaited(_handleQueueExhausted(end));
+      }
     }
     settled.whenComplete(() {
       if (identical(buffer.editing, settled)) buffer.editing = null;
@@ -323,7 +334,7 @@ extension _CatalogListening on PlaybackState {
     bool current() =>
         end == null || _queueController.isCurrentDiscoveryExhaustion(end);
     if (!current() || buffer.returning != null) return;
-    if (!_hasRadioRequests && (!buffer.mixed || buffer.exhausted)) {
+    if (!_hasRadioRequests && (buffer.page == null || buffer.exhausted)) {
       if (!buffer.radio) {
         if (end != null) await leaveCatalog();
         return;
@@ -338,11 +349,11 @@ extension _CatalogListening on PlaybackState {
     }
     final loan = _mixPreview;
     if (loan == null || !loan.ownsIncumbent(_queueController)) return;
-    // Next has no EOF receipt. Keep the current decoder and the original
-    // loan until the shared rank walk admits a playable successor.
-    if (end == null && !_hasRadioRequests) {
+    // Next keeps the incumbent loan until a successor is admitted. At EOF
+    // streams-only also keeps it so the staged copy survives revalidation.
+    if (!_hasRadioRequests && (end == null || buffer.radio)) {
       if (!buffer.canSkip || buffer.pendingNext != null) return;
-      return _continueRecommendations(null, outgoing: buffer);
+      return _continueRecommendations(end, outgoing: buffer);
     }
     final page = buffer.page!;
     final revision = page.revision;
@@ -451,7 +462,7 @@ extension _CatalogListening on PlaybackState {
     bool ownsStream() =>
         outgoing != null &&
         identical(outgoing, _catalog) &&
-        outgoing.mixed &&
+        outgoing.page != null &&
         outgoing.returning == null &&
         outgoing.replacement == null &&
         loan != null &&
@@ -495,7 +506,10 @@ extension _CatalogListening on PlaybackState {
     Duration remaining() => budget - elapsed.elapsed;
     Future<bool> open(_CatalogBuffer buffer, bool Function() current) {
       final opening = _listen(buffer,
-          current: current, exhaustion: event, mixedNext: outgoing != null);
+          current: current,
+          exhaustion: event,
+          advancing: identical(buffer, outgoing),
+          automaticNext: outgoing != null);
       // Capture only the command claimed synchronously by this Load. On a
       // timeout we must still own the parked cue, never a later Pause or Stop.
       if (identical(_openingCatalog, buffer) &&
@@ -504,6 +518,9 @@ extension _CatalogListening on PlaybackState {
         request = _playRequestGeneration;
         command = _transportCommandGeneration;
       }
+      // A staged station already has its own bounded requests. In particular,
+      // never arm a page timeout against a buffer reused by the next command.
+      if (identical(buffer, outgoing)) return opening;
       Never expire() {
         if (identical(_openingCatalog, buffer)) _cancelCatalogRequest();
         throw TimeoutException('Radio continuation expired', budget);
@@ -547,6 +564,12 @@ extension _CatalogListening on PlaybackState {
     bool owned() => valid() && commandsCurrent();
     if (event != null) _queueController.beginContinuation(event, radio: true);
     try {
+      // Reuse the staged copy, but claim the same cancellable handoff as a
+      // mixed successor before yielding to authorization or the decoder.
+      if (outgoing != null && outgoing.radio) {
+        await open(outgoing, valid);
+        return;
+      }
       if (await _accountIdProvider?.call() != owner || !owned()) return;
       // Claim the station before the first read so Exit can cancel it.
       if (page.sources == RadioSources.catalog) {
@@ -669,7 +692,7 @@ extension _CatalogListening on PlaybackState {
       bool canResume() =>
           owned() ||
           (resumeStream &&
-              outgoing?.pendingNext == null &&
+              outgoing.pendingNext == null &&
               identical(attempt, _continuationAttempt) &&
               commandsCurrent() &&
               _isCurrentAccount(account) &&
@@ -713,10 +736,10 @@ extension _CatalogListening on PlaybackState {
   Future<bool> _listen(_CatalogBuffer buffer,
       {required bool Function() current,
       bool advancing = false,
-      bool mixedNext = false,
+      bool automaticNext = false,
       Object? exhaustion}) async {
     final api = buffer.api;
-    final queueOwner = advancing ? null : buffer.queueOwner;
+    final queueOwner = buffer.queueOwner;
     bool canListen() =>
         api.isCurrent &&
         current() &&
@@ -744,7 +767,7 @@ extension _CatalogListening on PlaybackState {
       return false;
     }
     if (exhaustion == null) {
-      if (!mixedNext) _cancelContinuation();
+      if (!automaticNext) _cancelContinuation();
     } else {
       if (!_queueController.isCurrentDiscoveryExhaustion(exhaustion)) {
         return false;
@@ -755,8 +778,9 @@ extension _CatalogListening on PlaybackState {
       await leaveCatalog();
       return false;
     }
-    if (!advancing && !mixedNext) _catalog?.clear();
-    final intent = _catalogIntent = _CatalogIntent(buffer);
+    if (!advancing && !automaticNext) _catalog?.clear();
+    final intent = _catalogIntent = _CatalogIntent(buffer)
+      ..deferredEnd = automaticNext ? exhaustion : null;
     final account = _accountGeneration;
     final generation = ++_playRequestGeneration;
     final transport = ++_transportCommandGeneration;
@@ -773,7 +797,7 @@ extension _CatalogListening on PlaybackState {
     // waiting for it, but always wait for an actual decoder trial to unwind.
     Future<T> preparing<T>(Future<T> work, T cancelled) {
       final token = buffer._request;
-      if (!mixedNext || token == null) return work;
+      if (!automaticNext || token == null) return work;
       return Future.any([work, token.whenCancel.then<T>((_) => cancelled)]);
     }
 
@@ -793,7 +817,7 @@ extension _CatalogListening on PlaybackState {
       // A dismissed or revoked preview can exhaust a short page. Bound both
       // the page count and individual attempts under the original command.
       final page = buffer.page;
-      if (advancing && page?.failed == true) buffer.clear();
+      if (advancing && page?.failed == true) buffer.clearCandidate();
       final tries = !buffer.radio
           ? 1
           : page == null
@@ -815,7 +839,7 @@ extension _CatalogListening on PlaybackState {
         if (!valid()) return false;
         if (audio == null || !buffer.candidateCurrent) {
           buffer.consumeCandidate();
-          buffer.clear();
+          buffer.clearCandidate();
           if (buffer.exhausted) break;
           continue;
         }
@@ -905,7 +929,7 @@ extension _CatalogListening on PlaybackState {
         } finally {
           if (!intent.installed && identical(intent, _catalogIntent)) {
             if (valid()) buffer.consumeCandidate();
-            buffer.clear();
+            buffer.clearCandidate();
           }
         }
       }
