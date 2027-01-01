@@ -55,6 +55,14 @@ final class _CatalogBuffer {
   bool awaitingOptInSource = false;
   Object? pendingNext;
   Future<void>? returning;
+  // After handback the ordinary queue owns edits, even while Radio still
+  // retains the outgoing copy for rollback of a refused decoder Load.
+  ({
+    _MixPreviewLoan loan,
+    Object event,
+    Future<void> decoderSettled,
+    Completer<void> cancelled
+  })? returnedRank;
   Future<void>? editing;
   int? replacement;
 
@@ -170,7 +178,13 @@ extension _CatalogListening on PlaybackState {
         transport == _transportCommandGeneration;
   }
 
-  void _cancelCatalogRequest() {
+  void _cancelCatalogRequest({bool keepQueueEdits = false}) {
+    final returned = _catalog?.returnedRank;
+    if (!keepQueueEdits &&
+        returned != null &&
+        !returned.cancelled.isCompleted) {
+      returned.cancelled.complete();
+    }
     _selectionAfterReturn = null;
     _openingCatalog?.clear();
     _catalogIntent = null;
@@ -224,37 +238,45 @@ extension _CatalogListening on PlaybackState {
   }
 
   // Serialize resolution in tap order, without occupying the decoder lane.
-  // Only the installed automatic song can edit its parked listening session.
   Future<int> _queueDuringRadio(List<Map<String, dynamic>> tracks,
       {bool next = false, bool deduplicate = false}) {
     final buffer = _catalog!;
-    final loan = _mixPreview;
+    final returned = buffer.returnedRank;
+    final loan = returned?.loan ?? _mixPreview;
+    if (loan == null) return Future.value(0);
     final item = currentItem;
+    Iterable<String> ids() =>
+        returned == null ? loan.queue.trackIds : queue.map((row) => row.id);
     // Pause and Play retire transport commands, not an edit of the same
     // installed occurrence. A different loan, account or copy still wins.
     bool current() =>
-        loan != null &&
         _isCurrentAccount(loan.accountGeneration) &&
         identical(buffer, _catalog) &&
         identical(item, currentItem) &&
-        identical(loan, _mixPreview) &&
-        loan.ownsIncumbent(_queueController) &&
-        buffer.returning == null &&
+        (returned == null
+            ? identical(loan, _mixPreview) &&
+                loan.ownsIncumbent(_queueController) &&
+                buffer.returning == null
+            : buffer.returnedRank == returned &&
+                !returned.cancelled.isCompleted &&
+                _mixPreview == null &&
+                loan.queue.signedSourcesCurrent &&
+                _queueController.isCurrentRadioExhaustion(returned.event)) &&
         buffer.replacement == null &&
         buffer.api.isCurrent &&
         _openingCatalog == null;
     // A no-op batch must not interrupt Next. Queued batches still deduplicate
     // against the result of their predecessors when their turn arrives.
     final previous = buffer.editing;
-    final batch = deduplicate && previous == null && loan != null
-        ? _unqueuedTracks(tracks, loan.queue.trackIds)
+    final batch = deduplicate && previous == null
+        ? _unqueuedTracks(tracks, ids())
         : tracks;
     if (batch.isEmpty) return Future.value(0);
     final payload = batch.map(Map<String, dynamic>.of).toList();
     final result = (previous ?? Future<void>.value()).then((_) async {
-      if (loan == null || !current()) return 0;
+      if (!current()) return 0;
       final pending = deduplicate && previous != null
-          ? _unqueuedTracks(payload, loan.queue.trackIds)
+          ? _unqueuedTracks(payload, ids())
           : payload;
       if (pending.isEmpty) return 0;
       final List<MediaItem> sources;
@@ -265,13 +287,35 @@ extension _CatalogListening on PlaybackState {
         if (!current()) return 0;
         rethrow;
       }
-      if (!current() ||
-          sources.length != pending.length ||
-          await _accountIdProvider?.call() != buffer.queueOwner ||
-          !current()) {
+      if (!current() || sources.length != pending.length) return 0;
+      // Signing may finish before the outgoing Load drains. Check ownership
+      // on its far side, immediately before admitting the ordinary splice.
+      if (returned != null) {
+        await returned.decoderSettled;
+        if (!current()) return 0;
+      }
+      final owner = await _accountIdProvider?.call();
+      if (!current()) return 0;
+      if (owner != buffer.queueOwner) {
+        // The old account cannot resume the retained copy either.
+        if (returned != null) _cancelCatalogRequest();
         return 0;
       }
-      _acceptRadioRequests(loan, sources, next: next, scope: buffer.api.scope);
+      if (returned == null) {
+        _acceptRadioRequests(loan, sources,
+            next: next, scope: buffer.api.scope);
+      } else {
+        await _queueController.insertAllIntoQueue(
+            next
+                ? (currentIndex ?? -1) + 1
+                : manualEnqueueIndex(queue, currentIndex),
+            [
+              for (final source in sources)
+                markOrigin(source, queueOriginManual)
+            ],
+            guard: current);
+        if (!current()) return 0;
+      }
       return sources.length;
     });
     // A refused edit reports to its own caller, not the next edit or EOF.
@@ -413,21 +457,46 @@ extension _CatalogListening on PlaybackState {
       if (event == null) return;
       bool parked() =>
           current() && _queueController.isCurrentDiscoveryExhaustion(event);
+      final cancelled = Completer<void>();
+      final decoder = Completer<void>();
+      active.returnedRank = (
+        loan: loan,
+        event: event,
+        decoderSettled: decoder.future,
+        cancelled: cancelled
+      );
       _queueController.beginContinuation(event, radio: true);
       try {
         await _queueController.continueExhaustedQueue(
             event, [markOrigin(source, queueOriginContinuation)],
             implicitLibrary: implicitLibrary,
             radio: true,
-            candidateCurrent: parked,
+            candidateCurrent: () => active.editing == null && parked(),
             stillCurrent: () => current() && !page.hidden(pick.track.id));
         if (currentItem?.id == source.id && revision == page.revision) {
           page.consume(pick);
         }
       } on CandidateLoadFailure {
-        if (parked()) page.consume(pick);
+        if (active.editing == null && parked()) page.consume(pick);
       } finally {
-        if (parked()) {
+        decoder.complete();
+        // Exit or a new selection must not wait for the old edit's signer.
+        while (!cancelled.isCompleted && active.editing != null) {
+          await Future.any([active.editing!, cancelled.future]);
+        }
+        active.returnedRank = null;
+        // A splice retires the discovery receipt but keeps the original
+        // Next. Pause cancels that command; Off only cancels Radio.
+        if (_queueController.isCurrentRadioExhaustion(event) &&
+            _queueController.canSkipNext) {
+          await _queueController.continueExhaustedQueue(event, const [],
+              radio: true,
+              stillCurrent: () =>
+                  selected() &&
+                  identical(_catalog, active) &&
+                  active.api.isCurrent &&
+                  loan.queue.signedSourcesCurrent);
+        } else if (parked()) {
           final restored = await _queueController.installCatalogSong(item,
               rollback: rollback, guard: parked, onInstall: (incarnation) {
             loan.installedIncarnation = incarnation;

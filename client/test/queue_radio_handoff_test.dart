@@ -3,12 +3,16 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart' as riverpod;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:open_music_player/core/api/recommendation_page.dart';
+import 'package:open_music_player/core/audio/playback_context.dart';
 import 'package:open_music_player/core/audio/playback_media_item_source.dart';
+import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
 import 'package:open_music_player/core/models/settings_model.dart';
 import 'package:open_music_player/core/providers/settings_provider.dart';
 import 'package:open_music_player/core/services/library_service.dart';
 import 'package:open_music_player/core/services/liked_tracks_state.dart';
 import 'package:open_music_player/screens/queue_screen.dart';
+import 'package:open_music_player/shared/models/playlist.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'catalog_journey_test.dart' show mount, tap, finish;
@@ -162,7 +166,8 @@ void main() {
           await release.future;
         }
         return null;
-      })..accountId = 'A';
+      })
+        ..accountId = 'A';
       addTearDown(f.dispose);
       final p = f.player
         ..setDiscoveryRadioSource(f.catalog)
@@ -271,7 +276,8 @@ void main() {
           await release.future;
         }
         return null;
-      })..accountId = 'A';
+      })
+        ..accountId = 'A';
       addTearDown(f.dispose);
       final p = f.player
         ..setDiscoveryRadioSource(f.catalog)
@@ -300,6 +306,148 @@ void main() {
       expect(f.streamed, [copyId, nextCopy]);
       await p.leaveCatalog();
       expect(p.queue.single.id, '7');
+    });
+  }
+
+  for (final action in [
+    'next',
+    'bulk',
+    'pause',
+    'off',
+    'retire',
+    'signed',
+    'leave',
+    'owner',
+    'unavailable',
+    'eof'
+  ]) {
+    test('manual request during owned Load: $action', () async {
+      const deadline = Duration(seconds: 2);
+      final entered = Completer<void>(), release = Completer<void>();
+      final signing = Completer<void>(), signed = Completer<void>();
+      final f = CatalogPlaybackFixture(
+          remote: true,
+          override: (o) async {
+            if (o.path == '/radio/recommendations') {
+              return jsonReply(ranked([stream(), owned(11)]));
+            }
+            if (o.path == '/playback/urls' && o.data['trackIds'].contains(9)) {
+              if (!signing.isCompleted) signing.complete();
+              if (action == 'leave') await signed.future;
+              if (action == 'unavailable') {
+                return jsonReply({
+                  'urls': [],
+                  'unavailable': [
+                    {'trackId': 9, 'code': 'audio_unavailable'}
+                  ]
+                });
+              }
+            }
+            return null;
+          })
+        ..accountId = 'A';
+      addTearDown(f.dispose);
+      final p = f.player
+        ..setDiscoveryRadioSource(f.catalog)
+        ..setEndOfQueueMode(EndOfQueueMode.contextRadio);
+      final page = RecommendationPage.playlist(
+          f.catalog, Playlist.fromJson(playlistDetail(tracks: [7])))!;
+      await p.playQueue([local(7)],
+          context: PlaybackContext(
+              kind: PlaybackContextKind.playlist,
+              id: '14',
+              label: 'Test',
+              recommendations: page));
+      f.advance(60001);
+      await pumpEventQueue();
+      expect(p.currentItem?.id, 'catalog:$songId');
+      final before = f.plays.length;
+      Uri url(int id) => Uri.parse('https://fixture.invalid/$id.mp3');
+      f.sourceLoadGate = (source) async {
+        if (source != url(11) || entered.isCompleted) return;
+        entered.complete();
+        await release.future;
+      };
+      final skip = action == 'eof'
+          ? Future<void>.sync(() => f.advance(2401))
+          : p.skipToNext();
+      late final Future<int> edit;
+      Future<void>? command;
+      try {
+        await entered.future.timeout(deadline);
+        expect(p.queue.single.id, '7');
+        if (action == 'unavailable') {
+          await expectLater(p.enqueueAll([local(9), local(10)]),
+              throwsA(isA<SignedAudioUrlException>()));
+          edit = Future.value(0);
+        } else {
+          edit = switch (action) {
+            'bulk' => p.enqueueAll([local(7), local(9), local(9), local(10)]),
+            'next' => p.playNext(local(9)).then((_) => 0),
+            _ => p.enqueue(local(9)).then((_) => 0),
+          };
+        }
+        if (const {'signed', 'leave', 'owner'}.contains(action)) {
+          await signing.future.timeout(deadline);
+          if (action == 'leave') {
+            command = p.leaveCatalog();
+            release.complete();
+            await command.timeout(deadline);
+          }
+          await pumpEventQueue();
+          if (action == 'owner') f.accountId = 'B';
+        }
+        if (action == 'pause') command = p.pause();
+        if (action == 'off') p.setEndOfQueueMode(EndOfQueueMode.off);
+        if (action == 'retire') command = p.retireAccount();
+      } finally {
+        if (!release.isCompleted) release.complete();
+        signed.complete();
+      }
+      await skip.timeout(deadline);
+      await command?.timeout(deadline);
+      expect(await edit.timeout(deadline), action == 'bulk' ? 2 : 0);
+      await pumpEventQueue();
+      if (action == 'leave' || action == 'owner') {
+        expect(p.queue.map((item) => item.id), ['7']);
+        expect(f.plays.skip(before), isEmpty);
+        return;
+      }
+      if (action == 'unavailable') {
+        expect(p.queue.map((i) => i.id), ['7', '11']);
+        expect(f.plays.skip(before), [url(11)]);
+        return;
+      }
+      if (action == 'retire') {
+        expect(p.queue, isEmpty);
+        expect(f.plays.skip(before), isEmpty);
+        return;
+      }
+      expect(p.queue.map((i) => i.id), ['7', '9', if (action == 'bulk') '10']);
+      if (action == 'eof') {
+        expect(f.plays.skip(before), isEmpty);
+        await p.play();
+      }
+      if (action == 'pause') {
+        expect(p.isPlaying, isFalse);
+        expect(f.plays.skip(before), isEmpty);
+        return;
+      }
+      expect(f.plays.skip(before), [url(9)]);
+      f.advance(60001);
+      await pumpEventQueue();
+      if (action == 'bulk') {
+        expect(p.currentItem?.id, '10');
+        f.advance(60001);
+        await pumpEventQueue();
+      }
+      expect(f.plays.skip(before), [
+        url(9),
+        if (action == 'bulk') url(10),
+        if (action != 'off') url(11)
+      ]);
+      expect(p.isPlaying, action != 'off');
+      expect(f.streamed, [copyId]);
     });
   }
 

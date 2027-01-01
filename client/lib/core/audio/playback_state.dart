@@ -3506,7 +3506,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<void> pause() async {
     final returning = _catalog?.returning;
     if (returning != null) {
-      _cancelCatalogRequest();
+      _cancelCatalogRequest(keepQueueEdits: true);
       return returning;
     }
     _mixPreview?.resumeListening = false;

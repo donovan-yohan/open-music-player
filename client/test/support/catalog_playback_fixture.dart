@@ -29,6 +29,8 @@ class _Voice extends FakeVoice {
   Future<void> load(Uri source, {int initialLocalPositionMs = 0}) async {
     fixture.loads.add(source);
     if (source == fixture.rejectLoad) throw StateError('Load refused');
+    final gate = fixture.sourceLoadGate;
+    if (gate != null) await gate(source);
     if (source.scheme == 'soundq-catalog') await fixture.loadGate?.call();
     await super.load(source, initialLocalPositionMs: initialLocalPositionMs);
   }
@@ -50,6 +52,7 @@ class CatalogPlaybackFixture {
   final QueuePersistenceStore? store;
   final loads = <Uri>[], plays = <Uri>[];
   Uri? rejectPlay, rejectLoad;
+  Future<void> Function(Uri)? sourceLoadGate;
   Future<void> Function()? loadGate, playGate;
   var now = DateTime.utc(2026);
   late final clock = DefaultTimelineClock(
