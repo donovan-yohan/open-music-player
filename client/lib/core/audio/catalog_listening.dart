@@ -47,6 +47,7 @@ final class _CatalogBuffer {
   bool _requestedStream = false;
   bool exhausted = false;
   Future<void>? returning;
+  Future<void>? editing;
   int? replacement;
 
   Future<CatalogAudio?> prepare(bool Function() current) {
@@ -206,7 +207,90 @@ extension _CatalogListening on PlaybackState {
     unawaited(returning.catchError((Object _) {}));
   }
 
-  Future<void> _resumeAfterStream(_CatalogBuffer buffer, {Object? end}) async {
+  // Serialize resolution in tap order, without occupying the decoder lane.
+  // Only the installed automatic song can edit its parked listening session.
+  Future<int> _queueDuringRadio(List<Map<String, dynamic>> tracks,
+      {bool next = false, bool deduplicate = false}) {
+    final buffer = _catalog!;
+    final loan = _mixPreview;
+    final item = currentItem;
+    final request = _playRequestGeneration;
+    final transport = _transportCommandGeneration;
+    bool current() =>
+        loan != null &&
+        _isCurrentAccount(loan.accountGeneration) &&
+        _isCurrentPlayRequest(request) &&
+        transport == _transportCommandGeneration &&
+        identical(buffer, _catalog) &&
+        identical(item, currentItem) &&
+        identical(loan, _mixPreview) &&
+        loan.ownsIncumbent(_queueController) &&
+        buffer.returning == null &&
+        buffer.replacement == null &&
+        buffer.api.isCurrent &&
+        _openingCatalog == null;
+    final payload = tracks.map(Map<String, dynamic>.of).toList();
+    final result = (buffer.editing ?? Future<void>.value()).then((_) async {
+      if (loan == null || !current()) return 0;
+      final pending =
+          deduplicate ? _unqueuedTracks(payload, loan.queue.trackIds) : payload;
+      if (pending.isEmpty) return 0;
+      final List<MediaItem> sources;
+      try {
+        sources = await buffer.api.client.inAuthSession(buffer.api.scope,
+            () => _sourceResolver.resolveQueue(pending, stillCurrent: current));
+      } on SignedAudioUrlException {
+        if (!current()) return 0;
+        rethrow;
+      }
+      if (!current() ||
+          sources.length != pending.length ||
+          await _accountIdProvider?.call() != buffer.queueOwner ||
+          !current()) {
+        return 0;
+      }
+      _acceptRadioRequests(loan, sources, next: next, scope: buffer.api.scope);
+      return sources.length;
+    });
+    // A refused edit reports to its own caller, not the next edit or EOF.
+    final settled = result.then<void>((_) {}, onError: (Object _) {});
+    buffer.editing = settled;
+    settled.whenComplete(() {
+      if (identical(buffer.editing, settled)) buffer.editing = null;
+    });
+    return result;
+  }
+
+  bool get _hasRadioRequests => radioLoan?.hasRequests == true;
+
+  Future<void> _advanceCatalog(_CatalogBuffer buffer, {Object? end}) async {
+    while (buffer.editing != null) {
+      final transport = _transportCommandGeneration;
+      final request = _playRequestGeneration;
+      await buffer.editing;
+      if (!identical(buffer, _catalog) ||
+          buffer.returning != null ||
+          transport != _transportCommandGeneration ||
+          !_isCurrentPlayRequest(request)) {
+        return;
+      }
+    }
+    bool current() =>
+        end == null || _queueController.isCurrentDiscoveryExhaustion(end);
+    if (!current() || buffer.returning != null) return;
+    if (!_hasRadioRequests && (!buffer.mixed || buffer.exhausted)) {
+      if (!buffer.radio) {
+        if (end != null) await leaveCatalog();
+        return;
+      }
+      try {
+        await _listen(buffer,
+            current: current, advancing: true, exhaustion: end);
+      } finally {
+        if (end != null) _finishDiscovery(end);
+      }
+      return;
+    }
     final loan = _mixPreview;
     if (loan == null || !loan.ownsIncumbent(_queueController)) return;
     final transfer = end == null
@@ -219,9 +303,17 @@ extension _CatalogListening on PlaybackState {
     // Pause, Stop and Exit can join the return without changing its transport.
     final selected = _selectAfterCatalogReturn();
     await result;
-    if (!selected() ||
-        _catalog != null ||
-        buffer.exhausted ||
+    if (!selected() || _catalog != null) return;
+    if (loan.queue.hasRequests) {
+      final restored = transfer();
+      if (restored != null) {
+        await _queueController.continueExhaustedQueue(restored, const [],
+            radio: true,
+            stillCurrent: () => selected() && loan.queue.signedSourcesCurrent);
+      }
+      return;
+    }
+    if (buffer.exhausted ||
         !identical(page, recommendations) ||
         revision != page.revision) {
       return;

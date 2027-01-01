@@ -125,6 +125,18 @@ class BorrowedMixPreviewQueue {
   final bool _wasPreviewQueue;
 
   bool get wasPlaying => _cursor.playing;
+  Iterable<String> get trackIds => _queue.map((item) => item.id);
+  bool get hasRequests => _playOrder.lastOrNull != _cursor.currentQueueIndex;
+  Iterable<({MediaItem item, String queueItemId})> get requests sync* {
+    final at = _playOrder.indexOf(_cursor.currentQueueIndex ?? -1);
+    for (final index in _playOrder.skip(at + 1)) {
+      yield (
+        item: _queue[index],
+        queueItemId: _session.clips[index].queueItemId
+      );
+    }
+  }
+
   List<MediaItem> manualCarryOver() =>
       unplayedManualItems(_queue, _cursor.currentQueueIndex,
           playOrder: _shuffleEnabled ? _playOrder : null);
@@ -318,7 +330,9 @@ class QueueTimelineController {
           _queueIncarnation != incarnation + 1 ||
           snapshot.currentCueId != borrowed._cursor.currentCueId ||
           !borrowed.signedSourcesCurrent ||
-          _playOrder.lastOrNull != _currentIndex ||
+          !identical(_session, borrowed._session) ||
+          (borrowed.hasRequests &&
+              itemOrigin(borrowed.requests.first.item) != queueOriginManual) ||
           _loopMode != LoopMode.off ||
           !_session.continuationAllowed) {
         return null;
@@ -952,14 +966,18 @@ class QueueTimelineController {
       (_loopMode != LoopMode.off || _nextQueueIndex() != null);
   // Unselected Library rows before the cursor are browse history, not
   // requests. Keep the remaining play order and all deliberate occurrences.
-  Iterable<MediaItem> radioExclusions({required bool implicitLibrary}) {
-    if (!implicitLibrary) return _queue.reversed;
-    final at = _playOrder.indexOf(_currentIndex ?? -1);
-    if (at < 0) return _queue.reversed;
-    return _playOrder.reversed
-        .take(_playOrder.length - at)
-        .map((index) => _queue[index])
-        .followedBy(_queue.reversed
+  Iterable<MediaItem> radioExclusions(
+      {required bool implicitLibrary, BorrowedMixPreviewQueue? loan}) {
+    final items = loan?._queue ?? _queue;
+    if (!implicitLibrary) return items.reversed;
+    final order = loan?._playOrder ?? _playOrder;
+    final at =
+        order.indexOf(loan?._cursor.currentQueueIndex ?? _currentIndex ?? -1);
+    if (at < 0) return items.reversed;
+    return order.reversed
+        .take(order.length - at)
+        .map((index) => items[index])
+        .followedBy(items.reversed
             .where((item) => itemOrigin(item) != queueOriginContext));
   }
 
@@ -1014,17 +1032,8 @@ class QueueTimelineController {
             owner: this,
             incarnation: _queueIncarnation,
             ordinaryEditRevision: _ordinaryEditRevision,
-            queue: List.unmodifiable(_queue.map((item) {
-              // A reborrow cannot recapture a legacy URI under a new signer.
-              if (borrowedSourceAuthorityForItem(item) != null) return item;
-              final authorities =
-                  _borrowedSignedAuthority(item, legacySignerScope)
-                      .toList(growable: false);
-              return authorities.isEmpty
-                  ? item
-                  : copyWithBorrowedSourceAuthority(item,
-                      () => authorities.every((isCurrent) => isCurrent()));
-            })),
+            queue: List.unmodifiable(
+                _queue.map((item) => _borrowItem(item, legacySignerScope))),
             session: _session,
             playOrder: List.unmodifiable(_playOrder),
             cursor: snapshot,
@@ -1036,6 +1045,60 @@ class QueueTimelineController {
             deferredDefaultAdoption: _deferredLegacyDefaultCrossfadeAdoption,
             wasPreviewQueue: _isMixPreviewQueue,
           ));
+
+  static MediaItem _borrowItem(MediaItem item, AuthSessionScope? scope) {
+    // A reborrow cannot recapture a legacy URI under a new signer.
+    if (borrowedSourceAuthorityForItem(item) != null) return item;
+    final authorities = _borrowedSignedAuthority(item, scope).toList();
+    return authorities.isEmpty
+        ? item
+        : copyWithBorrowedSourceAuthority(
+            item, () => authorities.every((isCurrent) => isCurrent()));
+  }
+
+  /// Edit the parked ordinary session, never the temporary decoder timeline.
+  /// Build and validate the entire replacement before handing it to the owner.
+  BorrowedMixPreviewQueue insertRadioRequests(
+      BorrowedMixPreviewQueue loan, List<MediaItem> items,
+      {required bool next, required AuthSessionScope scope}) {
+    if (captureRadioSkip(currentMediaItem, loan) == null ||
+        loan._owner != this ||
+        loan._wasPreviewQueue ||
+        !loan.signedSourcesCurrent ||
+        !scope.isCurrent) {
+      throw StateError('Queue radio is no longer active');
+    }
+    final current = loan._cursor.currentQueueIndex!;
+    final index = next ? current + 1 : manualEnqueueIndex(loan._queue, current);
+    final requests = [
+      for (final item in items)
+        _borrowItem(markOrigin(item, queueOriginManual), scope)
+    ];
+    final queue = List<MediaItem>.unmodifiable(
+        List.of(loan._queue)..insertAll(index, requests));
+    final order = _playOrderForInsert(index, requests.length, queue, current,
+        shuffle: loan._shuffleEnabled, previous: loan._playOrder);
+    final session = loan._session
+        .insertAllInPlayOrder(index, requests, order,
+            minimumStartMs: loan._cursor.globalDuration.inMilliseconds,
+            provisionalMinimumStart: loan._session.hasProvisionalQueueGeometry)
+        .normalizedForQueue(queue);
+    _validateSession(session, queue: queue, playOrder: order);
+    return BorrowedMixPreviewQueue._(
+        owner: this,
+        incarnation: loan._incarnation,
+        ordinaryEditRevision: loan._ordinaryEditRevision,
+        queue: queue,
+        session: session,
+        playOrder: List.unmodifiable(order),
+        cursor: loan._cursor,
+        radioNext: loan._radioNext,
+        replayAtEnd: loan._replayAtEnd,
+        shuffleEnabled: loan._shuffleEnabled,
+        loopMode: loan._loopMode,
+        deferredDefaultAdoption: loan._deferredDefaultAdoption,
+        wasPreviewQueue: false);
+  }
 
   static Iterable<bool Function()> _borrowedSignedAuthority(
       MediaItem item, AuthSessionScope? legacySignerScope) sync* {
@@ -2153,7 +2216,7 @@ class QueueTimelineController {
     }
     final nextPlayOrder = _playOrderForInsert(
         insertIndex, items.length, nextQueue, nextCurrentIndex,
-        appendOnly: appendOnly);
+        shuffle: _shuffleEnabled, previous: _playOrder, appendOnly: appendOnly);
     var nextSession = _session
         .insertAllInPlayOrder(
           insertIndex,
@@ -3673,14 +3736,16 @@ class QueueTimelineController {
     }
   }
 
-  List<int> _playOrderForInsert(
+  static List<int> _playOrderForInsert(
       int index, int count, List<MediaItem> nextQueue, int? nextCurrentIndex,
-      {bool appendOnly = false}) {
-    if (!_shuffleEnabled || _playOrder.isEmpty) {
+      {required bool shuffle,
+      required List<int> previous,
+      bool appendOnly = false}) {
+    if (!shuffle || previous.isEmpty) {
       return [for (var i = 0; i < nextQueue.length; i++) i];
     }
     final order = [
-      for (final old in _playOrder) old >= index ? old + count : old
+      for (final old in previous) old >= index ? old + count : old
     ];
     var slot = order.length;
     if (!appendOnly &&

@@ -155,6 +155,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   RecommendationPage? _songPage;
   int? _originTrack;
   bool get isQueueRadioLoan => _catalog?.page != null;
+  BorrowedMixPreviewQueue? get radioLoan =>
+      isQueueRadioLoan ? _mixPreview?.queue : null;
   bool get allowsRadio => _queueController.session.continuationAllowed;
 
   CatalogApi? get _availableRadioSource {
@@ -308,7 +310,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   LoopMode get loopMode => _queueController.loopMode;
   bool get _shuffleEnabled => _queueController.shuffleEnabled;
   bool get canSkipNext =>
-      _catalog?.canSkip ?? (_queueController.canSkipNext || _canSkipToRadio);
+      _hasRadioRequests ||
+      (_catalog?.canSkip ?? (_queueController.canSkipNext || _canSkipToRadio));
   bool get _canSkipToRadio =>
       _endOfQueueMode == EndOfQueueMode.contextRadio &&
       _availableRadioSource != null &&
@@ -411,6 +414,11 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   /// The queue row that plays after the current one in **play order**, or null
   /// at the end of the play order.
   QueueTrack? nextPlaybackTrack() {
+    final request = radioLoan?.requests.firstOrNull;
+    if (request != null) {
+      return playbackTrackForMediaItem(request.item,
+          queueItemId: request.queueItemId);
+    }
     final current = snapshot.currentQueueIndex;
     if (current == null) return null;
     return queueTrackForQueueIndex(
@@ -1725,13 +1733,17 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     unawaited(page.read(next: true, queue: _radioIds));
   }
 
-  bool get _implicitLibrary =>
-      _endOfQueueMode == EndOfQueueMode.contextRadio &&
-      _playbackContext?.kind == PlaybackContextKind.library &&
-      _playbackContext?.implicitLibrary == true;
+  bool get _implicitLibrary {
+    final origin = isQueueRadioLoan ? _mixPreview?.context : _playbackContext;
+    return _endOfQueueMode == EndOfQueueMode.contextRadio &&
+        origin?.kind == PlaybackContextKind.library &&
+        origin?.implicitLibrary == true;
+  }
+
+  Set<int> get radioExcludedIds => _radioIds;
 
   Set<int> get _radioIds => _queueController
-      .radioExclusions(implicitLibrary: _implicitLibrary)
+      .radioExclusions(implicitLibrary: _implicitLibrary, loan: radioLoan)
       .map((item) => item.id)
       .followedBy(_recentTrackIds.reversed)
       .map(int.tryParse)
@@ -1821,22 +1833,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       return;
     }
     final buffer = _catalog;
-    if (buffer != null) {
-      bool current() => _queueController.isCurrentDiscoveryExhaustion(event);
-      if (!current()) return;
-      if (buffer.mixed && !buffer.exhausted) {
-        await _resumeAfterStream(buffer, end: event);
-        return;
-      }
-      if (!buffer.radio) return leaveCatalog();
-      try {
-        await _listen(buffer,
-            current: current, advancing: true, exhaustion: event);
-      } finally {
-        _finishDiscovery(event);
-      }
-      return;
-    }
+    if (buffer != null) return _advanceCatalog(buffer, end: event);
     final mode = _endOfQueueMode;
     if (mode.radioSources != null) {
       await _continueRecommendations(event);
@@ -2610,12 +2607,23 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     }
   }
 
+  void _acceptRadioRequests(_MixPreviewLoan loan, List<MediaItem> sources,
+      {required bool next, required AuthSessionScope scope}) {
+    loan.queue = _queueController.insertRadioRequests(loan.queue, sources,
+        next: next, scope: scope);
+    notifyListeners();
+  }
+
   /// Adds [track] to the active listening queue after the current item and any
   /// already-queued manual items, before the context tail. If nothing is
   /// playing yet, starts a fresh queue with just this track and plays it. This
   /// is the "Add to queue" action; it operates on the real playing queue, not
   /// the separate Redis edit-queue.
   Future<void> enqueue(Map<String, dynamic> track) async {
+    if (isQueueRadioLoan) {
+      await _queueDuringRadio([track]);
+      return;
+    }
     final accountGeneration = _accountGeneration;
     if (_catalog != null || _openingCatalog != null) await leaveCatalog();
     await accountRetirement;
@@ -2710,22 +2718,16 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     List<Map<String, dynamic>> tracks, {
     String origin = queueOriginManual,
   }) async {
+    if (isQueueRadioLoan && origin == queueOriginManual) {
+      return _queueDuringRadio(tracks, deduplicate: true);
+    }
     final accountGeneration = _accountGeneration;
     if (tracks.isNotEmpty && (_catalog != null || _openingCatalog != null)) {
       await leaveCatalog();
     }
     await accountRetirement;
     if (!_isCurrentAccount(accountGeneration) || tracks.isEmpty) return 0;
-    final claimed = <String>{
-      for (final item in queue)
-        if (item.id.trim().isNotEmpty) item.id.trim(),
-    };
-    final pending = <Map<String, dynamic>>[];
-    for (final track in tracks) {
-      final id = PlaybackSourceResolver.readTrackId(track).toString();
-      if (!claimed.add(id)) continue;
-      pending.add(track);
-    }
+    final pending = _unqueuedTracks(tracks, queue.map((item) => item.id));
     if (pending.isEmpty) return 0;
 
     final resolved = await _resolveQueueEdit(
@@ -2744,10 +2746,24 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     return _isCurrentAccount(accountGeneration) ? items.length : 0;
   }
 
+  List<Map<String, dynamic>> _unqueuedTracks(
+      List<Map<String, dynamic>> tracks, Iterable<String> ids) {
+    final claimed = {for (final id in ids) id.trim()};
+    return [
+      for (final track in tracks)
+        if (claimed.add(PlaybackSourceResolver.readTrackId(track).toString()))
+          track
+    ];
+  }
+
   /// Inserts [track] to play immediately after the current item ("Play next").
   /// Starts a fresh queue with just this track and plays it when nothing is
   /// playing yet.
   Future<void> playNext(Map<String, dynamic> track) async {
+    if (isQueueRadioLoan) {
+      await _queueDuringRadio([track], next: true);
+      return;
+    }
     final accountGeneration = _accountGeneration;
     if (_catalog != null || _openingCatalog != null) await leaveCatalog();
     await accountRetirement;
@@ -3531,13 +3547,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<void> skipToNext() async {
     final buffer = _catalog;
     if (buffer != null) {
-      if (buffer.mixed &&
-          buffer.canSkip &&
-          _catalogIntent?.installed != false) {
-        await _resumeAfterStream(buffer);
-      } else if (buffer.radio) {
-        await _listen(buffer, current: () => true, advancing: true);
-      }
+      if (_catalogIntent?.installed != false) await _advanceCatalog(buffer);
       return;
     }
     if (!_queueController.canSkipNext && _canSkipToRadio) {
@@ -3942,7 +3952,7 @@ class _MixPreviewLoan {
   _MixPreviewLoan(this.queue, this.context, this.accountGeneration)
       : resumeListening = queue.wasPlaying;
 
-  final BorrowedMixPreviewQueue queue;
+  BorrowedMixPreviewQueue queue;
   final PlaybackContext? context;
   final int accountGeneration;
   int? installedIncarnation;
