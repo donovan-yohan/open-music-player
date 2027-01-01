@@ -106,8 +106,13 @@ base="${2%.*}"
 	}
 	newJob := func(t *testing.T, name, provider, availability string, change func(map[string]any)) *download.DownloadJob {
 		t.Helper()
-		const videoID = "fixture1234"
-		const youTube = "https://www.youtube.com/watch?v=" + videoID
+		videoID := "fixture1234"
+		if name == "public" {
+			// A new title on the same upload and bytes cannot supersede
+			// the unlisted predecessor's lack of public lyric evidence.
+			videoID = "fixture5678"
+		}
+		youTube := "https://www.youtube.com/watch?v=" + videoID
 		url := youTube
 		entry := map[string]any{"id": videoID, "extractor_key": "Youtube", "webpage_url": youTube, "availability": availability, "live_status": "not_live",
 			"title": "Fixture " + name, "artist": "Source Artist", "uploader": "Channel Not Artist", "duration": 2, "album": fixtureAlbum,
@@ -227,6 +232,9 @@ base="${2%.*}"
 	}
 	get(t, id, deduped.Revision(), outbound, 0, "unavailable")
 	id, public := seed(t, "public", "youtube", "public", nil)
+	if id == legacyID {
+		t.Fatal("distinct public upload collapsed into the unlisted predecessor")
+	}
 	// Simulate the worker replaying the same persisted job after a successful
 	// processor run but failed lifecycle completion. The provider rendition can
 	// change without changing its metadata or object size.
@@ -250,6 +258,7 @@ base="${2%.*}"
 	retry := *lastJob
 	retry.Status, retry.Progress, retry.TrackID = download.StatusQueued, 0, nil
 	retry.RetryCount++
+	proc = processor.New(&processor.ProcessorConfig{TrackRepo: db.NewTrackRepository(database), LibraryRepo: db.NewLibraryRepository(database), Storage: objects})
 	beforeRetry := len(objects)
 	if err := process(t, ctx, &retry, func(int) {}); err != nil || retry.TrackID == nil || *retry.TrackID != id {
 		t.Fatalf("same-job retry did not settle to canonical track %d: %v", id, err)
@@ -280,6 +289,10 @@ base="${2%.*}"
 	}
 	if retired.DurationMS != ready.DurationMS {
 		t.Fatal("lyric eligibility change altered the duration of identical source bytes")
+	}
+	retry.TrackID = nil
+	if err := process(t, ctx, &retry, func(int) {}); !errors.Is(err, db.ErrImportReplayMismatch) || retry.TrackID != nil || len(objects) != beforeRetry {
+		t.Fatal("stale replay accepted a replaced source or leaked its attempt")
 	}
 }
 

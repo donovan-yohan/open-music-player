@@ -904,12 +904,6 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		radioLibrary = libraryRepo.WithRadioCatalog(enrichment)
 	}
 	lookupRecording := catalogLookup(mbClient.GetRecordingSource, discoveryService.FindRecordingSources)
-	var captureSong func(context.Context, string) ([]byte, error)
-	if discoveryPreview != nil {
-		captureSong = discoveryPreview.CaptureSong
-	}
-	radioPool := db.NewRadioPool(database, metadata, storageClient, lookupRecording, captureSong)
-	radioHandlers := api.NewRadioHandlers(radioLibrary.WithRadioArtistAlgorithm(listenbrainz.PinnedAlgorithm).WithRadioPool(radioPool), storageClient)
 
 	// Initialize WebSocket hub and handler
 	wsHub := websocket.NewHub()
@@ -977,6 +971,14 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		RequireAnalyzerIdentity: serviceAnalyzerClient != nil,
 		Storage:                 storageClient,
 	})
+	// Preserve the operator's network opt-in. The preview stream itself is
+	// never a source of full files or a second downloader for Radio.
+	var acquireSong db.RadioAcquirer
+	if discoveryPreview != nil && os.Getenv("DISCOVERY_PREVIEW_ON_DEMAND") == "true" {
+		acquireSong = jobProcessor.AcquireRadio
+	}
+	radioPool := db.NewRadioPool(database, metadata, storageClient, lookupRecording, acquireSong)
+	radioHandlers := api.NewRadioHandlers(radioLibrary.WithRadioArtistAlgorithm(listenbrainz.PinnedAlgorithm).WithRadioPool(radioPool), storageClient)
 	stopAnalyzerMaintenance := func() {}
 	if serviceAnalyzerClient != nil {
 		maintenanceCtx, maintenanceCancel := context.WithCancel(context.Background())
@@ -1196,6 +1198,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		SimilarArtistAlgorithm: listenbrainz.PinnedAlgorithm,
 		Lookup:                 lookupRecording,
 		Pool:                   radioPool,
+		AnalyzeKeptSong:        jobProcessor.AnalyzeKeptSong,
 		Offers:                 releaseOffers,
 	}
 	if peers, accounts, err := catalogPeers(os.Getenv); err != nil {

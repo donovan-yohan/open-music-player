@@ -424,12 +424,16 @@ func TestYTDLPRealToolsBoundedFirstSection(t *testing.T) {
 		t.Fatal("expected an absolute yt-dlp console script with an absolute Python shebang")
 	}
 	hls := t.TempDir()
-	fixture := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=523:sample_rate=48000",
-		"-t", "60", "-c:a", "aac", "-b:a", "96k", "-hls_time", "2", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4", "audio.m3u8")
-	fixture.Dir = hls
-	if output, err := fixture.CombinedOutput(); err != nil {
-		t.Fatalf("generate audio: %v: %s", err, output)
+	makeHLS := func(dir, channels string) {
+		t.Helper()
+		fixture := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=523:sample_rate=48000",
+			"-t", "60", "-ac", channels, "-c:a", "aac", "-b:a", "96k", "-hls_time", "2", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4", "audio.m3u8")
+		fixture.Dir = dir
+		if output, err := fixture.CombinedOutput(); err != nil {
+			t.Fatalf("generate audio: %v: %s", err, output)
+		}
 	}
+	makeHLS(hls, "1")
 	files, err := os.ReadDir(hls)
 	if err != nil {
 		t.Fatal(err)
@@ -491,7 +495,7 @@ func TestYTDLPRealToolsBoundedFirstSection(t *testing.T) {
 			return
 		}
 		mu.Lock()
-		release, reached := holdTail, tailReached
+		release, reached, serve := holdTail, tailReached, fileServer
 		problem := ""
 		if faulty == r.URL.Path {
 			problem = fault
@@ -541,7 +545,7 @@ func TestYTDLPRealToolsBoundedFirstSection(t *testing.T) {
 			}
 		}
 		counter := &previewByteCounter{ResponseWriter: w}
-		fileServer.ServeHTTP(counter, r)
+		serve.ServeHTTP(counter, r)
 		mu.Lock()
 		hits[r.URL.Path]++
 		transferred += counter.n
@@ -723,24 +727,44 @@ os.execv(`+strconv.Quote(ffmpeg)+`, [`+strconv.Quote(ffmpeg)+`, *args])
 	}
 	t.Run("RadioRequiresPublicUploadBeforeReadingMedia", func(t *testing.T) {
 		adapter := songAdapter(t)
-		c := &Catalog{active: make(chan struct{}, 1), song: adapter.streamSong}
+		adapter.ffmpeg = ffmpeg // yt-dlp needs both real executables on its private PATH.
+		dir := t.TempDir()
+		transfer := func(source *DownloadSource) error {
+			return source.Run(t.Context(), dir, []string{
+				"--no-playlist", "--format", "bestaudio/best", "--extract-audio", "--audio-format", "mp3", "--audio-quality", "0", "--keep-video",
+				"--write-info-json", "--no-progress", "-o", filepath.Join(dir, "audio.%(ext)s"),
+			})
+		}
+		stereo := t.TempDir()
+		makeHLS(stereo, "2")
 		mu.Lock()
+		mono := fileServer
+		fileServer = http.FileServer(http.Dir(stereo))
 		hits, transferred = map[string]int{}, 0
 		mu.Unlock()
-		data, err := c.CaptureSong(t.Context(), "https://api.soundcloud.com/tracks/12345")
+		defer func() { mu.Lock(); fileServer = mono; mu.Unlock() }()
+		err := adapter.withDownloadSource(t.Context(), "https://api.soundcloud.com/tracks/12345", transfer)
 		mu.Lock()
 		requests := len(hits)
 		mu.Unlock()
-		if !errors.Is(err, errPreviewSource) || len(data) != 0 || requests != 0 {
-			t.Fatalf("restricted: %v, bytes=%d media requests=%d", err, len(data), requests)
+		if !errors.Is(err, errPreviewSource) || requests != 0 {
+			t.Fatalf("restricted: %v, media requests=%d", err, requests)
 		}
-		data, err = c.CaptureSong(t.Context(), "https://soundcloud.com/artist/track")
-		if err != nil {
+		if err := adapter.withDownloadSource(t.Context(), "https://soundcloud.com/artist/track", transfer); err != nil {
 			cli, _ := os.ReadFile(fixtureLog)
 			t.Fatalf("public fixture: %v, extractor %s", err, cli)
 		}
-		if got := decodedFrames(t, ffmpeg, data); got != 60*onDemandRate {
+		data, err := os.ReadFile(filepath.Join(dir, "audio.mp3"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := decodedFrames(t, ffmpeg, data); got < 60*onDemandRate-2048 || got > 60*onDemandRate+2048 {
 			t.Fatalf("decoded %d frames, want the complete minute", got)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if hits["/audio4.m4s"] != 1 || hits["/audio28.m4s"] != 1 {
+			t.Fatalf("expected one full transfer: %v", hits)
 		}
 	})
 	t.Run("OnlyASongWithEverySegmentIsComplete", func(t *testing.T) {

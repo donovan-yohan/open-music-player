@@ -151,7 +151,7 @@ func TestHouseholdRadioFromUnpublishedIndex(t *testing.T) {
 			return nil, ctx.Err()
 		}
 	}
-	pool := db.NewRadioPool(f.db, idx, store, lookup, capture)
+	pool := db.NewRadioPool(f.db, idx, store, lookup, fixtureAcquirer(f, store, capture))
 	stop := pool.Start(t.Context())
 	defer stop()
 	f.router.catalog.Pool = pool

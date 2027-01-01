@@ -2,6 +2,7 @@ package processor
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/openmusicplayer/backend/internal/analyzer"
+	"github.com/openmusicplayer/backend/internal/catalog"
 	"github.com/openmusicplayer/backend/internal/db"
 )
 
@@ -20,11 +22,31 @@ type PostStoreAnalysisOrigin uint8
 const (
 	PostStoreDownload PostStoreAnalysisOrigin = iota + 1
 	PostStoreLibraryUpload
+	postStoreCatalog
 
 	postStoreDispatchTimeout = 5 * time.Second
 )
 
 var storedSourceSHA256 = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// AnalyzeKeptSong runs after Save commits, never for a recommendation or a
+// stream. A replay can recover a failed admission; the normal analysis claim
+// coalesces work across listeners. Dispatch failure cannot roll back a Keep.
+func (p *Processor) AnalyzeKeptSong(id int64, a catalog.Audio) {
+	if p.analysisCtx == nil || a.Rate <= 0 || a.Frames <= 0 {
+		return
+	}
+	track := &db.Track{
+		ID:                 id,
+		StorageKey:         sql.NullString{String: a.Key, Valid: true},
+		FileSizeBytes:      sql.NullInt64{Int64: a.Size, Valid: true},
+		StoredSourceSHA256: a.SHA256,
+		DurationMs:         sql.NullInt32{Int32: int32((int64(a.Frames)*1000 + int64(a.Rate)/2) / int64(a.Rate)), Valid: true},
+	}
+	if _, err := p.SchedulePostStoreAnalysis(p.analysisCtx, track, postStoreCatalog); err != nil {
+		log.Printf("Warning: audio analysis not scheduled for kept track %d", id)
+	}
+}
 
 // SchedulePostStoreAnalysis submits ordinary analysis after the canonical track
 // is committed. Upload callers must pass the winning stored track (including
@@ -42,12 +64,14 @@ func (p *Processor) SchedulePostStoreAnalysis(ctx context.Context, track *db.Tra
 		trigger = "post_download"
 	case PostStoreLibraryUpload:
 		trigger = "post_library_upload"
+	case postStoreCatalog:
+		trigger = "post_catalog_save"
 	default:
 		return false, fmt.Errorf("unsupported post-store analysis origin %d", origin)
 	}
-	upload := origin == PostStoreLibraryUpload
-	if track == nil || !track.StorageKey.Valid || track.StorageKey.String == "" || (upload && strings.TrimSpace(track.StorageKey.String) == "") {
-		if upload {
+	stored := origin == PostStoreLibraryUpload || origin == postStoreCatalog
+	if track == nil || !track.StorageKey.Valid || track.StorageKey.String == "" || (stored && strings.TrimSpace(track.StorageKey.String) == "") {
+		if stored {
 			return false, errors.New("post-upload analysis requires a canonical storage key")
 		}
 		return false, nil
@@ -55,7 +79,7 @@ func (p *Processor) SchedulePostStoreAnalysis(ctx context.Context, track *db.Tra
 	if p.analysisRepo == nil || p.analyzerClient == nil {
 		return false, nil
 	}
-	if upload {
+	if stored {
 		if p.analysisCtx == nil {
 			return false, errors.New("post-upload analysis dispatcher is unavailable")
 		}
@@ -69,6 +93,9 @@ func (p *Processor) SchedulePostStoreAnalysis(ctx context.Context, track *db.Tra
 		if err != nil {
 			return false, err
 		}
+		if origin == postStoreCatalog && (nullableString(canonical.SourceType) != "catalog" || canonical.StoredSourceSHA256 != track.StoredSourceSHA256) {
+			return false, errors.New("kept source differs from canonical catalog track")
+		}
 		track = canonical
 	}
 
@@ -79,13 +106,16 @@ func (p *Processor) SchedulePostStoreAnalysis(ctx context.Context, track *db.Tra
 		var err error
 		sourceFileHash, err = p.trackRepo.GetSourceFileHash(ctx, track.ID)
 		if err != nil {
-			if upload {
+			if stored {
 				return false, fmt.Errorf("read canonical upload source hash: %w", err)
 			}
 			log.Printf("Warning: failed to read canonical source hash for track %d: %v", track.ID, err)
 		}
 	}
-	if upload && !storedSourceSHA256.MatchString(sourceFileHash) {
+	if origin == postStoreCatalog && sourceFileHash != track.StoredSourceSHA256 {
+		return false, errors.New("kept source digest changed before dispatch")
+	}
+	if stored && !storedSourceSHA256.MatchString(sourceFileHash) {
 		return false, errors.New("post-upload analysis requires a persisted canonical SHA-256")
 	}
 	expectedAnalyzer, expectedVersion := p.analyzerIdentity()
@@ -104,7 +134,7 @@ func (p *Processor) SchedulePostStoreAnalysis(ctx context.Context, track *db.Tra
 		"source_type":      nullableString(track.SourceType),
 		"duration_ms":      req.DurationMs,
 	}
-	if upload {
+	if stored {
 		source["file_size_bytes"] = track.FileSizeBytes.Int64
 	} else {
 		req.SourceURL = nullableString(track.SourceURL)
@@ -125,7 +155,7 @@ func (p *Processor) SchedulePostStoreAnalysis(ctx context.Context, track *db.Tra
 	if !shouldSchedule {
 		return false, nil
 	}
-	if p.requireAnalyzerIdentity && (expectedAnalyzer == "" || (upload && expectedVersion == "")) {
+	if p.requireAnalyzerIdentity && (expectedAnalyzer == "" || (stored && expectedVersion == "")) {
 		// Keep the pending intent without dispatching an unversioned job.
 		// Existing identity reconciliation can mark this row stale once the
 		// analyzer identifies itself, then claim it through normal repair.
