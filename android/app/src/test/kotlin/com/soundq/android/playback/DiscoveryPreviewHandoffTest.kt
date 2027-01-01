@@ -56,6 +56,7 @@ import org.robolectric.util.reflector.Direct
 import org.robolectric.util.reflector.ForType
 import org.robolectric.util.reflector.Reflector.reflector
 import java.io.File
+import java.security.MessageDigest
 import java.time.Duration
 import java.util.concurrent.*
 import kotlin.coroutines.CoroutineContext
@@ -1818,6 +1819,73 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(listOf(0, 1, 1), station.streamed.toList())
     }
 
+    private enum class DuringSkip { End, Pause, Seek, Disable }
+    @Test fun contextualSkipJoinsNaturalEnd() = duringSkip(DuringSkip.End)
+    @Test fun contextualSkipYieldsToPause() = duringSkip(DuringSkip.Pause)
+    @Test fun contextualSkipYieldsToSeek() = duringSkip(DuringSkip.Seek)
+    @Test fun contextualSkipYieldsToOptOut() = duringSkip(DuringSkip.Disable)
+
+    private fun duringSkip(action: DuringSkip) = Fixture().use { f ->
+        val station = Station(f)
+        f.app.radioReply = { contextReply("""{"reason":"new_release","recording":${station.entry(0)}},{"reason":"new_release","recording":${station.entry(1)}}""") }
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        val queue = f.libraryQueue()
+        f.finishSong()
+        f.drain("first stream before $action") { f.hw.isPlaying(2) && f.player.isPlaying }
+        val first = requireNotNull(f.graph.catalogNow.value)
+        val release = CountDownLatch(1)
+        station.beforeCheck = { check(release.await(10, TimeUnit.SECONDS)) }
+        try {
+            f.graph.catalogListening!!.skip(first)
+            f.drain("next stream held") { 1 in station.checked }
+            when (action) {
+                DuringSkip.End -> { f.hw.eof(2); f.drain("end joins skip") { f.player.awaitingCatalog } }
+                DuringSkip.Pause -> { f.controller.pause(); f.drain("paused") { !f.player.playWhenReady } }
+                DuringSkip.Seek -> f.player.seekTo(500L)
+                DuringSkip.Disable -> f.chooseEnd(EndOfQueue.Off)
+            }
+        } finally { release.countDown() }
+        if (action == DuringSkip.End) {
+            f.drain("one successor") { f.hw.isPlaying(3) && !f.player.awaitingCatalog }
+        } else {
+            f.drain("$action cancels Next") { f.pendingPreview() == null && f.graph.catalogNow.value?.advancing == false }
+            f.settled()
+            assertEquals(first.occurrence, f.graph.catalogNow.value?.occurrence)
+            assertFalse(f.hw.isPlaying(3))
+        }
+        assertEquals(listOf(0, 1), station.streamed.toList())
+        assertEquals(queue.size, f.player.parkedQueue!!.items.size)
+    }
+
+    @Test fun contextualSkipToStreamFollowsTheSameRankOnce() = Fixture().use { f ->
+        val station = Station(f)
+        f.app.radioReply = { contextReply("""{"reason":"new_release","recording":${station.entry(0)}},{"reason":"new_release","recording":${station.entry(1)}},${ownedRank(17)}""") }
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        val queue = f.libraryQueue()
+        f.finishSong()
+        f.drain("first stream") { f.hw.isPlaying(2) && f.player.isPlaying }
+        val first = requireNotNull(f.graph.catalogNow.value)
+        assertTrue(first.radio)
+        val service = requireNotNull(f.graph.catalogListening)
+        service.skip(first); service.skip(first)
+        f.drain("next stream") { f.hw.isPlaying(3) && f.player.isPlaying }
+        f.settled()
+        val second = requireNotNull(f.graph.catalogNow.value)
+        assertTrue(second.radio)
+        assertSame(first.automaticPage, second.automaticPage)
+        assertEquals(listOf(0, 1), station.streamed.toList())
+        assertEquals(queue.size, f.player.parkedQueue!!.items.size)
+        service.skip(first)
+        assertSame(second, f.graph.catalogNow.value)
+        service.skip(second)
+        f.drain("back to the saved rank") {
+            f.player.isPlaying && f.player.currentMediaItem?.mediaMetadata?.extras?.getLong("trackId") == 17L && f.hw.isPlaying(f.ordinarySlot())
+        }
+        assertEquals(queue.size + 1, f.player.mediaItemCount)
+        assertNull(f.graph.catalogNow.value)
+        assertTrue(f.app.wirePaths.none { it.endsWith("/save") })
+    }
+
     @Test fun contextualNewSelectionBeforeStreamEndPreemptsAutomaticOwnedRank() = Fixture().use { f ->
         val station = Station(f)
         f.app.radioReply = { contextReply("""{"reason":"new_release","recording":${station.entry(0)}},${ownedRank(17)}""") }
@@ -2398,6 +2466,65 @@ class DiscoveryPreviewHandoffTest {
                 withContext(Dispatchers.IO) { owner.setMode(capture, EndOfQueue.Off) { true } }
             } == true
         }))
+    }
+
+    @Test fun streamsOnlyLateRankingCannotResumePlayback() = lateRanking(EndOfQueue.DiscoveryRadio)
+    @Test fun contextualLateRankingCannotResumePlayback() = lateRanking(EndOfQueue.ContextRadio)
+    @Test fun streamsOnlyRefillAfterRefusalDoesNotBuyTimeForRanking() = lateRanking(EndOfQueue.DiscoveryRadio, refill = true)
+
+    private fun lateRanking(mode: EndOfQueue, refill: Boolean = false) = Fixture().use { f ->
+        val station = Station(f)
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        val audio = station.audio
+        station.audio = { if (refill && it == 0) MockResponse.Builder().code(404).build() else audio(it) }
+        f.app.radioReply = {
+            val index = if (refill && station.streamed.isEmpty()) 0 else {
+                entered.countDown(); check(release.await(10, TimeUnit.SECONDS)); 1
+            }
+            contextReply("""{"reason":"same_artist","recording":${station.entry(index)}}""")
+        }
+        f.chooseEnd(mode)
+        val queue = f.libraryQueue()
+        f.settleEnd {
+            try {
+                finishSong()
+                drain("automatic ranking held") { entered.count == 0L }
+                main.idleFor(Duration.ofSeconds(16))
+            } finally { release.countDown() }
+        }
+        assertEquals(if (refill) listOf(0) else emptyList(), station.streamed.toList())
+        assertEquals(queue.last(), f.player.currentMediaItem)
+    }
+
+    @Test fun contextualColdStreamCanFinishAfterRankingDeadline() = coldStream(EndOfQueue.ContextRadio)
+    @Test fun streamsOnlyColdStreamCanFinishAfterRankingDeadline() = coldStream(EndOfQueue.DiscoveryRadio)
+    @Test fun streamsOnlyColdStreamCannotOutlivePreparationBudget() = coldStream(EndOfQueue.DiscoveryRadio, expire = true)
+
+    private fun coldStream(mode: EndOfQueue, expire: Boolean = false) = Fixture().use { f ->
+        val station = Station(f)
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        val audio = station.audio
+        station.audio = {
+            entered.countDown(); check(release.await(10, TimeUnit.SECONDS))
+            audio(it)
+        }
+        f.app.radioReply = { contextReply("""{"reason":"same_artist","recording":${station.entry(0)}}""") }
+        f.chooseEnd(mode)
+        val queue = f.libraryQueue()
+        val open: Fixture.() -> Unit = {
+            try {
+                finishSong()
+                drain("cold stream awaiting response") { entered.count == 0L }
+                main.idleFor(Duration.ofSeconds(if (expire) 91 else 25))
+            } finally { release.countDown() }
+        }
+        if (expire) f.settleEnd(open) else {
+            f.open()
+            f.drain("prepared stream plays") { f.hw.isPlaying(2) && f.player.isPlaying }
+            assertEquals(station.ids[0], f.graph.catalogNow.value?.song?.mbid)
+            assertEquals(queue, f.player.parkedQueue?.items)
+        }
+        assertEquals(listOf(0), station.streamed.toList())
     }
 
     @Test fun streamsOnlyMixEditDuringAutomaticRankingDiscardsOldPageAndContinues() = Fixture().use { f ->
@@ -4046,11 +4173,11 @@ class DiscoveryPreviewHandoffTest {
             repo.start()
             f.drain("listening store available") { repo.current(f.graph.session.version()) }
             f.hw.holdOrdinaryReady = true
+            f.hw.trackBindReadiness = true
             f.prepareOrdinary()
             f.drain("native load admitted before withholding journal IO") { f.hw.acceptedLoads.size == 1 }
             runBlocking { withTimeout(8000) { serial.lock() } }
             held = true
-            f.hw.trackBindReadiness = true
             f.hw.holdOrdinaryReady = false
             // A healthy poll cannot prove awaitDeckReady took its own snapshot.
             // Do not inject the output fault until that snapshot has been sampled.
@@ -5121,9 +5248,17 @@ class PreviewHandoffApplication : SoundQApplication() {
                 beforeOrdinary(item.mediaMetadata.extras!!.getLong("trackId"))
                 check(current()); return File.createTempFile("preview-ordinary", ".encoded", graph.directory.apply { mkdirs() }).apply { writeText(item.mediaId) }
             }
-            override fun acquire(item: MediaItem, current: () -> Boolean) = NativePlaybackSource.OwnedTemporary(
-                prepare(item, current), if (hardware.playAlongFixture) "a".repeat(64) else null,
-            )
+            override fun acquire(item: MediaItem, current: () -> Boolean): NativePlaybackSource.OwnedTemporary {
+                val file = prepare(item, current)
+                // Supply the download receipt for BindGate. Otherwise digest IO posts an earlier
+                // NativeListeningJournal.bind continuation indistinguishable from journal IO.
+                val digest = if (hardware.trackBindReadiness) {
+                    MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString("") { "%02x".format(it) }
+                } else null
+                return NativePlaybackSource.OwnedTemporary(
+                    file, if (hardware.playAlongFixture) "a".repeat(64) else null, contentSha256 = digest,
+                )
+            }
         }, accountObserverDispatcher = accountCollector ?: Dispatchers.Main)
 }
 

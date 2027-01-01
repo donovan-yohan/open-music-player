@@ -16,6 +16,66 @@ internal const val OWNED = """{"sourceId":"$SECOND","match":"owned","provider":"
 internal const val ADDED = """{"mbid":"$SONG","trackId":11,"playlistId":41,"saved":true,"added":true}"""
 
 class CatalogEditsTest {
+    @Test fun likeNeedsARealLikedReceiptAndNeverAcceptsAPlaylistOrOwnedTarget() = HttpsFixture().use { f ->
+        val api = f.catalogApi(); val owner = api.session.capture()!!
+        val song = catalogSong()
+        fun send(row: CatalogEntry = song, playlist: PlaylistId? = null) =
+            api.music.save(owner, row, playlist, like = true, dispatch = { true }) { true }
+        assertThrows(IllegalArgumentException::class.java) { send(playlist = PlaylistId(41)) }
+        assertThrows(IllegalArgumentException::class.java) { send(catalogSong(ownedEntry())) }
+        assertEquals(0, f.server.requestCount)
+        val ack = """{"mbid":"$SONG","trackId":11,"saved":true,"added":false"""
+        for (suffix in listOf("", ""","liked":false""", ""","liked":"true"""")) {
+            f.server.enqueue(catalogJSON("$ack$suffix}"))
+            assertThrows(SafeFailure::class.java) { send() }
+        }
+        f.server.enqueue(catalogJSON("""$ack,"liked":true}"""))
+        assertEquals(TrackId(11), send().track)
+    }
+
+    @Test fun likeRequiresVerifiedLikedMembershipAndReconcilesLostReplyWithoutReplay() = HttpsFixture().use { f ->
+        val api = f.catalogApi(); val owner = api.session.capture()!!
+        val jobs = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val refreshed = CopyOnWriteArrayList<AccountScope>()
+        val edits = CatalogEdits(api, jobs, { refreshed += it }) { _, _ -> error("Not a rejection") }
+        var song = catalogSong()
+        val ack = """{"mbid":"$SONG","trackId":11,"saved":true,"added":false,"liked":true}"""
+        val liked = ownedJson(100).replace("\"is_liked\":false", "\"is_liked\":true")
+        fun attempt(library: String, lost: Boolean = false): CatalogEdit {
+            f.server.enqueue(if (lost) MockResponse.Builder().code(503).addHeader("Retry-After", "0").build() else catalogJSON(ack))
+            f.server.enqueue(catalogJSON(catalogSources(OWNED, ownedEntry())))
+            f.server.enqueue(catalogJSON(library))
+            edits.like(owner, song) { true }
+            val result = runBlocking { withTimeout(5000) { edits.state.first { it?.busy == false } } }!!
+            assertEquals(CatalogDecision.Like, result.decision)
+            assertEquals(refreshed.size * 3, f.server.requestCount)
+            val post = f.server.takeRequest()
+            assertEquals("POST", post.method); assertEquals("/api/v1/catalog/recordings/$SONG/save", post.target)
+            assertEquals("""{"sourceId":"$COPY","like":true}""", post.body!!.utf8())
+            assertEquals("/api/v1/catalog/recordings/$SONG/sources", f.server.takeRequest().target)
+            assertEquals("GET", f.server.takeRequest().method)
+            return result
+        }
+        try {
+            edits.like(owner, song) { false }
+            edits.like(owner, catalogSong(ownedEntry())) { true }
+            edits.like(owner, song.withoutPlayback()) { true }
+            assertNull(edits.state.value)
+            assertEquals(MutationOutcome.Uncertain, attempt(ownedJson(100)).outcome)
+            assertEquals(MutationOutcome.Uncertain, attempt(liked.replace(SONG, CREDIT)).outcome)
+            assertEquals(MutationOutcome.Uncertain, attempt(ownedJson(100), lost = true).outcome)
+            assertEquals(MutationOutcome.Confirmed, attempt(liked).outcome)
+            song = catalogSong()
+            val result = attempt(liked, lost = true)
+            assertEquals(MutationOutcome.Confirmed, result.outcome)
+            assertEquals(TrackId(11), result.action(owner, song).trackId)
+            edits.like(owner, song) { true }; edits.keep(owner, song) { true }
+            assertSame(result, edits.state.value)
+            assertEquals(List(5) { owner }, refreshed.toList())
+            assertEquals(15, f.server.requestCount)
+        } finally { jobs.cancel() }
+    }
+
     @Test fun undoAfterNavigationUsesOnePostThenChecksTheCurrentRejectionAndNeverGrantsAudio() = HttpsFixture().use { f ->
         val api = f.catalogApi(); val owner = api.session.capture()!!
         val jobs = CoroutineScope(SupervisorJob() + Dispatchers.IO)

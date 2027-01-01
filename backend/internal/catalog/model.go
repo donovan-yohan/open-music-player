@@ -131,12 +131,14 @@ type Sources struct {
 }
 
 type Save struct {
+	Like       bool   `json:"like,omitempty"`
 	SourceID   string `json:"sourceId,omitempty"`
 	TrackID    int64  `json:"trackId,omitempty"`
 	PlaylistID int64  `json:"playlistId,omitempty"`
 }
 
 type Receipt struct {
+	Liked      bool   `json:"liked,omitempty"`
 	MBID       string `json:"mbid"`
 	TrackID    int64  `json:"trackId"`
 	PlaylistID int64  `json:"playlistId,omitempty"`

@@ -29,6 +29,7 @@ const catalogStreamPattern = "GET /api/v1/catalog/recordings/{mb_id}/stream"
 
 type CatalogOptions struct {
 	Repository             *db.CatalogRepository
+	Pool                   *db.RadioPool
 	MetadataIndex          *metadataindex.Index
 	PeerAccounts           map[uuid.UUID]bool
 	PeerSearch             func(context.Context, catalog.Record) ([]slskd.Listing, bool, error)
@@ -137,8 +138,11 @@ func (r *Router) registerCatalog() {
 	register("GET /api/v1/catalog/release-groups/{mb_id}/offers", 12*time.Second, h.offers)
 	register("POST /api/v1/catalog/recordings/{mb_id}/reject", 5*time.Second, h.reject)
 	register("POST /api/v1/catalog/recordings/{mb_id}/restore", 5*time.Second, h.restore)
-	register("POST /api/v1/catalog/recordings/{mb_id}/save", 20*time.Second, h.save)
-	register(catalogStreamPattern, 45*time.Second, h.stream)
+	// A cold offer may spend the full preparation window waiting for a
+	// worker. Leave room to verify and deliver the object or commit a Keep.
+	const preparedBudget = db.RadioPreparationWait + 20*time.Second
+	register("POST /api/v1/catalog/recordings/{mb_id}/save", preparedBudget, h.save)
+	register(catalogStreamPattern, preparedBudget, h.stream)
 	register("POST /api/v1/catalog/recommendations", 5*time.Second, h.recommend)
 }
 

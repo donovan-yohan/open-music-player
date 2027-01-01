@@ -180,8 +180,12 @@ class NativeSuccessorJournalTest {
         f.drain("registered controller sees exact [X, A, B] and X owes native seek ACK",
             advanceTime = { f.player.preparationSettled }) {
             projection.state.value.let { it.sourceQueueIncarnation != before.sourceQueueIncarnation && it.selectedOccurrence == x.mediaId && it.queue.size == 3 } &&
-                f.hardware.loads.size == 3 && f.player.playbackState == Player.STATE_READY
+                f.hardware.loads.size == 3 && f.player.preparationSettled && f.player.playbackState == Player.STATE_READY &&
+                NativeCallbackSnapshot.parse(f.player.nativeDiagnostics()).deck.let { it.ready && it.generation == f.hardware.loads.last().second }
         }
+        val loaded = NativeCallbackSnapshot.parse(f.player.nativeDiagnostics()).deck
+        assertTrue("X loaded with a native seek", loaded.initialSeekSequence > 0)
+        assertEquals("the renderer has not acknowledged X yet", 0L, loaded.appliedSeekSequence)
         val after = projection.state.value
         val append = checkNotNull(after.clockSeekAppend)
         assertEquals(request, append.request)

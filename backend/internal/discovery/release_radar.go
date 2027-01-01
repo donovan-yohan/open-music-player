@@ -25,6 +25,8 @@ type RadarDate struct {
 	Precision string `json:"precision"`
 }
 type RadarSong struct {
+	DurationMS              int       `json:"-"` // Only available on the publishing read.
+	ArtistMBIDs             []string  `json:"-"` // Provider order, not just the selected seeds.
 	RecordingMbid           string    `json:"recordingMbid"`
 	Title                   string    `json:"title"`
 	Artist                  string    `json:"artist"`
@@ -72,6 +74,7 @@ type RadarCoverage struct {
 	DeviceLocalCoverage   string   `json:"deviceLocalCoverage"`
 }
 type RadarPage struct {
+	JustPublished       bool          `json:"-"` // Only available on the publishing read.
 	PolicyVersion       string        `json:"policyVersion"`
 	GeneratedAt         time.Time     `json:"generatedAt"`
 	CalendarZone        string        `json:"calendarZone"`
@@ -217,7 +220,7 @@ func (s *RadarService) collect(ctx context.Context, user uuid.UUID, now time.Tim
 			}
 			// Only the credited IDs feed eligibility. Do not trigger remote
 			// artwork fetches or imply knowledge of a concrete edition.
-			track := musicbrainz.TrackResult{MBID: row.MBID, Title: row.Title, Artist: row.Artist, FirstReleaseDate: row.ReleaseDate}
+			track := musicbrainz.TrackResult{MBID: row.MBID, Title: row.Title, Artist: row.Artist, Duration: row.DurationMS, FirstReleaseDate: row.ReleaseDate}
 			for _, id := range row.ArtistMBIDs {
 				track.ArtistCredits = append(track.ArtistCredits, musicbrainz.ArtistCredit{MBID: id})
 			}
@@ -275,7 +278,16 @@ func (s *RadarService) collect(ctx context.Context, user uuid.UUID, now time.Tim
 			}
 			continue
 		}
-		song := RadarSong{RecordingMbid: id, Title: row.Title, Artist: row.Artist, CreditedSeedArtistMbids: credits, FirstRelease: date}
+		song := RadarSong{RecordingMbid: id, DurationMS: row.Duration, Title: row.Title, Artist: row.Artist, CreditedSeedArtistMbids: credits, FirstRelease: date}
+		if !row.ArtistCreditsTruncated {
+			for _, credit := range row.ArtistCredits {
+				if !radarID(credit.MBID) {
+					song.ArtistMBIDs = nil
+					break
+				}
+				song.ArtistMBIDs = append(song.ArtistMBIDs, credit.MBID)
+			}
+		}
 		// Optional search-result associations are metadata, never eligibility or
 		// audio authority. Do not enrich or substitute the edition's date.
 		if radarID(row.ReleaseGroupMBID) {

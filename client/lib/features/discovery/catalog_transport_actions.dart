@@ -75,15 +75,20 @@ class _SavedSongDiscoveryRadioState extends State<SavedSongDiscoveryRadio> {
 /// request settles, owns Keep, Skip and Exit.
 class CatalogTransportActions extends StatelessWidget {
   const CatalogTransportActions(
-      {super.key, required this.item, this.showNext = false});
+      {super.key,
+      required this.item,
+      this.showNext = false,
+      this.showLike = false});
   final MediaItem item;
   final bool showNext;
+  final bool showLike;
   @override
   Widget build(BuildContext context) {
     final audio = catalogAudioForItem(item)!;
     final playback = context.read<PlaybackState>();
     final radio = item.extras?['discoveryRadio'] == true;
     bool selected() => identical(playback.snapshot.currentMediaItem, item);
+    bool canKeep() => selected() && audio.available && !audio.kept;
     return Row(
         key: ObjectKey(audio),
         mainAxisSize: MainAxisSize.min,
@@ -103,9 +108,12 @@ class CatalogTransportActions extends StatelessWidget {
                         tooltip: 'In Library',
                         onPressed: null,
                         icon: Icon(Icons.check))
-                    : CatalogSaveButton(
-                        entry: audio.song,
-                        current: () => selected() && audio.available)),
+                    : Row(mainAxisSize: MainAxisSize.min, children: [
+                        CatalogSaveButton(entry: audio.song, current: canKeep),
+                        if (showLike && radio && audio.song.trackId == null)
+                          CatalogSaveButton(
+                              entry: audio.song, like: true, current: canKeep),
+                      ])),
           IconButton(
               tooltip: radio ? 'Leave radio' : 'End listening',
               icon: const Icon(Icons.close),

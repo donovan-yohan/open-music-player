@@ -9,6 +9,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:open_music_player/core/audio/playback_context.dart';
 import 'package:open_music_player/core/audio/playback_media_item_source.dart';
+import 'package:open_music_player/core/audio/playback_session.dart';
 import 'package:open_music_player/core/models/settings_model.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -154,8 +155,94 @@ void main() {
             .map((r) => r.data['mode']),
         ['playlist', 'playlist', 'mix', 'mix']);
   });
-  for (final command in ['pause', 'stop', 'exit', 'replace']) {
-    test('$command during mixed stream return supersedes autoplay', () async {
+  for (final saved in [true, false]) {
+    test('mixed radio skips once to the next rank, saved=$saved', () async {
+      final f = CatalogPlaybackFixture(
+          override: (o) => o.path == '/radio/recommendations'
+              ? jsonReply(ranked([
+                  stream(),
+                  if (saved)
+                    owned(12)
+                  else
+                    {
+                      'reason': 'new_release',
+                      'recording': song(id: nextId, source: nextCopy)
+                    }
+                ]))
+              : null)
+        ..accountId = 'A';
+      addTearDown(f.dispose);
+      final p = f.player
+        ..setDiscoveryRadioSource(f.catalog)
+        ..setEndOfQueueMode(EndOfQueueMode.contextRadio);
+      await p.playQueue([local(7)]);
+      f.advance(60001);
+      await pumpEventQueue();
+      expect(p.currentItem?.id, 'catalog:$songId');
+      final audio = catalogAudioForItem(p.currentItem)!;
+      expect(p.currentItem?.extras?['discoveryRadio'], isTrue);
+      expect(p.canSkipNext, isTrue);
+      await Future.wait([p.skipToNext(), p.skipToNext()]);
+      await pumpEventQueue();
+      expect(audio.available, isFalse);
+      expect(p.currentItem?.id, saved ? '12' : 'catalog:$nextId');
+      expect(p.isPlaying, isTrue);
+      expect(f.streamed, [copyId, if (!saved) nextCopy]);
+      if (!saved) await p.leaveCatalog();
+      expect(p.queue.map((item) => item.id), ['7', if (saved) '12']);
+    });
+  }
+  for (final saved in [true, false]) {
+    test('Next while a mixed song is starting is kept, saved=$saved', () async {
+      final f = CatalogPlaybackFixture(
+          override: (o) => o.path == '/radio/recommendations'
+              ? jsonReply(ranked([
+                  stream(),
+                  if (saved)
+                    owned(12)
+                  else
+                    {
+                      'reason': 'new_release',
+                      'recording': song(id: nextId, source: nextCopy)
+                    }
+                ]))
+              : null)
+        ..accountId = 'A';
+      addTearDown(f.dispose);
+      final p = f.player
+        ..setDiscoveryRadioSource(f.catalog)
+        ..setEndOfQueueMode(EndOfQueueMode.contextRadio);
+      await p.playQueue([local(7)]);
+      final starting = Completer<void>(), release = Completer<void>();
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+      });
+      f.playGate = () {
+        if (!starting.isCompleted) starting.complete();
+        return release.future;
+      };
+      f.advance(60001);
+      await starting.future.timeout(const Duration(seconds: 2));
+      expect(p.currentItem?.id, 'catalog:$songId');
+      expect(p.canSkipNext, isTrue);
+      final skipped = p.skipToNext();
+      await pumpEventQueue();
+      f.playGate = null;
+      release.complete();
+      await skipped;
+      await pumpEventQueue();
+      // The skipped song is spent, so it cannot come straight back.
+      expect(p.currentItem?.id, saved ? '12' : 'catalog:$nextId');
+      expect(p.isPlaying, isTrue);
+      expect(f.streamed, [copyId, if (!saved) nextCopy]);
+    });
+  }
+  for (final (command, skip) in [
+    for (final command in ['pause', 'stop', 'exit', 'replace'])
+      for (final skip in [false, true]) (command, skip),
+  ]) {
+    test('$command during mixed stream return supersedes autoplay, skip=$skip',
+        () async {
       final f = CatalogPlaybackFixture(
           override: (o) => o.path == '/radio/recommendations'
               ? jsonReply(ranked([stream(), owned(12)]))
@@ -176,7 +263,8 @@ void main() {
       // The queue publishes its restored row before the catalog loan settles.
       final restored =
           p.currentMediaItemStream.firstWhere((item) => item?.id == '7');
-      f.advance(60001);
+      final advancing = skip ? p.skipToNext() : null;
+      if (!skip) f.advance(60001);
       await restored.timeout(const Duration(seconds: 2));
       expect(audio.available, isTrue);
       await switch (command) {
@@ -185,6 +273,7 @@ void main() {
         'exit' => p.leaveCatalog(),
         _ => p.playTrack(local(21)),
       };
+      await advancing;
       await pumpEventQueue();
       expect(audio.available, isFalse);
       final replaced = command == 'replace';
@@ -527,6 +616,60 @@ void main() {
             .expand((r) => r.data['trackIds'] as List),
         isNot(contains(14)));
   });
+  for (final mode in [
+    EndOfQueueMode.discoveryRadio,
+    EndOfQueueMode.contextRadio,
+  ]) {
+    for (final cold in ['ranking', 'stream', 'expired stream']) {
+      testWidgets('$mode: waiting for $cold at queue end', (tester) async {
+        final held = Completer<void>();
+        final ranking = cold == 'ranking';
+        final f = CatalogPlaybackFixture(override: (o) async {
+          if (ranking
+              ? o.path == '/radio/recommendations'
+              : o.path.endsWith('/stream')) {
+            await held.future;
+          }
+          return null;
+        })
+          ..accountId = 'A';
+        final p = f.player
+          ..setDiscoveryRadioSource(f.catalog)
+          ..setEndOfQueueMode(mode);
+        try {
+          final start = p.playTrack(local(1));
+          await settleCatalog(tester);
+          await start;
+          f.advance(60001);
+          await settleCatalog(tester);
+          expect(p.snapshot.continuationDisposition,
+              ContinuationDisposition.waiting);
+          expect(f.streamed, ranking ? isEmpty : equals([nextCopy]));
+          await tester.pump(const Duration(seconds: 25));
+          if (cold == 'expired stream') {
+            await tester.pump(const Duration(seconds: 66));
+          }
+          await settleCatalog(tester);
+          final resumes = cold == 'stream';
+          expect(
+              p.snapshot.continuationDisposition,
+              resumes
+                  ? ContinuationDisposition.waiting
+                  : ContinuationDisposition.completed);
+          held.complete();
+          await settleCatalog(tester);
+          expect(p.currentItem?.id, resumes ? 'catalog:$nextId' : '1');
+          expect(p.isPlaying, resumes);
+          if (ranking) expect(f.streamed, isEmpty);
+        } finally {
+          if (!held.isCompleted) held.complete();
+          await settleCatalog(tester);
+          await finish(tester, f);
+        }
+      });
+    }
+  }
+
   for (final advancing in [false, true]) {
     test('streams only refills a revoked page at handoff: advancing=$advancing',
         () async {

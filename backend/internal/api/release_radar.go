@@ -15,6 +15,7 @@ import (
 )
 
 type ReleaseRadarHandlers struct {
+	WarmPreset PresetWarm
 	service    *discovery.RadarService
 	membership discovery.RadarMembershipReader
 	admitted   bool
@@ -24,7 +25,7 @@ type ReleaseRadarHandlers struct {
 // Admission is explicit at composition. Normal serving uses the shared daily
 // service after the owner's Discover-entry approval; requests cannot bypass it.
 func NewReleaseRadarHandlers(service *discovery.RadarService, membership discovery.RadarMembershipReader, admitted bool) *ReleaseRadarHandlers {
-	return &ReleaseRadarHandlers{service, membership, admitted, time.Now}
+	return &ReleaseRadarHandlers{service: service, membership: membership, admitted: admitted, now: time.Now}
 }
 func (h *ReleaseRadarHandlers) actor(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 	w.Header().Set("Cache-Control", "private, no-store")
@@ -74,6 +75,9 @@ func (h *ReleaseRadarHandlers) Releases(w http.ResponseWriter, r *http.Request) 
 	if err != nil || len(body) > 262144 {
 		writePlayEventError(w, 503, "RADAR_UNAVAILABLE", "release discovery is unavailable")
 		return
+	}
+	if !stale && page.JustPublished && h.WarmPreset.Enqueue != nil {
+		h.WarmPreset.release(r.Context(), user, page.Items)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(body)

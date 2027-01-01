@@ -29,9 +29,10 @@ internal fun CatalogNow.matches(playback: PlaybackProjection) = playback.source 
     val latest by graph.catalogEdits.state.collectAsStateWithLifecycle()
     val action = latest?.action(item.scope, item.song) ?: item.song
     val change = latest?.takeIf { it.copy == item.song.copy && graph.session.previewOwnerCurrent(it.scope) &&
-        it.decision == CatalogDecision.Keep && it.outcome != MutationOutcome.Confirmed }
+        it.decision.saves && (it.outcome != MutationOutcome.Confirmed ||
+            (it.decision == CatalogDecision.Like && action.trackId != null)) }
     val busy = latest?.let { it.busy && graph.session.previewOwnerCurrent(it.scope) } == true
-    val keep = item.song.canSave && item.song.copy != null && action === item.song
+    val keep = item.song.trackId == null && item.song.canSave && item.song.copy != null && action === item.song
     val active = { lifecycle.current() && visible() && item.matches(model.playback.value) &&
         graph.catalogNow.value === item && graph.session.discoveryCurrent(item.scope) }
     val save = { graph.catalogEdits.keep(item.scope, item.song, active) }
@@ -51,6 +52,9 @@ internal fun CatalogNow.matches(playback: PlaybackProjection) = playback.source 
         SoundQIconButton(SoundQIcon.More, "$label actions", { if (active()) open = true }, outlined = false)
         if (open) SoundQSheet(label, { open = false }, presentation = SoundQSheetPresentation.Actions) {
             if (status != label) CatalogNotice(status)
+            if (keep && item.radio) CatalogAction("Like and keep", SoundQIcon.Heart, enabled = !busy) {
+                graph.catalogEdits.like(item.scope, item.song, active)
+            }
             if (keep) CatalogAction("Keep", SoundQIcon.Plus, enabled = !busy, action = save)
             CatalogAction(if (item.radio) "Exit radio" else "Return to your queue", SoundQIcon.Back) { leave(); open = false }
         }

@@ -116,7 +116,7 @@ ResponseBody copies(
         {bool partial = false}) =>
     jsonReply({'recording': recording, 'sources': sources, 'partial': partial});
 ResponseBody libraryTrack(int id,
-        {String mbid = songId, bool verified = true}) =>
+        {String mbid = songId, bool verified = true, bool? liked}) =>
     jsonReply({
       'total': 1,
       'tracks': [
@@ -124,6 +124,7 @@ ResponseBody libraryTrack(int id,
           'id': id,
           'title': 'Stored $id',
           'mb_verified': verified,
+          if (liked != null) 'is_liked': liked,
           'mb_recording_id': mbid,
           'duration_ms': 220000
         }

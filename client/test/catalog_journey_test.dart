@@ -10,7 +10,13 @@ import 'package:open_music_player/app/desktop_theme.dart';
 import 'package:open_music_player/app/theme.dart';
 import 'package:open_music_player/core/api/api_client.dart';
 import 'package:open_music_player/core/audio/playback_media_item_source.dart';
+import 'package:open_music_player/core/download/download_state.dart';
 import 'package:open_music_player/core/models/settings_model.dart';
+import 'package:open_music_player/core/network/connectivity_service.dart';
+import 'package:open_music_player/core/services/library_service.dart';
+import 'package:open_music_player/core/services/liked_tracks_state.dart';
+import 'package:open_music_player/core/storage/offline_database.dart';
+import 'package:open_music_player/features/library/library_screen.dart';
 import 'package:open_music_player/features/player/player_screen.dart';
 import 'package:open_music_player/core/commands/command_registry.dart';
 import 'package:open_music_player/features/desktop/desktop_transport.dart';
@@ -44,8 +50,30 @@ Future<void> capture(WidgetTester tester, String name) async {
   });
 }
 
+class _Downloads extends ChangeNotifier implements DownloadState {
+  @override
+  DownloadProgress? getProgress(int trackId) => null;
+  @override
+  Future<bool> isDownloaded(int trackId) async => false;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _Online extends ChangeNotifier implements ConnectivityService {
+  @override
+  bool get isOnline => true;
+  @override
+  bool get isOffline => false;
+  @override
+  bool get isWifi => true;
+  @override
+  Future<bool> checkConnectivity() async => true;
+}
+
 Future<void> mount(WidgetTester tester, CatalogPlaybackFixture f,
     {bool playlist = false,
+    bool library = false,
+    LikedTracksState? likes,
     bool fullPlayer = false,
     double width = 1200}) async {
   if (_output.isNotEmpty) await loadFlightFonts(tester);
@@ -57,6 +85,14 @@ Future<void> mount(WidgetTester tester, CatalogPlaybackFixture f,
   await tester.pumpWidget(MultiProvider(
       providers: [
         Provider<ApiClient>.value(value: f.wire.api),
+        if (library) ...[
+          ChangeNotifierProvider<ConnectivityService>(create: (_) => _Online()),
+          ChangeNotifierProvider<DownloadState>(create: (_) => _Downloads()),
+          Provider.value(
+              value: OfflineDatabase(
+                  databaseProvider: () async => throw StateError('no db'))),
+        ],
+        if (likes != null) ChangeNotifierProvider.value(value: likes),
         ChangeNotifierProvider(
             create: (_) => QueueProvider(EmptyQueueApiClient())),
         ChangeNotifierProvider.value(value: f.player),
@@ -73,7 +109,9 @@ Future<void> mount(WidgetTester tester, CatalogPlaybackFixture f,
                   Expanded(
                       child: playlist
                           ? const PlaylistDetailScreen(playlistId: 14)
-                          : const SearchScreen()),
+                          : library
+                              ? const LibraryScreen()
+                              : const SearchScreen()),
                   if (width >= 960)
                     const DesktopTransport()
                   else
@@ -301,6 +339,198 @@ void main() {
         expect(f.player.isPlaying, isFalse);
         expect(f.wire.requests.where((o) => o.path.endsWith('/save')),
             hasLength(1));
+      } finally {
+        await finish(tester, f);
+      }
+    });
+  }
+  // A held Library response can keep the progress indicator animating.
+  Future<void> waitForRead(WidgetTester tester, bool Function() held) async {
+    for (var turn = 0; turn < 40 && !held(); turn++) {
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(held(), isTrue);
+  }
+
+  testWidgets('replacing an account retires the pending Library save reload',
+      (tester) async {
+    var kept = false;
+    var replaced = false;
+    final release = Completer<void>();
+    var held = false;
+    final f = CatalogPlaybackFixture(override: (o) async {
+      if (o.path == '/catalog/recordings/$nextId/save') {
+        kept = true;
+        return jsonReply({
+          'trackId': 16,
+          'mbid': nextId,
+          'saved': true,
+          'added': false,
+        });
+      }
+      if (o.path != '/library') return null;
+      if (o.queryParameters['track_id'] != null) {
+        return libraryTrack(16, mbid: nextId);
+      }
+      if (replaced) return libraryTrack(25);
+      if (!kept) return libraryTrack(7);
+      held = true;
+      await release.future;
+      return libraryTrack(16, mbid: nextId, liked: true);
+    });
+    final likes = LikedTracksState(LibraryService(f.wire.api));
+    addTearDown(likes.dispose);
+    await mount(tester, f, library: true, likes: likes);
+    try {
+      final selected = f.player.playTrack(local(7));
+      await settleCatalog(tester);
+      await selected;
+      await tap(tester, find.byTooltip('Start discovery radio'));
+      expect(find.text('Stored 7'), findsOneWidget);
+      await tester.tap(find.byTooltip('Keep in Library'));
+      await waitForRead(tester, () => held);
+      replaced = true;
+      await f.wire.storage
+          .saveTokens(accessToken: 'catalog-fixture', refreshToken: 'same');
+      await settleCatalog(tester);
+      expect(find.text('Stored 25'), findsOneWidget);
+      release.complete();
+      await settleCatalog(tester);
+      expect(find.text('Stored 25'), findsOneWidget);
+      expect(find.text('Stored 16'), findsNothing);
+      expect(likes.isLiked(16), isNull);
+    } finally {
+      if (!release.isCompleted) release.complete();
+      await finish(tester, f);
+    }
+  });
+  for (final like in [false, true]) {
+    testWidgets('open Library reflects confirmed radio save (Like: $like)',
+        (tester) async {
+      var kept = false;
+      final release = Completer<void>();
+      var holdRefresh = false;
+      var waiting = false;
+      final f = CatalogPlaybackFixture(override: (o) async {
+        if (o.path == '/catalog/recordings/$nextId/save') {
+          kept = true;
+          return jsonReply({
+            'trackId': 16,
+            'mbid': nextId,
+            'saved': true,
+            'added': false,
+            if (like) 'liked': true,
+          });
+        }
+        if (o.path != '/library') return null;
+        if (o.queryParameters['track_id'] != null) {
+          return libraryTrack(16, mbid: nextId, liked: like);
+        }
+        final data = jsonReply({
+          'total': kept ? 2 : 1,
+          'tracks': [
+            if (kept) {'id': 16, 'title': 'Saved pulse', 'is_liked': like},
+            {'id': 7, 'title': 'First pulse', 'is_liked': false},
+          ]
+        });
+        if (holdRefresh && !kept && o.queryParameters.containsKey('sort')) {
+          waiting = true;
+          await release.future;
+        }
+        return data;
+      });
+      final likes = LikedTracksState(LibraryService(f.wire.api));
+      addTearDown(likes.dispose);
+      await mount(tester, f, library: true, likes: likes);
+      try {
+        final selected = f.player.playTrack(local(7));
+        await settleCatalog(tester);
+        await selected;
+        await tap(tester, find.byTooltip('Start discovery radio'));
+        final list = find.byType(LibraryScreen);
+        Finder title(String s) =>
+            find.descendant(of: list, matching: find.text(s));
+        expect(title('First pulse'), findsOneWidget);
+        expect(title('Saved pulse'), findsNothing);
+        Future<void>? olderPage;
+        if (like) {
+          holdRefresh = true;
+          olderPage = tester
+              .widget<RefreshIndicator>(find.descendant(
+                  of: list, matching: find.byType(RefreshIndicator)))
+              .onRefresh();
+          await waitForRead(tester, () => waiting);
+        }
+        await tap(
+            tester,
+            find.byTooltip(
+                like ? 'Like and keep in Library' : 'Keep in Library'));
+        expect(find.byTooltip('In Library'), findsOneWidget);
+        expect(title('Saved pulse'), findsOneWidget);
+        release.complete();
+        await settleCatalog(tester);
+        await olderPage;
+        expect(title('Saved pulse'), findsOneWidget);
+        expect(title('First pulse'), findsOneWidget);
+        expect(likes.isLiked(16), like);
+        expect(f.wire.requests.where((r) => r.path.endsWith('/save')),
+            hasLength(1));
+      } finally {
+        if (!release.isCompleted) release.complete();
+        await finish(tester, f);
+      }
+    });
+  }
+  for (final width in [320.0, 960.0]) {
+    testWidgets('radio Like keeps the playing copy without restart at $width',
+        (tester) async {
+      final f = CatalogPlaybackFixture(
+          override: (o) => switch (o.path) {
+                '/catalog/recordings/$nextId/save' => jsonReply({
+                    'trackId': 16,
+                    'mbid': nextId,
+                    'saved': true,
+                    'added': false,
+                    'liked': true,
+                  }),
+                '/library' => libraryTrack(16, mbid: nextId, liked: true),
+                _ => null,
+              });
+      final likes = LikedTracksState(LibraryService(f.wire.api));
+      addTearDown(likes.dispose);
+      await mount(tester, f,
+          fullPlayer: width < 960, width: width, likes: likes);
+      try {
+        final selected = f.player.playTrack(local(7));
+        await settleCatalog(tester);
+        await selected;
+        final like = find.byTooltip('Like and keep in Library');
+        expect(like, findsNothing);
+        final dock = find.byType(width < 960 ? PlayerScreen : DesktopTransport);
+        Finder button(String label) =>
+            find.descendant(of: dock, matching: find.byTooltip(label));
+        await tester.ensureVisible(button('Start discovery radio'));
+        await tap(tester, button('Start discovery radio'));
+        final item = f.player.currentItem;
+        final plays = f.plays.length;
+        expect(button('Keep in Library'), findsOneWidget);
+        final beforeLike = likes.seedVersion;
+        await tester.ensureVisible(like);
+        await tap(tester, like);
+        final save =
+            f.wire.requests.where((r) => r.path.endsWith('/save')).single;
+        expect(save.path, '/catalog/recordings/$nextId/save');
+        expect(save.data, {'sourceId': nextCopy, 'like': true});
+        expect(likes.isLiked(16), isTrue);
+        // An earlier read of a copy kept on another device arrives last.
+        likes.seedValue(16, false, responseToSeedVersion: beforeLike);
+        expect(likes.isLiked(16), isTrue);
+        expect(f.wire.requests.last.path, '/library');
+        expect(f.player.currentItem, same(item));
+        expect(f.plays, hasLength(plays));
+        expect(button('In Library'), findsOneWidget);
+        expect(like, findsNothing);
       } finally {
         await finish(tester, f);
       }

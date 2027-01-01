@@ -101,7 +101,12 @@ func (r *CatalogRepository) Revoke(ctx context.Context, recording, source string
 func playbackGrant(ctx context.Context, q catalogReader, user uuid.UUID, recording, source string) (catalog.Audio, error) {
 	a := catalog.Audio{SourceID: source, RecordingID: recording}
 	err := q.QueryRowContext(ctx, `SELECT v.storage_key,v.source_file_hash,v.file_size_bytes,v.sample_rate,v.frames,v.can_save,v.expires_at
-  FROM catalog_entries e CROSS JOIN LATERAL (SELECT g.* `+activeGrant+` AND g.source_id=$3) v WHERE e.kind='song' AND e.mbid=$2`, user, recording, source).
+  FROM (
+  SELECT kind,mbid,duration_ms FROM catalog_entries WHERE kind='song' AND mbid=$2
+  AND NOT EXISTS(SELECT 1 FROM radio_media WHERE source_id=$3)
+  UNION ALL
+  SELECT 'song',m.recording_id,(m.record->>'durationMs')::integer `+offeredRecording+` AND m.source_id=$3
+  ) e CROSS JOIN LATERAL (SELECT g.* `+exactGrant+` AND g.source_id=$3) v`, user, recording, source).
 		Scan(&a.Key, &a.SHA256, &a.Size, &a.Rate, &a.Frames, &a.CanSave, &a.Expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return catalog.Audio{}, catalog.ErrNotFound

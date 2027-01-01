@@ -106,13 +106,36 @@ class MusicCatalogTest {
         val track = catalogSong(ENTRY.replace(""""sourceId":"$COPY","canSave":true""", """"trackId":11,"canSave":false"""))
         for (bad in listOf(ack.replace("20", "19"), ack.replace(SONG, GROUP), ack.replace("11", "12"))) {
             f.server.enqueue(catalogJSON(bad))
-            assertThrows(SafeFailure::class.java) { api.music.save(scope, track, PlaylistId(20), { true }) { true } }
+            assertThrows(SafeFailure::class.java) { api.music.save(scope, track, PlaylistId(20), dispatch = { true }) { true } }
         }
         f.server.enqueue(catalogJSON(ack))
-        assertFalse(api.music.save(scope, track, PlaylistId(20), { true }) { true }.added)
+        assertFalse(api.music.save(scope, track, PlaylistId(20), dispatch = { true }) { true }.added)
         val requests = List(f.server.requestCount) { f.server.takeRequest() }
         assertEquals(4, requests.count { it.method == "POST" })
         assertTrue(requests.takeLast(4).all { it.body!!.utf8() == """{"trackId":11,"playlistId":20}""" })
+    }
+
+    @Test fun onlyStreamAndSourceSaveWaitForColdPreparation() = HttpsFixture().use { f ->
+        val limits = mutableListOf<Pair<Int, Long>>()
+        val client = f.client.newBuilder().addNetworkInterceptor { chain ->
+            limits.add(chain.readTimeoutMillis() to chain.call().timeout().timeoutNanos())
+            chain.proceed(chain.request())
+        }.build()
+        val api = SoundQApi(f.catalogApi().session, client)
+        val scope = api.session.capture()!!
+        val song = catalogSong()
+        f.server.enqueue(catalogJSON(catalogSources()))
+        api.music.sources(scope, song.recording) { true }
+        f.server.enqueue(catalogAudio().build())
+        val input = api.catalogStream(scope, song.copy!!) { true }
+        try {
+            assertEquals(4608L, input.open().last())
+        } finally { input.close() }
+        f.server.enqueue(catalogJSON("""{"mbid":"$SONG","trackId":11,"saved":true,"added":false}"""))
+        assertTrue(api.music.save(scope, song, null, dispatch = { true }) { true }.saved)
+        assertEquals(3, limits.size)
+        assertTrue(limits.first().first <= 20_000 && limits.first().second <= TimeUnit.SECONDS.toNanos(20))
+        assertTrue(limits.drop(1).all { it.first > 65_000 && it.second in TimeUnit.SECONDS.toNanos(66)..TimeUnit.SECONDS.toNanos(90) })
     }
 
     @Test fun noExcerptRedirectDuplicateHeaderOrCrossOwnerStream() = HttpsFixture().use { f ->

@@ -15,8 +15,9 @@ The import supplies artists and songs for ranking. It does not add sources to th
 | Find a release | Optionally asks [Prowlarr](catalog-offers.md) about one selected album. No request to acquire it. |
 | Find more sources | Requests provider metadata for the selected recording. A possible match is not a verified stream. |
 | Wrong version / Undo | Hides one copy for you or reverses that exact choice. Other listeners, saved songs and other copies are unaffected. |
-| Play or skip a discovery track | Reads one approved object. No Library entry, download job or playlist write. |
+| Play or skip a discovery track | Moves the requested recording ahead of background work. No Library entry or playlist write. |
 | Keep | Adds the selected copy to your Library if retention is allowed. |
+| Like a discovery track | Keeps that copy and marks it as a favorite for you only. |
 | Add / Save and add | Adds an owned copy or saves and adds in one transaction, to your own private playlist only. |
 
 Studio, live and remix recordings can have the same name. SoundQ groups
@@ -68,7 +69,7 @@ verified the recovery.
 ## Discover without a published catalog
 
 When you check an Android release, start with songs in the Library but no
-published catalog. Try **Play beyond Library**. The app should explain that
+published catalog or connected household sources. Try **Play beyond Library**. The app should explain that
 radio beyond your Library is unavailable and keep the queue and suggestions.
 Choose **Play next** on a Library suggestion and turn on **Radio after queue**.
 Let the songs finish. Check that the suggestion plays, the playlist resumes,
@@ -306,14 +307,86 @@ A prior reservation is checked, not uploaded again. Inspect missing objects
 or revoked grants individually as described above. Granting a source never
 adds a track to a listener's Library.
 
+## Household radio
+
+Use this on a private server whose signed-in listeners can share one copy
+of a recording. Every account has its own Library, favorites and hidden
+sources. Connecting a source does not share anyone’s existing Library or
+private uploads. The server does not infer households from the network.
+
+Radio can now use the [metadata index](metadata-index.md) before the first
+catalog publication. A new recommendation can appear before the file is
+ready. The server prepares the first two new recordings in the background.
+Selecting a later one gives it priority and starts preparing its successor.
+If a source misses, the player can try another recommendation. A match in
+Discover or a successful preview alone cannot supply a full recording.
+
+### Connect a source
+
+Run `catalog-admin` with the explicit database and object store settings
+above. Use `radio-status` before and after changes. Pick an expiry inside
+your permission window and a nonsecret reference for the permission to
+play and retain the recordings. Without `-allow-save` the command refuses
+to connect. The upgrade enables no new provider by itself.
+
+```sh
+catalog-admin radio-status
+catalog-admin radio-connect -provider local -rights "$REFERENCE" -expires "$UNTIL" -allow-save
+catalog-admin radio-attach -origin "$ORIGIN_ID" -mbid "$RECORDING_ID" \
+  -artist-mbid "$ARTIST_ID" -artist "$ARTIST" -title "$TITLE" \
+  -sha256 "$REVIEWED_HEX_DIGEST" < approved.mp3
+```
+
+Use the origin UUID returned by `radio-connect` and an RFC 3339 expiry.
+The file must meet the [audio requirements](#audio-and-retention). A local
+file can fill an outstanding request with matching recording, artist, title
+and duration. It cannot replace an active upload or a ready copy. Keep your
+original file: unsaved attachments are temporary too.
+
+For automatic lookup, enable `DISCOVERY_PREVIEW_ON_DEMAND` and connect
+`youtube` (includes YouTube Music) or `soundcloud` separately with the same
+`radio-connect` options. Lookup can send the public recording ID to
+MusicBrainz and artist and title to Discover’s search providers. The worker
+checks the canonical upload, public availability and an explicit public
+domain or CC0 declaration before reading the audio. A missing declaration,
+ordinary upload license, private link or partial file does not qualify.
+The backend image includes the SoundCloud visibility adapter at
+`/usr/share/soundq/radio-plugins`. A bare server without that adapter
+cannot verify SoundCloud visibility. Manual previews do not use it.
+For other recordings use `radio-attach` with your own approved file.
+
+`catalog-admin radio-disconnect -origin "$ORIGIN_ID"` stops new access
+through that origin. Withdrawing a network source also cancels unresolved
+offers because they have no chosen provider yet. Refresh Radio to request
+new offers from the remaining sources. Reconnecting never revives an old
+offer. A replacement can serve the same recording without touching anyone’s
+kept Library file. Disconnect all network origins to stop automatic lookup;
+manual Discover search is independent.
+
+### What stays on disk
+
+* The server stores a single job and file per recording ID. Listeners
+  must each receive a recommendation before playing that copy. An offer
+  lasts 24 hours. A failed search cools down for 15 minutes.
+* Fresh Discover Weekly and New Releases pages can prepare up to 20
+  visible recordings each at low priority. Pages refresh on request.
+  Reading an old page does not submit it again.
+* Cleanup runs at startup and every ten minutes. It removes unsaved files
+  after seven days without use, or sooner near the 10 GB temporary budget.
+  Active offers and uploads protect their files. If protected files fill
+  the budget, new arrivals must wait for space.
+* Keep and Like reuse the same object. The first save removes it from the
+  temporary budget. Another listener saving it adds a membership, not a
+  second file. Cache cleanup never removes a promoted file.
+
 ## Radio and playlists
 
 Use [`POST /api/v1/radio/recommendations`](../backend/docs/radio-api.md)
 for playlist suggestions, Queue, song radio and Library listening. A choice
-is either a saved track or an authorized **full** recording. The server
+is either a saved track or an offer for a **full** recording. The server
 excludes playlist members, considers related recordings, artists and albums,
-and uses tempo and key when available. Automatic playback never uses a
-candidate upload, short preview or metadata-only result. Playing a song
+and uses tempo and key when available. Automatic playback requires a
+verified, authorized file, never a short preview or a search result. Playing a song
 does not require permission to save it.
 
 Older clients can still call `POST /api/v1/catalog/recommendations`. On that

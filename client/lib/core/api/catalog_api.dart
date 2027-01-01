@@ -23,6 +23,10 @@ part 'taste_api.dart';
 /// One authenticated lifetime. Keep only the last disposition so already open
 /// lists and the listening bar can update without re-running a search.
 final class CatalogApi {
+  // A cold stream or Keep may wait 45s for shared work, then verify and
+  // transfer the selected copy. Keep ordinary metadata requests short.
+  static const preparationBudget = Duration(seconds: 75);
+
   CatalogApi._(this.client, this.scope);
   static final _sessions = Expando<CatalogApi>();
   static CatalogApi? existing(ApiClient client) => _sessions[client];
@@ -143,9 +147,12 @@ final class CatalogApi {
     scope.changes.addListener(retire);
     // Chunked episodes are spooled on the server before it can send Content-Length.
     const transferBudget = Duration(minutes: 30);
-    final deadline = Timer(
-        download ? transferBudget : const Duration(seconds: 30),
-        () => token.cancel());
+    final prepares = path.startsWith('/catalog/recordings/') &&
+        (path.endsWith('/stream') ||
+            (path.endsWith('/save') && body?['sourceId'] != null));
+    final budget = prepares ? preparationBudget : const Duration(seconds: 30);
+    final deadline =
+        Timer(download ? transferBudget : budget, () => token.cancel());
     try {
       final response = await client.sessionRequest<ResponseBody>(scope, path,
           method: body == null ? 'GET' : 'POST',
@@ -158,6 +165,7 @@ final class CatalogApi {
           receiveTimeout: switch (path) {
             // The server can spend 15 seconds on paced MusicBrainz requests.
             _picksPath || _matchPath => const Duration(seconds: 20),
+            _ when prepares => const Duration(seconds: 70),
             _ => download ? transferBudget : null,
           },
           stillCurrent: active,
@@ -590,12 +598,15 @@ final class CatalogApi {
   /// The view and playlist visit admit the tap. Dispatch and readback belong
   /// to this account, the selected copy and the original playlist ID.
   Future<CatalogSave> save(CatalogEntry song,
-      {CatalogPlaylist? target, required bool Function() current}) async {
+      {CatalogPlaylist? target,
+      bool like = false,
+      required bool Function() current}) async {
     bool active() => allows(song);
     final playlistId = target?.playlist.id;
     _check(song.indexRef == null);
     final owned = song.trackId;
     _check(current() &&
+        (!like || (owned == null && target == null)) &&
         (target == null ||
             (identical(target._catalog, this) && target.isCurrent)) &&
         active() &&
@@ -614,6 +625,7 @@ final class CatalogApi {
                 'trackId': owned
               else
                 'sourceId': song.sourceId,
+              if (like) 'like': true,
               if (playlistId != null) 'playlistId': playlistId,
             },
             current: active);
@@ -633,6 +645,7 @@ final class CatalogApi {
       if (receipt case final data?) {
         final actual = _id(data['trackId']);
         if (data['mbid'] != song.mbid ||
+            (like && data['liked'] != true) ||
             data['playlistId'] != playlistId ||
             (playlistId != null && data['playlistId'] is! int) ||
             (owned != null && (actual != owned || data['saved'] != false)) ||
@@ -645,7 +658,9 @@ final class CatalogApi {
       }
       if (id == null) _invalid();
       final saved = song._withCopy(trackId: id);
-      await ownedTrack(saved, current: active);
+      final track = await ownedTrack(saved, current: active);
+      // Membership alone cannot reconcile a lost Like response.
+      if (like && track.isLiked != true) _invalid();
       Playlist? playlist;
       if (playlistId != null) {
         final detail = await _json('/playlists/$playlistId', current: active);

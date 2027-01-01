@@ -15,6 +15,7 @@ import '../../core/network/connectivity_service.dart';
 import '../../core/audio/playback_context.dart';
 import '../../core/audio/playback_state.dart';
 import '../../core/api/api_client.dart';
+import '../../core/api/catalog_api.dart';
 import '../../core/commands/app_command.dart';
 import '../../core/commands/command_registry.dart';
 import '../../core/commands/command_widgets.dart';
@@ -110,31 +111,73 @@ class _LibraryScreenState extends State<LibraryScreen> {
       _verificationFilter != VerificationFilter.all ||
       _filter.hasActiveFilters;
 
-  final ApiClient _apiClient = ApiClient();
+  // The offline Library can mount without the signed-in app shell.
+  late final ApiClient _apiClient = context.read<ApiClient?>() ?? ApiClient();
   late final services.LibraryService _libraryService =
       services.LibraryService(_apiClient);
+  CatalogApi? _catalog;
+  int _loadRevision = 0;
 
   @override
   void initState() {
     super.initState();
     _scrollController.addListener(_onScroll);
+    _apiClient.authSessionChanges.addListener(_bindCatalog);
+    _bindCatalog();
     _restoreSortThenLoad();
+  }
+
+  void _bindCatalog() {
+    final catalog = CatalogApi(_apiClient);
+    if (identical(catalog, _catalog)) return;
+    final previous = _catalog;
+    previous?.changes.removeListener(_onCatalogChange);
+    _catalog = catalog;
+    catalog.changes.addListener(_onCatalogChange);
+    if (previous == null) return;
+    // Invalidate pending list and count reads before the next session opens.
+    ++_loadRevision;
+    if (catalog.isCurrent) {
+      unawaited(_loadTracks());
+    } else {
+      setState(() {
+        _tracks = [];
+        _counts = {};
+        _totalCount = 0;
+        _hasMore = false;
+        _isLoadingMore = false;
+        _isLoading = false;
+      });
+    }
+  }
+
+  void _onCatalogChange() {
+    final change = _catalog?.changes.value;
+    // Only confirmed saves affect Library membership. Ask the server for
+    // the active sort and filters rather than inserting an unfiltered row.
+    if (change != null &&
+        change.entry.trackId != null &&
+        change.changedSource == null &&
+        change.entry.catalog.isCurrent &&
+        !_downloadedOnly &&
+        context.read<ConnectivityService>().isOnline) {
+      unawaited(_loadTracks(afterSave: true));
+    }
   }
 
   /// Restores the persisted sort selection (so it survives re-open) before the
   /// first fetch, then loads the initial page.
   Future<void> _restoreSortThenLoad() async {
     final restored = await _sortStore.load();
-    if (mounted) {
-      setState(() => _sortOption = restored);
-    } else {
-      _sortOption = restored;
-    }
+    if (!mounted) return;
+    _sortOption = restored;
     await _loadTracks();
   }
 
   @override
   void dispose() {
+    _apiClient.authSessionChanges.removeListener(_bindCatalog);
+    _catalog?.changes.removeListener(_onCatalogChange);
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     _searchController.dispose();
@@ -149,14 +192,20 @@ class _LibraryScreenState extends State<LibraryScreen> {
     }
   }
 
-  Future<void> _loadTracks() async {
-    // Reset to page 0 and clear the prior rows up-front so a sort/filter change
-    // shows the loading state instead of briefly flashing the old ordering.
+  Future<void> _loadTracks({bool afterSave = false}) async {
+    final revision = ++_loadRevision;
+    bool current() => mounted && revision == _loadRevision;
+    // A save can finish under an open page or a pending append. Keep the
+    // visible rows until replacement; retire all older page offsets now.
+    final retain = afterSave && _tracks.isNotEmpty;
     setState(() {
-      _isLoading = true;
+      _isLoading = !retain;
+      _isLoadingMore = retain;
       _hasError = false;
-      _tracks = [];
-      _hasMore = true;
+      if (!retain) {
+        _tracks = [];
+        _hasMore = true;
+      }
     });
 
     try {
@@ -164,8 +213,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
         try {
           final likedState = context.read<LikedTracksState>();
           final seedVersion = likedState.seedVersion;
-          final remote = await _loadRemoteTracks(offset: 0);
-          if (!mounted) return;
+          final remote = await _loadRemoteTracks(offset: 0, current: current);
+          if (!current() || remote == null) return;
           seedLikedTracksFromLibraryLoad(
             likedState: likedState,
             tracks: remote.tracks,
@@ -178,16 +227,22 @@ class _LibraryScreenState extends State<LibraryScreen> {
             _hasMore = _tracks.length < _totalCount;
             _counts = remote.counts;
             _isLoading = false;
+            _isLoadingMore = false;
           });
           return;
         } catch (_) {
+          if (!current()) return;
+          if (retain) {
+            setState(() => _isLoadingMore = false);
+            return;
+          }
           // Connectivity can report online while the API is unavailable. Keep
           // the Library useful by falling back to cached/offline tracks.
         }
       }
 
       final local = await _loadLocalTracks(offset: 0, includeCounts: true);
-      if (!mounted) return;
+      if (!mounted || revision != _loadRevision) return;
       seedLikedTracksFromLibraryLoad(
         likedState: context.read<LikedTracksState>(),
         tracks: local.tracks,
@@ -199,25 +254,31 @@ class _LibraryScreenState extends State<LibraryScreen> {
         _hasMore = _tracks.length < _totalCount;
         _counts = local.counts ?? _counts;
         _isLoading = false;
+        _isLoadingMore = false;
       });
     } catch (_) {
+      if (!current()) return;
       setState(() {
         _isLoading = false;
+        _isLoadingMore = false;
         _hasError = true;
       });
     }
   }
 
   Future<void> _loadMoreTracks() async {
-    if (_isLoadingMore || !_hasMore) return;
+    if (_isLoading || _isLoadingMore || !_hasMore) return;
+    final revision = _loadRevision;
+    bool current() => mounted && revision == _loadRevision;
 
     setState(() => _isLoadingMore = true);
     try {
       if (!_downloadedOnly && context.read<ConnectivityService>().isOnline) {
         final likedState = context.read<LikedTracksState>();
         final seedVersion = likedState.seedVersion;
-        final remote = await _loadRemoteTracks(offset: _tracks.length);
-        if (!mounted) return;
+        final remote =
+            await _loadRemoteTracks(offset: _tracks.length, current: current);
+        if (!current() || remote == null) return;
         seedLikedTracksFromLibraryLoad(
           likedState: likedState,
           tracks: remote.tracks,
@@ -236,7 +297,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
         offset: _tracks.length,
         includeCounts: false,
       );
-      if (!mounted) return;
+      if (!mounted || revision != _loadRevision) return;
       seedLikedTracksFromLibraryLoad(
         likedState: context.read<LikedTracksState>(),
         tracks: local.tracks,
@@ -248,7 +309,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
         _isLoadingMore = false;
       });
     } catch (_) {
-      setState(() => _isLoadingMore = false);
+      if (current()) setState(() => _isLoadingMore = false);
     }
   }
 
@@ -281,10 +342,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
         List<Track> tracks,
         int total,
         Map<VerificationFilter, int> counts,
-      })> _loadRemoteTracks({required int offset}) async {
-    // Capture the counts client before any await so we don't reach through
-    // BuildContext across an async gap.
-    final apiClient = context.read<ApiClient>();
+      })?> _loadRemoteTracks({
+    required int offset,
+    required bool Function() current,
+  }) async {
     final offlineDatabase = context.read<OfflineDatabase>();
     bool? mbVerified;
     switch (_verificationFilter) {
@@ -309,6 +370,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
       query: _filter.query,
       fields: services.LibraryService.libraryListFields,
     );
+    if (!current()) return null;
     unawaited(
       cacheRemoteLibraryTrackMetadata(
         offlineDatabase: offlineDatabase,
@@ -317,7 +379,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
 
     final counts = offset == 0
-        ? await _loadRemoteCounts(apiClient)
+        ? await _loadRemoteCounts(_apiClient)
         : Map<VerificationFilter, int>.from(_counts);
 
     return (tracks: page.tracks, total: page.total, counts: counts);

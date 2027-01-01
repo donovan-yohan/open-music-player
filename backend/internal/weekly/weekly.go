@@ -162,6 +162,7 @@ func (s *Service) Read(ctx context.Context, user uuid.UUID, clock func() time.Ti
 		return Page{}, e
 	}
 	if page.BatchID != nil {
+		page.JustPublished = true
 		return s.filter(ctx, user, page, clock())
 	}
 	return page, nil
@@ -256,7 +257,7 @@ func (s *Service) generate(ctx context.Context, user uuid.UUID, st *State, h His
 			if !valid || len(credits) == 0 {
 				continue
 			}
-			item := Item{RecordingMbid: r.MBID, Title: r.Title, Artist: r.Artist, ArtistMbids: credits, PrimaryArtistMbid: credits[0], ReasonCodes: []string{}, Components: []Component{}, Provenance: []Provenance{{Provider: "musicbrainz", RetrievedAt: now}}, Feedback: neutral(r.MBID, st.Epoch)}
+			item := Item{RecordingMbid: r.MBID, DurationMS: r.Duration, Title: r.Title, Artist: r.Artist, ArtistMbids: credits, PrimaryArtistMbid: credits[0], ReasonCodes: []string{}, Components: []Component{}, Provenance: []Provenance{{Provider: "musicbrainz", RetrievedAt: now}}, Feedback: neutral(r.MBID, st.Epoch)}
 			if old, ok := candidates[r.MBID]; ok {
 				p.Coverage.Excluded.Duplicate++
 				if old.Title != item.Title || old.PrimaryArtistMbid != item.PrimaryArtistMbid || strings.Join(old.ArtistMbids, ",") != strings.Join(item.ArtistMbids, ",") {

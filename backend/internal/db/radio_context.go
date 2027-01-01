@@ -28,6 +28,7 @@ type radioWindow struct {
 	profile            taste.Index
 	groups             []radio.PlaylistGroup
 	published          bool
+	discover           bool
 	selected, personal []catalog.Seed
 }
 
@@ -43,6 +44,11 @@ func (r *LibraryRepository) RadioCandidates(ctx context.Context, user uuid.UUID,
 	}
 	defer tx.Rollback()
 	w := radioWindow{request: req, seedIDs: req.Seeds(), excluded: []string{}, blocked: []string{}}
+	if r.radioPool != nil && req.Context().Kind != "" && req.Context().Sources != "library" {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM radio_origins WHERE enabled AND expires_at>now())`).Scan(&w.discover); err != nil {
+			return nil, nil, err
+		}
+	}
 	if err := w.load(ctx, tx, user, r.radioArtistAlgorithm); err != nil {
 		if errors.Is(err, catalog.ErrNotFound) {
 			return nil, nil, nil
@@ -70,6 +76,13 @@ func (r *LibraryRepository) RadioCandidates(ctx context.Context, user uuid.UUID,
 			return nil, nil, fmt.Errorf("read radio recordings: %w", err)
 		}
 		candidates = append(candidates, streams...)
+	}
+	if w.discover {
+		more, err := r.proposals(ctx, tx, user, w, seeds, candidates)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read radio discovery: %w", err)
+		}
+		candidates = append(candidates, more...)
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, nil, fmt.Errorf("commit radio snapshot: %w", err)
@@ -124,6 +137,9 @@ func (w *radioWindow) load(ctx context.Context, tx *sql.Tx, user uuid.UUID, algo
 	}
 	w.excluded = append(w.excluded, c.ExcludeMBIDs...)
 	if _, err = readPublication(ctx, tx); errors.Is(err, catalog.ErrUnpublished) {
+		if w.discover {
+			return w.offeredSeed(ctx, tx, user)
+		}
 		if c.Sources == "catalog" {
 			return catalog.ErrUnpublished
 		}
@@ -141,6 +157,9 @@ func (w *radioWindow) load(ctx context.Context, tx *sql.Tx, user uuid.UUID, algo
 			return err
 		}
 		if c.SeedMBID != "" && len(w.selected) != 1 {
+			if w.discover {
+				return w.offeredSeed(ctx, tx, user)
+			}
 			return catalog.ErrNotFound
 		}
 	}

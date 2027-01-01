@@ -287,7 +287,7 @@ class SoundQLibraryService : MediaLibraryService() {
         session=MediaLibrarySession.Builder(this,transport,Callback()).setBitmapLoader(artwork).setSessionActivity(activity).build()
         graph.contextStarts.discoveryPreview = previewHandoff
         (player as? NativeCallbackPlayer)?.let { native ->
-            catalogListening = CatalogListening(graph, native, jobs, ::mayPreview, { radio?.retire() }, ::playPreparedPreview) { page, row, wire, valid ->
+            catalogListening = CatalogListening(graph, native, jobs, ::mayPreview, { radio?.retire() }, ::playPreparedPreview) { page, row, from, wire, valid ->
                 val track = row.track
                 if (!valid() || !QueuePolicy.acceptsAppend(ordinaryItems().size, 1)) return@CatalogListening false
                 val item = resolve(listOf(MediaItem.Builder().setMediaId(track.id.value.toString()).build()), remoteTrack = track)
@@ -301,7 +301,7 @@ class SoundQLibraryService : MediaLibraryService() {
                         putString("radioToken", page.token)
                     }
                     val next = item.buildUpon().setMediaMetadata(item.mediaMetadata.buildUpon().setExtras(extras).build()).build()
-                    installed = native.continueContextRadio(next, wire, valid)
+                    installed = native.continueContextRadio(next, from, wire, valid)
                     installed
                 } finally {
                     if (!installed) grants.remove(uri)

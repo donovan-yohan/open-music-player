@@ -307,7 +307,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   bool get shuffleEnabled => _shuffleEnabled;
   LoopMode get loopMode => _queueController.loopMode;
   bool get _shuffleEnabled => _queueController.shuffleEnabled;
-  bool get canSkipNext => _catalog?.radio ?? _queueController.canSkipNext;
+  bool get canSkipNext => _catalog?.canSkip ?? _queueController.canSkipNext;
   bool get canSkipPrevious => _queueController.canSkipPrevious;
   bool get hasPreviousInPlayOrder => _queueController.hasPreviousInPlayOrder;
 
@@ -1742,8 +1742,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     if (buffer != null) {
       bool current() => _queueController.isCurrentDiscoveryExhaustion(event);
       if (!current()) return;
-      if (buffer.page != null && !buffer.radio && !buffer.exhausted) {
-        await _resumeAfterStream(event, buffer);
+      if (buffer.mixed && !buffer.exhausted) {
+        await _resumeAfterStream(buffer, end: event);
         return;
       }
       if (!buffer.radio) return leaveCatalog();
@@ -3448,7 +3448,11 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<void> skipToNext() async {
     final buffer = _catalog;
     if (buffer != null) {
-      if (buffer.radio) {
+      if (buffer.mixed &&
+          buffer.canSkip &&
+          _catalogIntent?.installed != false) {
+        await _resumeAfterStream(buffer);
+      } else if (buffer.radio) {
         await _listen(buffer, current: () => true, advancing: true);
       }
       return;

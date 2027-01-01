@@ -19,13 +19,16 @@ func (h *CatalogHandlers) stream(w http.ResponseWriter, r *http.Request, user uu
 	if h.Objects == nil {
 		return nil, catalog.ErrUnavailable
 	}
+	mbid, id := r.PathValue("mb_id"), q.Get("sourceId")
+	if err = h.Pool.Await(r.Context(), user, mbid, id); err != nil {
+		return nil, err
+	}
 	select {
 	case h.transfers <- struct{}{}:
 		defer func() { <-h.transfers }()
 	default:
 		return nil, catalog.ErrUnavailable
 	}
-	mbid, id := r.PathValue("mb_id"), q.Get("sourceId")
 	grant, err := h.Repository.Audio(r.Context(), user, mbid, id)
 	if err != nil {
 		return nil, err
@@ -68,13 +71,19 @@ func (h *CatalogHandlers) stream(w http.ResponseWriter, r *http.Request, user uu
 
 func (h *CatalogHandlers) save(w http.ResponseWriter, r *http.Request, user uuid.UUID) (any, error) {
 	var in catalog.Save
-	seen, err := catalogBody(w, r, map[string]any{"trackId": &in.TrackID, "sourceId": &in.SourceID, "playlistId": &in.PlaylistID})
+	seen, err := catalogBody(w, r, map[string]any{"trackId": &in.TrackID, "sourceId": &in.SourceID, "playlistId": &in.PlaylistID, "like": &in.Like})
+	if seen["like"] && (!in.Like || !seen["sourceId"] || seen["playlistId"]) {
+		return nil, catalog.ErrInvalid
+	}
 	if err != nil || seen["trackId"] == seen["sourceId"] || (seen["trackId"] && (in.TrackID <= 0 || !seen["playlistId"])) || (seen["playlistId"] && in.PlaylistID <= 0) || (seen["sourceId"] && !catalog.ValidID(in.SourceID)) {
 		return nil, catalog.ErrInvalid
 	}
 	mbid := r.PathValue("mb_id")
 	var grant catalog.Audio
 	if in.SourceID != "" {
+		if err = h.Pool.Await(r.Context(), user, mbid, in.SourceID); err != nil {
+			return nil, err
+		}
 		grant, err = h.inspectKeep(r, user, mbid, in.SourceID)
 		if err != nil {
 			return nil, err

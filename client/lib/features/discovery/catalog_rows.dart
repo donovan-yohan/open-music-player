@@ -10,6 +10,7 @@ import '../../core/api/catalog_api.dart';
 import '../../core/api/recommendation_page.dart';
 import '../../core/audio/playback_state.dart';
 import '../../core/audio/playback_media_item_source.dart';
+import '../../core/services/liked_tracks_state.dart';
 import '../../shared/formatters/byte_formatter.dart';
 import '../../shared/formatters/source_quality_formatter.dart';
 import '../../shared/widgets/app_snack_bar.dart';
@@ -83,10 +84,12 @@ class CatalogSaveButton extends StatefulWidget {
   const CatalogSaveButton(
       {super.key,
       required this.entry,
+      this.like = false,
       this.target,
       this.onSaved,
       this.current});
   final CatalogEntry entry;
+  final bool like;
   final CatalogPlaylist? target;
   final ValueChanged<CatalogSave>? onSaved;
   final bool Function()? current;
@@ -100,6 +103,9 @@ class _CatalogSaveButtonState extends State<CatalogSaveButton> {
   Future<void> _save() async {
     final entry = widget.entry;
     final target = widget.target;
+    final like = widget.like;
+    final likes = like ? context.read<LikedTracksState?>() : null;
+    final version = likes?.seedVersion;
     final catalog = entry.catalog;
     final route = ModalRoute.of(context);
     bool current() =>
@@ -116,8 +122,11 @@ class _CatalogSaveButtonState extends State<CatalogSaveButton> {
         : RecommendationPage.existing(catalog, target.playlist.id);
     setState(() => _saving = true);
     try {
-      final result =
-          await catalog.save(entry, target: target, current: current);
+      final result = await catalog.save(entry,
+          target: target, like: like, current: current);
+      if (catalog.isCurrent && likes != null && version != null) {
+        likes.confirmLike(result.trackId, startedAt: version);
+      }
       // Determine feedback ownership before publishing the new membership:
       // the receipt itself retires the originating suggestion.
       final showReceipt = current();
@@ -140,9 +149,11 @@ class _CatalogSaveButtonState extends State<CatalogSaveButton> {
       if (mounted && current()) {
         catalogFeedback(
             context,
-            target == null
-                ? 'Could not confirm save. Check Library.'
-                : 'Could not confirm add. Check the playlist.');
+            like
+                ? 'Could not confirm Like. Check Liked songs.'
+                : target == null
+                    ? 'Could not confirm save. Check Library.'
+                    : 'Could not confirm add. Check the playlist.');
       }
     } finally {
       if (mounted) setState(() => _saving = false);
@@ -159,7 +170,9 @@ class _CatalogSaveButtonState extends State<CatalogSaveButton> {
             ? 'In Library'
             : playlist
                 ? (owned ? 'Add to playlist' : 'Save and add')
-                : 'Keep in Library',
+                : widget.like
+                    ? 'Like and keep in Library'
+                    : 'Keep in Library',
         onPressed: _saving || done ? null : _save,
         icon: _saving
             ? const SizedBox.square(
@@ -168,7 +181,9 @@ class _CatalogSaveButtonState extends State<CatalogSaveButton> {
                 ? Icons.check
                 : playlist
                     ? Icons.playlist_add
-                    : Icons.add));
+                    : widget.like
+                        ? Icons.favorite_border
+                        : Icons.add));
   }
 }
 

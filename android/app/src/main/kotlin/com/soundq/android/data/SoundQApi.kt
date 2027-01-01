@@ -55,6 +55,9 @@ internal fun DiscoveryCalls.awaitPlaybackRead(scope: AccountScope, current: () -
 
 // A chunked publisher has to finish before the server can send the episode length.
 private const val EPISODE_TRANSFER_MINUTES = 30
+// 45s of shared preparation and 20s for validation and transfer on the server.
+internal const val CATALOG_HEADER_SECONDS = 70
+internal const val CATALOG_CALL_SECONDS = 75L
 
 /** Only authenticated HTTP path. Response bodies/credentials/signed URLs never enter errors or logs. */
 class SoundQApi internal constructor(
@@ -69,7 +72,7 @@ class SoundQApi internal constructor(
         libraryOwnershipReadback: (AccountScope) -> Unit = {},
     ) : this(session, client, intakeReceipts, libraryOwnershipReadback, { null })
     private class WireGuard(val originalImport: Boolean = false, private val singleExchange: Boolean = false,
-        val originalUpload: Boolean = false, val valid: () -> Boolean) {
+        val originalUpload: Boolean = false, val preparesRecording: Boolean = false, val valid: () -> Boolean) {
         private val entered=AtomicBoolean(false)
         val uploadEntered get() = entered.get()
         fun check(isCanceled: () -> Boolean) {
@@ -106,6 +109,8 @@ class SoundQApi internal constructor(
                 r.url.encodedPath == "/api/v1/me/discovery/releases")
             val previewRead=r.method=="POST"&&r.url.encodedPath=="/api/v1/discovery/preview"
             val readChain=when {
+                r.tag(WireGuard::class.java)?.preparesRecording == true ->
+                    chain.withReadTimeout(CATALOG_HEADER_SECONDS, TimeUnit.SECONDS)
                 r.tag(WireGuard::class.java)?.originalImport==true -> if(r.method=="POST")
                     chain.withReadTimeout(95,TimeUnit.SECONDS).withWriteTimeout(66,TimeUnit.SECONDS)
                     else chain.withReadTimeout(30,TimeUnit.SECONDS)
@@ -212,7 +217,9 @@ class SoundQApi internal constructor(
         } else {
             { valid() && (dispatchValid?.invoke() ?: true) }
         }
-        val requestGuard = WireGuard(originalImport, singleExchange, originalUpload = originalBody != null, valid = guard)
+        val sourceSave = method == "POST" && indexWrite.matches(pathOnly) && pathOnly.endsWith("/save") && body?.get("sourceId") != null
+        val requestGuard = WireGuard(originalImport, singleExchange, originalUpload = originalBody != null,
+            preparesRecording = sourceSave, valid = guard)
         val request = Request.Builder().url(url).tag(WireGuard::class.java,requestGuard).header("Accept","application/json")
         val enrichment = method == "POST" && path == LOCAL_ENRICHMENT_PATH
         if (indexed) request.cacheControl(CacheControl.Builder().noCache().noStore().build())
@@ -248,6 +255,7 @@ class SoundQApi internal constructor(
                 sent.header("Idempotency-Key") == submitted.header("Idempotency-Key")
         }
         if(originalImport)call.timeout().timeout(if(method=="POST")100 else 32,TimeUnit.SECONDS)
+        if(sourceSave)call.timeout().timeout(CATALOG_CALL_SECONDS, TimeUnit.SECONDS)
         val cancel=call::cancel
         if(calls!=null&&!calls.track(cancel))throw SafeFailure(SafeFailure.Reason.Retired)
         try {
@@ -953,7 +961,9 @@ class SoundQApi internal constructor(
             attemptedAccess=access
             val sent = java.util.concurrent.atomic.AtomicBoolean()
             val request = Request.Builder().apply(configure)
-                .tag(WireGuard::class.java, WireGuard {pendingCurrent() && session.discoveryDispatchCurrent(scope,access) && sent.compareAndSet(false,true)})
+                .tag(WireGuard::class.java, WireGuard(preparesRecording = expected != null) {
+                    pendingCurrent() && session.discoveryDispatchCurrent(scope,access) && sent.compareAndSet(false,true)
+                })
                 .header("Authorization", "Bearer $access")
                 .cacheControl(CacheControl.Builder().noCache().noStore().build())
                 .header("Accept", "audio/mpeg").header("Accept-Encoding", "identity")

@@ -360,11 +360,15 @@ COPY THIRD_PARTY_NOTICES.txt /usr/share/licenses/soundq/THIRD_PARTY_NOTICES.txt
 # Use yt-dlp's system plugin directory so the normal Discover invocation picks
 # up the SoundCloud search-only override without changing provider budgets.
 COPY yt-dlp/soundq/yt_dlp_plugins/extractor/soundq_soundcloud_search.py /etc/yt-dlp/plugins/soundq/yt_dlp_plugins/extractor/soundq_soundcloud_search.py
+# Only full Radio acquisition explicitly enables this root-owned directory.
+COPY yt-dlp/radio/soundq/yt_dlp_plugins/extractor/soundq_radio.py /usr/share/soundq/radio-plugins/soundq/yt_dlp_plugins/extractor/soundq_radio.py
 
 USER appuser
 RUN --network=none /app/catalog-admin --help
 RUN --network=none --mount=type=bind,source=yt-dlp/check-soundcloud-search.py,target=/tmp/check-soundcloud-search.py \
     python3 -B /tmp/check-soundcloud-search.py
+RUN --network=none --mount=type=bind,source=yt-dlp/check-radio.py,target=/tmp/check-radio.py \
+    python3 -IB /tmp/check-radio.py
 # Reported by GET /sysinfo. Kept last so a new commit reuses every layer above.
 ARG SOURCE_COMMIT=""
 ENV OMP_SOURCE_COMMIT=$SOURCE_COMMIT

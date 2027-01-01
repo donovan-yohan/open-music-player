@@ -255,14 +255,14 @@ internal class NativeCallbackPlayer(
         }
     }
 
-    /** Keep the ended selection until the spare decoder confirms this exact source. */
-    internal suspend fun continueContextRadio(item: MediaItem, wire: () -> Boolean, current: () -> Boolean): Boolean {
+    /** Keep the ended queue or its temporary radio song until the spare decoder confirms this source. */
+    internal suspend fun continueContextRadio(item: MediaItem, from: String?, wire: () -> Boolean, current: () -> Boolean): Boolean {
         if (released || !intent || repeat != Player.REPEAT_MODE_OFF || naturalCommands != null ||
             previewPreparation != null || arrangement != null || cueReserved || !current()) return false
         val parked = preview
         if (parked == null) {
-            if (playback != Player.STATE_ENDED || immediateSuccessor() != null) return false
-        } else if (!awaitingCatalog || parked.input.expected == null || !parked.queue.cursor.ended) return false
+            if (from != null || playback != Player.STATE_ENDED || immediateSuccessor() != null) return false
+        } else if (from == null || selected()?.mediaId != from || parked.input.expected == null || !parked.queue.cursor.ended) return false
         val previous = parked?.queue?.items ?: items
         val next = previous + item
         validate(next)

@@ -7,6 +7,8 @@ import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import com.soundq.android.AppGraph
 import com.soundq.android.data.AccountScope
+import com.soundq.android.data.CATALOG_CALL_SECONDS
+import com.soundq.android.data.DiscoveryPreviewInput
 import com.soundq.android.data.Track
 import com.soundq.android.data.ContextRadio
 import com.soundq.android.data.RadioPick
@@ -19,7 +21,29 @@ import com.soundq.android.data.discovery.*
 import com.soundq.android.data.preferences.EndOfQueue
 import com.soundq.android.playback.nativeengine.NativeCallbackPlayer
 import java.util.UUID
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.*
+
+private const val RADIO_RANKING_MS = 15_000L
+
+// One automatic handoff owns the deadline, including all of its retries and refills.
+private class RadioDeadline : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<RadioDeadline>
+    var opening: DiscoveryPreviewInput? = null // service Main only
+}
+
+private suspend fun withRadioDeadline(advance: suspend () -> Unit) {
+    withTimeoutOrNull(RADIO_RANKING_MS + CATALOG_CALL_SECONDS * 1_000L) {
+        val deadline = RadioDeadline()
+        val ranking = launch(start = CoroutineStart.UNDISPATCHED) {
+            delay(RADIO_RANKING_MS)
+            // A queued load or a previous failed stream cannot extend a metadata read.
+            if (deadline.opening?.requestActive != true) this@withTimeoutOrNull.cancel()
+        }
+        try { withContext(deadline) { advance() } } finally { ranking.cancel() }
+    }
+}
 
 internal sealed interface CatalogPlay {
     class One(val song: CatalogEntry) : CatalogPlay
@@ -38,7 +62,7 @@ internal class CatalogNow(val scope: AccountScope, val song: CatalogEntry, val o
 internal class CatalogListening(
     private val graph: AppGraph, private val player: NativeCallbackPlayer, private val jobs: CoroutineScope,
     private val admitted: (AccountScope) -> Boolean, private val retireTail: () -> Unit, private val play: () -> Unit,
-    private val continueOwned: suspend (ContextRadio, RadioRecommendation, () -> Boolean, () -> Boolean) -> Boolean,
+    private val continueOwned: suspend (ContextRadio, RadioRecommendation, String?, () -> Boolean, () -> Boolean) -> Boolean,
 ) : Player.Listener {
     private class Station(val page: ContextRadio, val autoCurrent: (() -> Boolean)?, private val sourceCurrent: () -> Boolean = { true }) {
         private val valid = page.captureMode()
@@ -124,9 +148,11 @@ internal class CatalogListening(
         librarySelection = if (playWhenReady && player.parkedQueue == null) graph.contextStarts.observeSelection() else null
         val item = now ?: return
         if (!selected(item)) return
-        if (follow != null && player.awaitingCatalog) {
-            if (!playWhenReady) follow?.pending?.cancel()
-            else if (!ended(item.occurrence)) player.releaseCatalog(item.occurrence)
+        follow?.let { route ->
+            if (!playWhenReady) {
+                route.pending?.cancel()
+                if (item.advancing) now = item.stationState()
+            } else if (player.awaitingCatalog && !ended(item.occurrence)) player.releaseCatalog(item.occurrence)
             return
         }
         if (!item.radio) return
@@ -140,7 +166,13 @@ internal class CatalogListening(
     }
     override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
         val item = now ?: return
-        if (reason == Player.DISCONTINUITY_REASON_SEEK && selected(item) && item.radio && player.playWhenReady) {
+        if (reason != Player.DISCONTINUITY_REASON_SEEK || !selected(item) || !item.radio) return
+        follow?.let { route ->
+            route.pending?.cancel()
+            if (item.advancing) now = item.stationState()
+            return
+        }
+        if (player.playWhenReady) {
             cancelNext()
             val resumed = item.stationState()
             now = resumed; prime(resumed)
@@ -197,7 +229,7 @@ internal class CatalogListening(
             // or late automatic read leaves the queue at its end, without trying another mode.
             jobs.launch(Dispatchers.Main) {
                 try {
-                    withTimeoutOrNull(15_000) {
+                    withRadioDeadline {
                         start(scope, CatalogPlay.Radio(CatalogSeed.Page(page)),
                             PreviewLifetime(::current, ::wire), autoCurrent = ::optedIn)
                     }
@@ -207,18 +239,18 @@ internal class CatalogListening(
         }
     }
 
-    /** Only a confirmed natural end enters here. No selection or grant is made while browsing. */
-    private fun advanceContext(route: Follow, from: CatalogNow?, ended: () -> Boolean) {
+    /** A natural end or Next on its exact temporary successor. Browsing never enters here. */
+    private fun advanceContext(route: Follow, from: CatalogNow?, requested: () -> Boolean) {
         val page = route.page
         val command = graph.contextStarts.observeIntent()
         val scope = page.scope
         fun authorized() = command() && route.enabled() && graph.session.remoteCurrent(scope) && graph.session.discoveryCurrent(scope)
-        fun current() = authorized() && graph.catalogListening === this && admitted(scope) && ended()
+        fun current() = authorized() && graph.catalogListening === this && admitted(scope) && requested()
         val previous = route.pending
         route.pending = jobs.launch(Dispatchers.Main) {
             try {
-                withTimeoutOrNull(15_000) {
-                    if (!current()) return@withTimeoutOrNull
+                withRadioDeadline {
+                    if (!current()) return@withRadioDeadline
                     val queue = player.parkedQueue?.items ?: (0 until player.mediaItemCount).map(player::getMediaItemAt)
                     val selected = player.parkedQueue?.index ?: player.currentMediaItemIndex
                     val queued = queue.mapIndexedNotNull { index, item ->
@@ -229,25 +261,25 @@ internal class CatalogListening(
                     val job = currentCoroutineContext().job
                     val budget = RadioReadBudget()
                     repeat(RADIO_PAGE_LIMIT) {
-                        if (!job.isActive || !current()) return@withTimeoutOrNull
+                        if (!job.isActive || !current()) return@withRadioDeadline
                         val mode = page.captureMode()
                         fun wire() = authorized() && mode()
                         val rows = page.load(page.continuation(), queued, budget = budget) { job.isActive && wire() }?.rows
                         if (!mode()) return@repeat
-                        if (rows.isNullOrEmpty()) return@withTimeoutOrNull
+                        if (rows.isNullOrEmpty()) return@withRadioDeadline
                         for (row in rows) {
                             val head = page.state.value
                             fun live() = job.isActive && current() && mode() && page.current(head) && head.rows?.firstOrNull() === row
                             if (!live()) return@repeat
                             val accepted = when (row) {
-                                is RadioRecommendation -> row.track.id !in queued && continueOwned(page, row, ::wire, ::live)
+                                is RadioRecommendation -> row.track.id !in queued && continueOwned(page, row, from?.occurrence, ::wire, ::live)
                                 is RadioPick.Stream -> install(scope, row.recording, null, null, ::wire, ::live, route)
                             }
                             if (!accepted && !live()) return@repeat
                             page.consume(head, row)
                             if (accepted) {
                                 if (row is RadioRecommendation) librarySelection = graph.contextStarts.observeSelection()
-                                return@withTimeoutOrNull
+                                return@withRadioDeadline
                             }
                         }
                     }
@@ -257,8 +289,10 @@ internal class CatalogListening(
             finally {
                 if (route.pending === coroutineContext.job) {
                     route.pending = null
-                    if (from != null && selected(from) && player.awaitingCatalog && player.playWhenReady)
-                        player.releaseCatalog(from.occurrence)
+                    if (from != null && owns(from)) {
+                        if (player.awaitingCatalog && player.playWhenReady) player.releaseCatalog(from.occurrence)
+                        else if (from.advancing) now = from.stationState()
+                    }
                 }
             }
         }
@@ -267,9 +301,9 @@ internal class CatalogListening(
 
     fun onEndModeChanged() {
         val item = now ?: return
-        if (follow?.enabled() == false && selected(item) && player.awaitingCatalog) {
+        if (follow?.enabled() == false && selected(item)) {
             follow?.pending?.cancel()
-            player.releaseCatalog(item.occurrence)
+            exhausted(item)
             return
         }
         if (station?.enabled() != false || !selected(item)) return
@@ -374,6 +408,8 @@ internal class CatalogListening(
                 } && valid()
             } finally { input.onStandbyCancelled = null }
         }
+        val deadline = currentCoroutineContext()[RadioDeadline]
+        deadline?.opening = input
         incoming = id
         val accepted = try {
             // The standby job finishes before native Play. Carry the setting check,
@@ -384,13 +420,16 @@ internal class CatalogListening(
         // A missing Library receipt is not a bad song. Do not reopen the stream or try another rank.
         catch (e: NativeCallbackPlayer.PreviewHandoffUnavailable) { throw e }
         catch (_: Exception) { false }
-        finally { if (incoming == id) incoming = null }
+        finally {
+            deadline?.opening = null
+            if (incoming == id) incoming = null
+        }
         if (!accepted) return false
         next = null
         station = route
         follow = contextual
         route?.exclude(song)
-        val installed = CatalogNow(scope, song, id, route != null,
+        val installed = CatalogNow(scope, song, id, route != null || contextual != null,
             automaticPage = contextual?.page ?: route?.takeIf { it.autoCurrent != null }?.page)
         now = installed
         if (!selected(installed)) return false
@@ -448,6 +487,8 @@ internal class CatalogListening(
         }
         continuation?.let { route ->
             if (!route.enabled()) return false
+            // A slow explicit skip can outlast the outgoing stream. Keep its single request.
+            if (item.advancing && route.pending?.isActive == true) return true
             advanceContext(route, item) { selected(item) && player.awaitingCatalog && player.playWhenReady }
             return true
         }
@@ -468,6 +509,13 @@ internal class CatalogListening(
 
     fun skip(item: CatalogNow) {
         if (!owns(item) || !item.radio || item.advancing || !player.playWhenReady) return
+        follow?.let { route ->
+            if (player.awaitingCatalog || !route.enabled() || item.exhausted) return
+            val advancing = item.stationState(advancing = true)
+            now = advancing
+            advanceContext(route, advancing) { owns(advancing) && player.playWhenReady }
+            return
+        }
         if (!advance(item)) exit(item)
     }
 

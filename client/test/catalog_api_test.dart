@@ -355,6 +355,52 @@ void main() {
     await expectLater(api.browse(query: 'stale'), throwsStateError);
     expect(wire.requests, hasLength(1));
   });
+  testWidgets('cold radio headers can follow a full preparation window',
+      (tester) async {
+    final audioReply = Completer<ResponseBody>();
+    final saveReply = Completer<ResponseBody>();
+    final wire = CatalogWire((o) async => switch (o.path) {
+          '/catalog/search' => page([song()]),
+          '/catalog/recordings/$songId/stream' => await audioReply.future,
+          '/catalog/recordings/$songId/save' => await saveReply.future,
+          '/library' => libraryTrack(16, liked: true),
+          _ => jsonReply({}, 404)
+        });
+    final api = CatalogApi(wire.api);
+    final browsing = api.browse(query: 'signal');
+    await settleCatalog(tester);
+    final entry = (await browsing).results.single;
+    expect(wire.requests.last.receiveTimeout, const Duration(seconds: 10));
+    Future<void> waitForHeaders(String route) async {
+      await settleCatalog(tester);
+      final request = wire.requests.last;
+      expect(request.path, '/catalog/recordings/$songId/$route');
+      await tester.pump(const Duration(seconds: 46));
+      expect(request.cancelToken?.isCancelled, isFalse);
+      expect(request.receiveTimeout, greaterThan(const Duration(seconds: 65)));
+    }
+
+    final stream = api.stream(entry, current: () => true);
+    await waitForHeaders('stream');
+    audioReply.complete(fullSong());
+    await settleCatalog(tester);
+    final audio = await stream;
+    expect(audio.available, isTrue);
+    audio.release();
+    final saving = api.save(entry, like: true, current: () => true);
+    await waitForHeaders('save');
+    saveReply.complete(jsonReply({
+      'mbid': songId,
+      'trackId': 16,
+      'saved': true,
+      'added': false,
+      'liked': true,
+    }));
+    await settleCatalog(tester);
+    expect((await saving).trackId, 16);
+    expect(wire.requests.where((r) => r.method == 'POST'), hasLength(1));
+  });
+
   test(
       'only the indicated full stereo copy can be consumed; release revokes all ranges',
       () async {
@@ -432,6 +478,50 @@ void main() {
       await expectLater(
           api.stream(entry, current: () => true), throwsFormatException);
       expect(wire.requests, hasLength(2));
+    });
+  }
+  for (final scenario in [
+    'missing',
+    'false',
+    'unliked',
+    'lost',
+    'lost-unliked'
+  ]) {
+    test('Like needs a confirmed favorite without replay: $scenario', () async {
+      final wire = CatalogWire((o) => switch (o.path) {
+            '/catalog/search' => page([song()]),
+            '/catalog/recordings/$songId/save' => scenario.startsWith('lost')
+                ? jsonReply({}, 502)
+                : jsonReply({
+                    'mbid': songId,
+                    'trackId': 16,
+                    'saved': true,
+                    'added': false,
+                    if (scenario != 'missing') 'liked': scenario != 'false',
+                  }),
+            '/catalog/recordings/$songId/sources' =>
+              copies(song(trackId: 16, source: null), []),
+            '/library' =>
+              libraryTrack(16, liked: !scenario.endsWith('unliked')),
+            _ => jsonReply({}, 404)
+          });
+      final api = CatalogApi(wire.api);
+      final entry = (await api.browse(query: 'signal')).results.single;
+      final target = api.privatePlaylist(
+          Playlist.fromJson(playlistDetail()), api.scope, () => true)!;
+      await expectLater(
+          api.save(entry, target: target, like: true, current: () => true),
+          throwsStateError);
+      final result = api.save(entry, like: true, current: () => true);
+      if (scenario == 'lost') {
+        expect((await result).trackId, 16);
+        expect(api.changes.value?.entry.trackId, 16);
+      } else {
+        await expectLater(result, throwsFormatException);
+        expect(api.changes.value, isNull);
+      }
+      expect(wire.requests.where((r) => r.method == 'POST').single.data,
+          {'sourceId': copyId, 'like': true});
     });
   }
   test(

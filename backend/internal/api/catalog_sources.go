@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"reflect"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/openmusicplayer/backend/internal/catalog"
+	"github.com/openmusicplayer/backend/internal/db"
 )
 
 // Public URLs can disappear after discovery. To reject one we require proof it
@@ -91,10 +93,17 @@ func (h *CatalogHandlers) sources(_ http.ResponseWriter, r *http.Request, user u
 	ref := q.Get("indexRef")
 	var extra []catalog.Source
 	var observed *catalog.Record
+	var offer *db.RadioLookup
 	var partial bool
 	if ref != "" || q.Has("lookup") {
 		record, err := h.sourceRecord(r.Context(), catalog.Song, mbid, ref)
-		if err != nil {
+		if ref == "" && errors.Is(err, catalog.ErrNotFound) {
+			offer, err = h.Pool.OfferedRecord(r.Context(), user, mbid)
+			if err != nil {
+				return nil, err
+			}
+			record = offer.Record
+		} else if err != nil {
 			return nil, err
 		}
 		observed = &record
@@ -109,8 +118,17 @@ func (h *CatalogHandlers) sources(_ http.ResponseWriter, r *http.Request, user u
 		}
 	}
 	var reply catalog.Sources
+	peerLookup := true
 	if ref == "" {
 		reply, err = h.Repository.Sources(r.Context(), user, mbid, observed, extra)
+		peerLookup = err == nil
+		if offer != nil {
+			offer.Links = extra
+		} else if observed != nil && err != nil {
+			// Never apply a vanished publication's results to a household offer.
+			return nil, err
+		}
+		reply, err = h.Pool.Presented(r.Context(), user, mbid, reply, err, offer)
 	} else {
 		reply, err = h.Repository.IndexSources(r.Context(), user, *observed, ref, extra)
 	}
@@ -118,7 +136,9 @@ func (h *CatalogHandlers) sources(_ http.ResponseWriter, r *http.Request, user u
 		return nil, err
 	}
 	reply.Partial = partial
-	reply.SoulseekSearchID = h.peerSelection(user, reply.Recording.Identity, ref)
+	if peerLookup {
+		reply.SoulseekSearchID = h.peerSelection(user, reply.Recording.Identity, ref)
+	}
 	if ref == "" {
 		h.presented.record(user, reply)
 	}

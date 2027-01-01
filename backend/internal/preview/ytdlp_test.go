@@ -477,7 +477,11 @@ func TestYTDLPRealToolsBoundedFirstSection(t *testing.T) {
 					w.WriteHeader(http.StatusNotFound)
 					return
 				}
-				_, _ = w.Write([]byte(`{"id":12345,"permalink_url":"https://soundcloud.com/artist/track","title":"Synthetic tone","duration":60000,"media":{"transcodings":[{"url":"https://api-v2.soundcloud.com/transcode/hls","preset":"aac_96k","format":{"protocol":"hls","mime_type":"audio/mp4; codecs=\"mp4a.40.2\""}}]}}`))
+				license := "all-rights-reserved"
+				if r.URL.Path == "/resolve" {
+					license = "cc-zero"
+				}
+				_, _ = fmt.Fprintf(w, `{"id":12345,"license":%q,"policy":"ALLOW","sharing":"public","permalink_url":"https://soundcloud.com/artist/track","title":"Synthetic tone","duration":60000,"media":{"transcodings":[{"url":"https://api-v2.soundcloud.com/transcode/hls","preset":"aac_96k","format":{"protocol":"hls","mime_type":"audio/mp4; codecs=\"mp4a.40.2\""}}]}}`, license)
 				return
 			case "/transcode/hls":
 				_, _ = w.Write([]byte(`{"url":"https://fixture.media-streaming.soundcloud.cloud/audio.m3u8"}`))
@@ -548,12 +552,23 @@ func TestYTDLPRealToolsBoundedFirstSection(t *testing.T) {
 	local.StartTLS()
 	defer local.Close()
 
-	// SoundCloud uses the unmodified extractor and fixture HTTPS replies.
+	// SoundCloud uses real extraction against fixture HTTPS replies. Only
+	// Radio asks for the adapter; outside the image use the checkout's copy.
+	plugins, err := filepath.Abs("../../yt-dlp/radio")
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	// YouTube uses real dispatch but an injected extraction result. Both
 	// keep yt-dlp's flags, format selector, and external FFmpeg downloader.
 	fixtureLog := filepath.Join(t.TempDir(), "fixture-stderr")
 	tool = previewPythonShim(t, python, "fixture-ytdlp", `
-import os
+import os, sys
+plugins = `+strconv.Quote(plugins)+`
+if '--plugin-dirs' in sys.argv and os.path.isdir(plugins):
+    i = sys.argv.index('--plugin-dirs') + 1
+    assert sys.argv[i] == '/usr/share/soundq/radio-plugins'
+    sys.argv[i] = plugins
 os.environ['SSL_CERT_FILE'] = `+strconv.Quote(cert)+`
 import subprocess
 # The adapter reads this log too, so copy it instead of redirecting it.
@@ -691,9 +706,8 @@ os.execv(`+strconv.Quote(ffmpeg)+`, [`+strconv.Quote(ffmpeg)+`, *args])
 		}
 		assertNoPreviewWork(t, root)
 	})
-	t.Run("OnlyASongWithEverySegmentIsComplete", func(t *testing.T) {
-		root := t.TempDir()
-		t.Setenv("TMPDIR", root)
+	songAdapter := func(t *testing.T) ytdlpPreview {
+		t.Helper()
 		// Unlike the shim above, this one leaves stderr to the adapter.
 		songFF := previewPythonShim(t, python, "gap-ffmpeg", `
 import os, sys
@@ -703,9 +717,36 @@ args[i:i]=['-ca_file',`+strconv.Quote(cert)+`]
 os.environ['SSL_CERT_FILE']=`+strconv.Quote(cert)+`
 os.execv(`+strconv.Quote(ffmpeg)+`, [`+strconv.Quote(ffmpeg)+`, *args])
 `)
-		adapter := ytdlpPreview{executable: tool, ffmpeg: songFF, dial: func(ctx context.Context, _ string) (net.Conn, error) {
+		return ytdlpPreview{executable: tool, ffmpeg: songFF, dial: func(ctx context.Context, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", local.Listener.Addr().String())
 		}}
+	}
+	t.Run("RadioRequiresPublicUploadBeforeReadingMedia", func(t *testing.T) {
+		adapter := songAdapter(t)
+		c := &Catalog{active: make(chan struct{}, 1), song: adapter.streamSong}
+		mu.Lock()
+		hits, transferred = map[string]int{}, 0
+		mu.Unlock()
+		data, err := c.CaptureSong(t.Context(), "https://api.soundcloud.com/tracks/12345")
+		mu.Lock()
+		requests := len(hits)
+		mu.Unlock()
+		if !errors.Is(err, errPreviewSource) || len(data) != 0 || requests != 0 {
+			t.Fatalf("restricted: %v, bytes=%d media requests=%d", err, len(data), requests)
+		}
+		data, err = c.CaptureSong(t.Context(), "https://soundcloud.com/artist/track")
+		if err != nil {
+			cli, _ := os.ReadFile(fixtureLog)
+			t.Fatalf("public fixture: %v, extractor %s", err, cli)
+		}
+		if got := decodedFrames(t, ffmpeg, data); got != 60*onDemandRate {
+			t.Fatalf("decoded %d frames, want the complete minute", got)
+		}
+	})
+	t.Run("OnlyASongWithEverySegmentIsComplete", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv("TMPDIR", root)
+		adapter := songAdapter(t)
 		s := httptest.NewServer(&Catalog{active: make(chan struct{}, maxConcurrent), fetch: adapter.fetch, song: adapter.streamSong})
 		defer s.Close()
 		shape, _ := newSongShape(60)

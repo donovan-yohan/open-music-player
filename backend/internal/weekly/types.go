@@ -87,6 +87,7 @@ type Provenance struct {
 	RetrievedAt time.Time `json:"retrievedAt"`
 }
 type Item struct {
+	DurationMS        int          `json:"-"` // Only available on the publishing read.
 	RecordingMbid     string       `json:"recordingMbid"`
 	Title             string       `json:"title"`
 	Artist            string       `json:"artist"`
@@ -117,6 +118,7 @@ type Coverage struct {
 	Excluded             Excluded `json:"excluded"`
 }
 type Page struct {
+	JustPublished                  bool       `json:"-"` // Only available on the publishing read.
 	ContractVersion                string     `json:"contractVersion"`
 	Status                         string     `json:"status"`
 	WeekStart                      time.Time  `json:"weekStart"`

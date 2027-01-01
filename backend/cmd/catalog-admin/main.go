@@ -42,6 +42,7 @@ func main() {
 func run(ctx context.Context, args []string, env func(string) string, in io.Reader, out io.Writer) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprintln(out, usage)
+		fmt.Fprintln(out, radioUsage)
 		return nil
 	}
 	var path, mbid, id, digest, rights, expiry, root, output string
@@ -50,7 +51,10 @@ func run(ctx context.Context, args []string, env func(string) string, in io.Read
 	flags := flag.NewFlagSet("catalog-admin", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	command := args[0]
+	var radio radioCommand
 	switch command {
+	case "radio-connect", "radio-disconnect", "radio-attach", "radio-status":
+		radio.flags(command, flags)
 	case "build-index", "verify-index":
 		flags.StringVar(&path, "file", "", "absolute path to the snapshot or index")
 		flags.StringVar(&digest, "sha256", "", "independent lower-case SHA-256 of the input file")
@@ -177,6 +181,8 @@ func run(ctx context.Context, args []string, env func(string) string, in io.Read
 	repo := db.NewCatalogRepository(&db.DB{DB: raw})
 	encoder := json.NewEncoder(out)
 	switch command {
+	case "radio-connect", "radio-disconnect", "radio-attach", "radio-status":
+		return radio.run(ctx, &db.DB{DB: raw}, command, env, in, encoder)
 	case "neighbors":
 		if _, err := repo.Record(ctx, catalog.Song, mbid); err != nil {
 			return errors.New("select a public recording in the current catalog")

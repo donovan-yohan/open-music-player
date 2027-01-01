@@ -9,8 +9,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 internal enum class CatalogDecision(val progress: String, val success: String, val failure: String) {
     Keep("Saving…", "In Library", "Could not save this song"),
+    Like("Liking…", "Liked and saved", "Could not like this song"),
     Reject("Removing source…", "Source removed", "Could not remove this source"),
-    Restore("Undoing…", "Wrong version undone", "Could not undo this change"),
+    Restore("Undoing…", "Wrong version undone", "Could not undo this change");
+
+    val saves get() = this == Keep || this == Like
 }
 
 /** One explicit decision on an exact copy. A lost reply is reconciled by reads only. */
@@ -34,7 +37,7 @@ internal class CatalogEdit(val scope: AccountScope, val copy: CatalogCopy, val d
         val actions = when {
             result == MutationOutcome.Uncertain -> confirmed - id
             row == null -> confirmed
-            decision == CatalogDecision.Keep -> confirmed + (id to row) // Verified against Library.
+            decision.saves -> confirmed + (id to row) // Verified against Library.
             row.trackId != null -> if (confirmed[id]?.trackId == row.trackId) confirmed else confirmed - id
             decision == CatalogDecision.Restore && row.copy == null -> confirmed + (id to row.withoutPlayback())
             row.copy !in blocked && sources.sources.any { it.match == CatalogMatch.Authorized && it.copy == row.copy } ->
@@ -80,11 +83,17 @@ internal class CatalogEdits(private val api: SoundQApi, private val io: Coroutin
 
     fun unchanged(scope: AccountScope, song: CatalogEntry) = (state.value?.action(scope, song) ?: song) === song
 
-    fun keep(scope: AccountScope, song: CatalogEntry, current: () -> Boolean) {
+    fun keep(scope: AccountScope, song: CatalogEntry, current: () -> Boolean) =
+        save(scope, song, CatalogDecision.Keep, current)
+
+    fun like(scope: AccountScope, song: CatalogEntry, current: () -> Boolean) =
+        save(scope, song, CatalogDecision.Like, current)
+
+    private fun save(scope: AccountScope, song: CatalogEntry, decision: CatalogDecision, current: () -> Boolean) {
         if (song.trackId != null || !song.canSave) return
         val copy = song.copy ?: return
-        claim(scope, copy, CatalogDecision.Keep, { current() && unchanged(scope, song) }) { send, owns ->
-            api.music.save(scope, song, null, send, owns)
+        claim(scope, copy, decision, { current() && unchanged(scope, song) }) { send, owns ->
+            api.music.save(scope, song, null, decision == CatalogDecision.Like, send, owns)
         }
     }
 
@@ -131,7 +140,7 @@ internal class CatalogEdits(private val api: SoundQApi, private val io: Coroutin
             if (!entered.get() || (refused && decision != CatalogDecision.Restore)) {
                 settle(MutationOutcome.Refused); return@launch
             }
-            if (decision == CatalogDecision.Keep) refresh(scope)
+            if (decision.saves) refresh(scope)
             if (!ready()) return@launch
             val observed = runCatching { api.music.sources(scope, copy.recording, valid = ::retained) }.getOrNull()
             if (refused) { settle(MutationOutcome.Refused, observed); return@launch }
@@ -144,7 +153,9 @@ internal class CatalogEdits(private val api: SoundQApi, private val io: Coroutin
                     val saved = reply.getOrNull()
                     val track = observed.recording.trackId
                     track != null && (saved == null || saved.track == track) &&
-                        runCatching { api.music.owned(scope, track, copy.recording, ::owns) }.getOrNull() != null
+                        runCatching { api.music.owned(scope, track, copy.recording, ::owns) }.getOrNull()?.let {
+                            decision != CatalogDecision.Like || it.liked == true
+                        } == true
                 }
             }
             if (settle(if (confirmed) MutationOutcome.Confirmed else MutationOutcome.Uncertain, observed) &&

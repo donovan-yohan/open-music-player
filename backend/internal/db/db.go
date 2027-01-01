@@ -272,8 +272,15 @@ func (db *DB) Migrate() error {
 					IS NOT DISTINCT FROM (NEW.user_id, NEW.track_id, NEW.catalog_source_id);
 			ELSIF bound AND NEW.catalog_source_id IS NOT NULL THEN
 				EXECUTE format('SELECT TRUE FROM %1$I.catalog_grants g
-					JOIN %1$I.catalog_entries e ON e.kind=''song'' AND e.mbid=g.recording_id
 					WHERE g.track_id=$1 AND g.source_id=$2 AND g.ready_at IS NOT NULL AND g.can_save
+					AND CASE WHEN EXISTS(SELECT 1 FROM %1$I.radio_media m WHERE m.source_id=g.source_id)
+					THEN EXISTS(SELECT 1 FROM %1$I.radio_media m JOIN %1$I.radio_offers o USING(source_id)
+						JOIN %1$I.radio_origins p ON p.id=m.origin_id WHERE m.source_id=g.source_id
+						AND m.recording_id=g.recording_id AND o.user_id=$3 AND o.expires_at>clock_timestamp()
+						AND NOT EXISTS(SELECT 1 FROM %1$I.catalog_source_rejections x WHERE x.user_id=$3
+							AND x.recording_id=m.recording_id AND x.source_id=m.provider_source)
+						AND p.expires_at>clock_timestamp() AND p.enabled)
+					ELSE EXISTS(SELECT 1 FROM %1$I.catalog_entries e WHERE e.kind=''song'' AND e.mbid=g.recording_id) END
 					AND g.revoked_at IS NULL AND g.expires_at>clock_timestamp() AND NOT EXISTS
 					(SELECT 1 FROM %1$I.catalog_source_rejections x WHERE x.user_id=$3
 					AND x.recording_id=g.recording_id AND x.source_id=g.source_id) FOR SHARE OF g', TG_TABLE_SCHEMA)
@@ -1550,6 +1557,49 @@ func (db *DB) Migrate() error {
 		revoked_at TIMESTAMPTZ
 	);
 	CREATE INDEX IF NOT EXISTS idx_catalog_grants_recording ON catalog_grants (recording_id);
+
+	-- A household has one procurement queue, off until an operator connects
+	-- an origin. An offer is a request for a recording, not a playback grant
+	-- or a Library membership. Only a verified full object gets a grant.
+	CREATE TABLE IF NOT EXISTS radio_origins (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		provider TEXT NOT NULL CHECK (provider IN ('youtube','soundcloud','local')),
+		rights_ref TEXT NOT NULL CHECK (length(btrim(rights_ref)) BETWEEN 1 AND 256),
+		expires_at TIMESTAMPTZ NOT NULL,
+		enabled BOOLEAN NOT NULL DEFAULT TRUE
+	);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_radio_origins_enabled ON radio_origins(provider) WHERE enabled;
+	CREATE TABLE IF NOT EXISTS radio_media (
+		recording_id UUID PRIMARY KEY,
+		source_id UUID NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+		record JSONB NOT NULL CHECK (record->>'kind'='song' AND record->>'mbid'=recording_id::text AND octet_length(record::text)<=32768),
+		origin_id UUID REFERENCES radio_origins(id),
+		provider_source UUID,
+		priority SMALLINT NOT NULL DEFAULT 0 CHECK (priority BETWEEN 0 AND 3),
+		requested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+		touched_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+		retry_at TIMESTAMPTZ,
+		lease UUID,
+		lease_until TIMESTAMPTZ,
+		CHECK ((lease IS NULL)=(lease_until IS NULL)),
+		CHECK ((origin_id IS NULL)=(provider_source IS NULL))
+	);
+	CREATE INDEX IF NOT EXISTS idx_radio_jobs ON radio_media(priority DESC,requested_at) WHERE priority>0;
+	CREATE INDEX IF NOT EXISTS idx_radio_age ON radio_media(touched_at);
+	CREATE TABLE IF NOT EXISTS radio_offers (
+		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		source_id UUID NOT NULL REFERENCES radio_media(source_id) ON DELETE CASCADE,
+		expires_at TIMESTAMPTZ NOT NULL,
+		successor UUID,
+		PRIMARY KEY (user_id,source_id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_radio_offers_ref ON radio_offers(source_id,expires_at);
+	-- The intent precedes the immutable PUT. Remove it in the transaction
+	-- publishing the grant; crashed writers and evictions leave a retryable key.
+	CREATE TABLE IF NOT EXISTS radio_retirements (
+		storage_key TEXT PRIMARY KEY CHECK (storage_key ~ '^catalog-audio/v1/[0-9a-f-]{36}[.]mp3$'),
+		after_at TIMESTAMPTZ NOT NULL
+	);
 	CREATE TABLE IF NOT EXISTS catalog_source_rejections (
 		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 		recording_id UUID NOT NULL,
