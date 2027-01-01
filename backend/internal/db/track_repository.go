@@ -75,7 +75,7 @@ type Track struct {
 
 	sharedDownload bool // take the acquisition fence before creating this track
 	pendingImport  *catalog.Download
-	unsharedUpload uuid.UUID
+	unsharedImport *unsharedImport
 }
 
 type Artist struct {
@@ -851,10 +851,13 @@ func (r *TrackRepository) CreateOrGet(ctx context.Context, track *Track) (*Track
 		if err := bindDownload(ctx, tx, track); err != nil {
 			return nil, false, err
 		}
-	} else if track.unsharedUpload != uuid.Nil {
+	} else if imp := track.unsharedImport; imp != nil {
+		if original, err := imp.replay(ctx, tx); err != nil || original != nil {
+			return original, false, err
+		}
 		// No cache receipt: deduplicate only the same provider upload and
 		// exact rendition. A fresh transfer can legitimately use a new key.
-		track.IdentityHash = "rendition:" + uuid.NewSHA1(track.unsharedUpload, []byte(track.StoredSourceSHA256)).String()
+		track.IdentityHash = imp.identity(track.StoredSourceSHA256)
 	} else {
 		// A metadata match cannot stand in for a verified upload, including
 		// through promotion of a pre-versioning identity.
@@ -875,6 +878,9 @@ func (r *TrackRepository) CreateOrGet(ctx context.Context, track *Track) (*Track
 	if err == nil {
 		if track.sharedDownload && (existing.StorageKey != track.StorageKey || existing.FileSizeBytes != track.FileSizeBytes || existing.StoredSourceSHA256 != track.StoredSourceSHA256) {
 			return nil, false, errors.New("shared upload does not match stored track")
+		}
+		if err := track.unsharedImport.record(ctx, tx, existing); err != nil {
+			return nil, false, err
 		}
 		if err := tx.Commit(); err != nil {
 			return nil, false, err
@@ -943,11 +949,14 @@ func (r *TrackRepository) CreateOrGet(ctx context.Context, track *Track) (*Track
 	}
 
 	if err := createTrack(ctx, tx, track); err != nil {
-		if !track.sharedDownload && errors.Is(err, ErrDuplicateTrack) {
+		if !track.sharedDownload && track.unsharedImport == nil && errors.Is(err, ErrDuplicateTrack) {
 			_ = tx.Rollback()
 			existing, getErr := r.GetByIdentityHash(ctx, track.IdentityHash)
 			return existing, false, getErr
 		}
+		return nil, false, err
+	}
+	if err := track.unsharedImport.record(ctx, tx, track); err != nil {
 		return nil, false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1121,12 +1130,6 @@ func WithDownloadStorage(key, digest string, size int64) TrackOption {
 		WithStorage(key, size)(t)
 		t.StoredSourceSHA256 = digest
 	}
-}
-
-// WithUnsharedUpload identifies a direct Discover import without issuing
-// a Radio receipt. Its stored digest distinguishes different renditions.
-func WithUnsharedUpload(upload uuid.UUID) TrackOption {
-	return func(t *Track) { t.unsharedUpload = upload }
 }
 
 // WithSharedDownload marks a processor receipt, never an arbitrary upload.

@@ -191,20 +191,21 @@ func (p *Processor) Process(ctx context.Context, job *download.DownloadJob, prog
 	log.Printf("Processing job %s: creating track record", job.ID)
 	job.Status = download.StatusProcessing
 	track, isNew, err := p.createTrack(ctx, job, metadata)
-	if err != nil {
-		if metadata.pendingImport {
-			p.abandonDownload(ctx, metadata.shared.Key, true, true)
-		}
-		return fmt.Errorf("track creation failed: %w", err)
-	}
-	if !isNew && metadata.shared.Key == "" && track.StorageKey.String != metadata.StorageKey {
+	if metadata.shared.Key == "" && (errors.Is(err, db.ErrImportReplayMismatch) ||
+		(err == nil && !isNew && track.StorageKey.String != metadata.StorageKey)) {
 		// A distinct key is exclusively owned by this attempt and was not
-		// adopted. Never delete on Put/Create errors: an ACK can be lost.
+		// adopted. A replay refusal precedes writes; never delete on an uncertain ACK.
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discardDownloadTimeout)
 		if err := p.storage.DeleteDownloadObject(cleanupCtx, metadata.StorageKey); err != nil {
 			log.Printf("Warning: unable to discard duplicate audio for job %s: %v", job.ID, err)
 		}
 		cancel()
+	}
+	if err != nil {
+		if metadata.pendingImport {
+			p.abandonDownload(ctx, metadata.shared.Key, true, true)
+		}
+		return fmt.Errorf("track creation failed: %w", err)
 	}
 	if !isNew && !hasCompleteAudioQuality(track) {
 		// A duplicate download resolves to the existing track and therefore must
@@ -222,7 +223,9 @@ func (p *Processor) Process(ctx context.Context, job *download.DownloadJob, prog
 	p.recordTrackSource(ctx, job, track.ID)
 	progress(65)
 
-	if p.matcher != nil {
+	// A replay can discard a different rendition. Its provider metadata
+	// must not drive a new match on the original recording.
+	if p.matcher != nil && (metadata.importUpload == uuid.Nil || track.StoredSourceSHA256 == metadata.SourceFileHash) {
 		// Keep the final seconds of the job for library and playlist writes.
 		const attachmentReserve = 5 * time.Second
 		matchCtx := ctx
@@ -905,7 +908,7 @@ func (p *Processor) createTrack(ctx context.Context, job *download.DownloadJob, 
 	} else if metadata.shared.Key != "" {
 		opts = append(opts, db.WithSharedDownload())
 	} else if metadata.importUpload != uuid.Nil {
-		opts = append(opts, db.WithUnsharedUpload(metadata.importUpload))
+		opts = append(opts, db.WithUnsharedUpload(metadata.importUpload, job))
 	}
 	if evidence, ok := metadata.committedLyricEvidence(); ok {
 		opts = append(opts, db.WithPublicYouTubeLyricSource(evidence))

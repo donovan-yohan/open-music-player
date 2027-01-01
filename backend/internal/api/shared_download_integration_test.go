@@ -391,6 +391,62 @@ func TestSharedDownloadDirectImportWithoutID(t *testing.T) {
 	f.count("song_downloads", 0)
 }
 
+func TestSharedDownloadUnsharedReplayScope(t *testing.T) {
+	f, store, dir, _ := sharedDownloads(t)
+	changeSharedFixture(t, dir, "info", `"license":"cc-zero"`, `"license":"unknown"`)
+	changeSharedFixture(t, dir, "yt-dlp", `"id":"ABCDEFGHIJK",`, "")
+	ctx := t.Context()
+	first, err := manualDownload(ctx, downloadProcessor(f, store), f.account, sharedSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Even a job that initially deduplicated needs its own durable result.
+	job := download.DownloadJob{ID: uuid.NewString(), UserID: f.account.String(), URL: sharedSource, SourceType: "youtube"}
+	process := func(j *download.DownloadJob) error {
+		return downloadProcessor(f, store).Process(ctx, j, func(int) {})
+	}
+	if err := process(&job); err != nil || job.TrackID == nil || *job.TrackID != first {
+		t.Fatalf("first deduplication: %v", err)
+	}
+	generateSharedAudio(t, dir, "d=36:seed=17")
+	other, err := manualDownload(ctx, downloadProcessor(f, store), f.account, sharedSource)
+	if err != nil || other == first {
+		t.Fatalf("independent changed rendition: %v", err)
+	}
+	job.TrackID = &other
+	job.RetryCount++
+	if err := process(&job); err != nil || job.TrackID == nil || *job.TrackID != first {
+		t.Fatalf("retry followed incoming ID or replacement bytes: %v", err)
+	}
+	for _, alter := range []func(*download.DownloadJob){
+		func(j *download.DownloadJob) { j.UserID = f.other.String() },
+		func(j *download.DownloadJob) { j.URL = "https://www.youtube.com/watch?v=ZYXWVUTSRQP" },
+	} {
+		bad := job
+		bad.TrackID = nil
+		alter(&bad)
+		if err := process(&bad); !errors.Is(err, db.ErrImportReplayMismatch) || bad.TrackID != nil {
+			t.Fatal("accepted a different owner or input for a committed job")
+		}
+	}
+	// The same request URL now resolves to a different provider upload.
+	changeSharedFixture(t, dir, "yt-dlp", `"extractor_key":"Youtube"`, `"id":"ZYXWVUTSRQP","extractor_key":"Youtube"`)
+	job.TrackID = nil
+	if err := process(&job); !errors.Is(err, db.ErrImportReplayMismatch) || job.TrackID != nil {
+		t.Fatalf("changed provider upload was not refused: %v", err)
+	}
+	f.count("unshared_import_receipts WHERE track_id=$1 AND user_id=$2", 2, first, f.account)
+	f.count("user_library", 2)
+	f.count("user_library WHERE user_id=$1", 0, f.other)
+	f.count("song_downloads", 0)
+	if len(store.data) != 2 || store.puts-store.deletes != 2 {
+		t.Fatal("replay leaked an object")
+	}
+	f.mustExec(`DELETE FROM tracks WHERE id=$1`, first)
+	f.count("unshared_import_receipts WHERE track_id=$1", 0, first)
+	f.count("unshared_import_receipts WHERE track_id=$1", 1, other)
+}
+
 func TestSharedDownloadDisjointRoundedListing(t *testing.T) {
 	f, store, dir, _ := sharedDownloads(t)
 	changeSharedFixture(t, dir, "info", `"duration":36`, `"duration":21`)
