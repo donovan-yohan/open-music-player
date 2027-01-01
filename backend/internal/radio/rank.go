@@ -49,6 +49,7 @@ type Features struct {
 	Connections      [MaxSeeds]int // verified relationships by original seed position
 	RecentRelease    bool
 	VerifiedArtistID uuid.UUID
+	otherArtists     []uuid.UUID
 	BPM              float64
 	Camelot          string
 	Vibe             *Vibe
@@ -189,9 +190,41 @@ func ArtistCredit(raw string) string {
 	return key
 }
 
+// AddRecordingArtists keeps a verified track credit alongside every credit
+// on its eligible catalog link. A collaboration still counts as one match.
+func (f *Features) AddRecordingArtists(ids []string) {
+	for _, raw := range ids {
+		id, err := uuid.Parse(raw)
+		if err != nil || id == uuid.Nil || id.String() != raw || id == f.VerifiedArtistID {
+			continue
+		}
+		if f.VerifiedArtistID == uuid.Nil {
+			f.VerifiedArtistID = id
+		} else {
+			f.otherArtists = append(f.otherArtists, id)
+		}
+	}
+}
+
+func (f Features) VerifiedArtists(yield func(uuid.UUID) bool) {
+	if f.VerifiedArtistID == uuid.Nil || !yield(f.VerifiedArtistID) {
+		return
+	}
+	for _, id := range f.otherArtists {
+		if !yield(id) {
+			return
+		}
+	}
+}
+
 func sameArtist(a, b Features) bool {
 	if a.VerifiedArtistID != uuid.Nil && b.VerifiedArtistID != uuid.Nil {
-		return a.VerifiedArtistID == b.VerifiedArtistID
+		for id := range a.VerifiedArtists {
+			if id == b.VerifiedArtistID || slices.Contains(b.otherArtists, id) {
+				return true
+			}
+		}
+		return false
 	}
 	name := ArtistCredit(a.Artist)
 	return name != "" && name == ArtistCredit(b.Artist)

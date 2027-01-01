@@ -46,10 +46,17 @@ func TestRankUsesPositiveEvidenceAndRecentSeedOrder(t *testing.T) {
 
 func TestContextArtistCredit(t *testing.T) {
 	a, b := uuid.New(), uuid.New()
+	duet := Features{Artist: "Shared"}
+	duet.AddRecordingArtists([]string{b.String(), a.String()})
+	other := Features{Artist: "Alias"}
+	other.AddRecordingArtists([]string{uuid.NewString(), a.String()})
 	for _, tc := range []struct {
 		left, right Features
 		want        bool
 	}{
+		{duet, other, true},
+		{duet, Features{VerifiedArtistID: b}, true},
+		{duet, Features{Artist: "Shared", VerifiedArtistID: uuid.New()}, false},
 		{Features{Artist: "Café group"}, Features{Artist: "CAFE\u0301 \u00a0Group", VerifiedArtistID: a}, true},
 		{Features{Artist: "Café group", VerifiedArtistID: b}, Features{Artist: "CAFE\u0301 \u00a0Group", VerifiedArtistID: a}, false},
 		{Features{Artist: "Unknown Artist", VerifiedArtistID: a}, Features{Artist: "Alias", VerifiedArtistID: a}, true},

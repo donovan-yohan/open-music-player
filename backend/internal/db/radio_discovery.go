@@ -27,7 +27,13 @@ func (r *LibraryRepository) radioDiscovery(ctx context.Context, tx *sql.Tx, user
 	}
 	var artists []radio.Features
 	for _, s := range seeds {
-		artists = append(artists, s.Features)
+		if s.Features.VerifiedArtistID == uuid.Nil {
+			artists = append(artists, s.Features)
+			continue
+		}
+		for id := range s.Features.VerifiedArtists {
+			artists = append(artists, radio.Features{VerifiedArtistID: id})
+		}
 	}
 	for _, g := range w.groups[:min(len(w.groups), radio.MaxSeeds)] {
 		artists = append(artists, g.Features)

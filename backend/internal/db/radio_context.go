@@ -214,9 +214,7 @@ func playlistGroups(ctx context.Context, tx *sql.Tx, user uuid.UUID, id int64) (
 
 func (r *LibraryRepository) applyRecording(f *radio.Features, rec catalog.Record) {
 	f.Artist = rec.Artist
-	if len(rec.ArtistMBIDs) > 0 {
-		f.VerifiedArtistID, _ = uuid.Parse(rec.ArtistMBIDs[0])
-	}
+	f.AddRecordingArtists(rec.ArtistMBIDs)
 	if r.radioCatalog != nil {
 		if p, ok := r.radioCatalog.Lookup(rec.MBID, rec.Title, rec.Artist, rec.DurationMS); ok {
 			applyRadioProfile(f, p)
@@ -305,8 +303,8 @@ func (w *radioWindow) hints() radioHints {
 // A selected track need not have a published recording. Carry the actual
 // owned seed evidence into retrieval, not just the resolved catalog seeds.
 func (h *radioHints) addContextArtist(f radio.Features) {
-	if f.VerifiedArtistID != uuid.Nil {
-		h.artistIDs = append(h.artistIDs, f.VerifiedArtistID.String())
+	for id := range f.VerifiedArtists {
+		h.artistIDs = append(h.artistIDs, id.String())
 	}
 	h.addCredit(f.Artist, f.VerifiedArtistID != uuid.Nil)
 }

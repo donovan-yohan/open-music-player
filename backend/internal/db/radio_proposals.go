@@ -62,8 +62,8 @@ func (r *LibraryRepository) proposals(ctx context.Context, tx *sql.Tx, user uuid
 	// snapshot. Do not inspect another listener's Library or activity for this.
 	artists := []string{}
 	for _, s := range seeds {
-		if s.Features.VerifiedArtistID != uuid.Nil {
-			artists = append(artists, s.Features.VerifiedArtistID.String())
+		for id := range s.Features.VerifiedArtists {
+			artists = append(artists, id.String())
 		}
 	}
 	if len(artists) > 0 {

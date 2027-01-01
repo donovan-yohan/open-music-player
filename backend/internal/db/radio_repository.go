@@ -52,10 +52,13 @@ func (r *LibraryRepository) ownedRadio(ctx context.Context, tx *sql.Tx, userID u
 			SELECT input.position, t.id, `+radioTasteKey("t.artist", caseArgs)+` AS artist,
 			       `+radioTasteKey("t.genre", caseArgs)+` AS genre,
 			       CASE WHEN t.mb_verified THEN t.mb_artist_id END AS artist_id,
+			       COALESCE(cardinality(link.artist_ids),0)>0 AS linked_artist,
 			       CASE WHEN t.mb_verified THEN t.mb_recording_id END AS recording_id
 			FROM unnest($2::bigint[]) WITH ORDINALITY AS input(id, position)
 			JOIN user_library ul ON ul.user_id = $1 AND ul.track_id = input.id
 			JOIN tracks t ON t.id = ul.track_id
+			LEFT JOIN catalog_entries link ON $14 AND link.kind='song' AND link.mbid=t.mb_recording_id
+				AND t.mb_verified AND t.private_owner_id IS NULL AND NOT t.metadata_user_edited
 			WHERE (t.private_owner_id IS NULL OR t.private_owner_id = $1)
 		), omitted AS MATERIALIZED (
 			SELECT t.mb_recording_id FROM user_library l JOIN tracks t ON t.id=l.track_id
@@ -99,10 +102,11 @@ func (r *LibraryRepository) ownedRadio(ctx context.Context, tx *sql.Tx, userID u
 			ORDER BY CASE
 				WHEN NOT $15 THEN 0
 				WHEN link.mbid=ANY($27::uuid[]) OR link.artist_ids && $28::uuid[] OR link.album_ids && $29::uuid[] THEN 0
+				WHEN link.artist_ids && ARRAY(SELECT artist_id FROM seeds WHERE artist_id IS NOT NULL) THEN 0
 				WHEN t.mb_verified AND (t.mb_artist_id=ANY($18::uuid[]) OR t.mb_artist_id IN (SELECT artist_id FROM seeds)) THEN 0
 				WHEN k.artist<>ALL($20::text[]) AND
-				     (k.artist=ANY($32::text[]) OR k.artist IN (SELECT artist FROM seeds WHERE artist_id IS NULL)
-				      OR ((NOT t.mb_verified OR t.mb_artist_id IS NULL) AND
+				     (k.artist=ANY($32::text[]) OR k.artist IN (SELECT artist FROM seeds WHERE artist_id IS NULL AND NOT linked_artist)
+				      OR ((NOT t.mb_verified OR t.mb_artist_id IS NULL) AND COALESCE(cardinality(link.artist_ids),0)=0 AND
 				          (k.artist=ANY($16::text[]) OR k.artist IN (SELECT artist FROM seeds)))) THEN 0
 				WHEN k.genre<>ALL($21::text[]) AND
 				     (k.genre=ANY($17::text[]) OR k.genre IN (SELECT genre FROM seeds)) THEN 1
@@ -203,6 +207,7 @@ func (r *LibraryRepository) ownedRadio(ctx context.Context, tx *sql.Tx, userID u
 			if err := json.Unmarshal(raw, &rec); err != nil {
 				return nil, nil, fmt.Errorf("read radio recording metadata: %w", err)
 			}
+			c.Features.AddRecordingArtists(rec.ArtistMBIDs)
 			if c.Features.BPM == 0 {
 				c.Features.BPM = bpm
 			}
