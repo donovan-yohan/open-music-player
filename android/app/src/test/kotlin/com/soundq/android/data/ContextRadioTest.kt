@@ -92,6 +92,29 @@ class ContextRadioTest {
         assertEquals(128, body.getValue("excludeTrackIds").jsonArray.size)
     } }
 
+    @Test fun newVisitsVaryButAnAcceptedPlaylistAndQueueKeepTheirPage() = HttpsFixture().use { f ->
+        val account = session(f)
+        val scope = account.capture()!!
+        val radios = ContextRadios(SoundQApi(account, f.client))
+        val detail = PlaylistDetail(PlaylistSummary(PlaylistId(41), PlaylistDraft("Private"), 1, 6000),
+            listOf(Track(TrackId(11), "Saved", durationMs = 6000)))
+        val page = checkNotNull(radios.playlist(scope, detail))
+        assertTrue(page.key.variation > 0)
+        radios.playing("first", page.token)
+        radios.accept(scope, 41, detail, newVisit = true)
+        assertSame(page, radios.playlist(scope, detail))
+        radios.playing("second", null)
+        radios.accept(scope, 41, detail, newVisit = true)
+        val fresh = checkNotNull(radios.playlist(scope, detail))
+        assertNotEquals(page.key.variation, fresh.key.variation)
+        assertNull(radios.find(scope, page.token))
+        val first = checkNotNull(radios.queue(scope, "a", null, listOf(TrackId(11))))
+        assertSame(first, radios.queue(scope, "a", null, listOf(TrackId(22))))
+        val next = checkNotNull(radios.queue(scope, "b", null, listOf(TrackId(11))))
+        assertTrue(first.key.variation > 0)
+        assertNotEquals(first.key.variation, next.key.variation)
+    }
+
     @Test fun tokenlessQueueKeepsTheRankingAnchorUntilTheWindowResets() = HttpsFixture().use { f -> runBlocking {
         val account = session(f)
         val radios = ContextRadios(SoundQApi(account, f.client))
@@ -120,6 +143,7 @@ class ContextRadioTest {
         }
         assertEquals(2, requests.size)
         assertEquals(requests.first().getValue("seedTrackIds"), requests.last().getValue("seedTrackIds"))
+        assertEquals(listOf(page.key.variation), requests.map { it.getValue("variation").jsonPrimitive.int }.distinct())
         assertEquals(129, requests.first().getValue("seedTrackIds").jsonArray.first().jsonPrimitive.int)
         assertEquals(5, requests.last().getValue("offset").jsonPrimitive.int)
         page.change(page.state.value)

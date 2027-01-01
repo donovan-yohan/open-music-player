@@ -115,7 +115,7 @@ internal class NativeCallbackPlayer(
             private set
         fun acknowledgePause(cursor: Long) { position = cursor }
     }
-    internal class ParkedQueue(val items: List<MediaItem>, val index: Int, internal val cursor: ParkedCursor) {
+    internal class ParkedQueue(val items: List<MediaItem>, val index: Int, internal val cursor: ParkedCursor, val radioSkip: Boolean) {
         val position get() = cursor.position
     }
     private class Preview(val input: DiscoveryPreviewInput, val scope: AccountScope,
@@ -152,7 +152,7 @@ internal class NativeCallbackPlayer(
     /** Called on Main. Native loads a paused spare deck; old audio remains selected and playing. */
     internal suspend fun prepareDiscoveryPreview(item: MediaItem, input: DiscoveryPreviewInput, scope: AccountScope,
         beforeCommit: (suspend (() -> Boolean) -> Boolean)? = null, firstPlayCurrent: (() -> Boolean)? = null,
-        current: () -> Boolean): Boolean {
+        radioSkip: Boolean = false, current: () -> Boolean): Boolean {
         while (true) {
             if (!current() || released || arrangement != null) return false
             val previous = previewPreparation ?: break
@@ -212,7 +212,7 @@ internal class NativeCallbackPlayer(
             }
             val previous = preview
             val parked = previous?.queue ?: ParkedQueue(items, index,
-                restoredPark ?: ParkedCursor(position, ended = playback == Player.STATE_ENDED))
+                restoredPark ?: ParkedCursor(position, ended = playback == Player.STATE_ENDED), radioSkip)
             val next = Preview(input, scope, parked, previous?.order ?: order, previous?.durations ?: durations.toMap(), firstPlayCurrent)
             previewPreparation = null
             retireSelection(forPreview = true, park = parked.cursor.takeIf { previous == null })
@@ -255,14 +255,41 @@ internal class NativeCallbackPlayer(
         }
     }
 
-    /** Keep the ended queue or its temporary radio song until the spare decoder confirms this source. */
+    /** Main only. Next can request a fresh grant, never synthesize a renderer receipt. */
+    internal fun contextSkipGrant(occurrence: String): MediaGrant? {
+        if (captureNaturalSuccessorOwner()?.occurrence != occurrence) return null
+        return activeGrant
+    }
+
+    internal fun beginContextSkip(occurrence: String, grant: MediaGrant): (() -> Boolean)? {
+        if (contextSkipGrant(occurrence) !== grant || revokeNaturalSuccessor()) return null
+        // Revoking a silent cut increments successorRevision. Capture after revocation,
+        // then let the usual prepare path join that decoder's exact drain.
+        val transport = transportRevision
+        val queue = successorRevision
+        val seek = explicitSeek
+        val outgoing = selected()
+        return {
+            !released && intent && transport == transportRevision && queue == successorRevision &&
+                seek == explicitSeek && selected() === outgoing && activeGrant === grant && assignmentCurrent() &&
+                repeat == Player.REPEAT_MODE_OFF && immediateSuccessor() == null &&
+                (playback == Player.STATE_READY || playback == Player.STATE_ENDED)
+        }
+    }
+
+    /** Keep the outgoing queue or its temporary radio song until the spare decoder confirms this source. */
     internal suspend fun continueContextRadio(item: MediaItem, from: String?, wire: () -> Boolean, current: () -> Boolean): Boolean {
         if (released || !intent || repeat != Player.REPEAT_MODE_OFF || naturalCommands != null ||
             previewPreparation != null || arrangement != null || cueReserved || !current()) return false
         val parked = preview
         if (parked == null) {
-            if (from != null || playback != Player.STATE_ENDED || immediateSuccessor() != null) return false
-        } else if (from == null || selected()?.mediaId != from || parked.input.expected == null || !parked.queue.cursor.ended) return false
+            if (immediateSuccessor() != null) return false
+            if (from == null) {
+                if (playback != Player.STATE_ENDED) return false
+            } else if (selected()?.mediaId != from || !assignmentCurrent() ||
+                playback != Player.STATE_READY && playback != Player.STATE_ENDED) return false
+        } else if (from == null || selected()?.mediaId != from || parked.input.expected == null ||
+            !parked.queue.cursor.ended && !parked.queue.radioSkip) return false
         val previous = parked?.queue?.items ?: items
         val next = previous + item
         validate(next)
@@ -298,7 +325,7 @@ internal class NativeCallbackPlayer(
             val ready = awaitDeckReady(deck, identity, ::valid, ::permitted, acquired)
             if (!owner.controlDeck(deck, 7, volume.toDouble(), ::permitted) || !valid()) return false
             if (parked != null) finishDiscoveryPreview(publish = false)
-            else retireSelection(natural = true, keepSpare = true)
+            else retireSelection(natural = from == null, keepSpare = true)
             restoredPark = null
             previewQueueTransient = false
             items = next
@@ -521,7 +548,9 @@ internal class NativeCallbackPlayer(
         if (released || retiringSuccessors != 0 || arrangement != null || preview != null || previewPreparation != null || previewQueueTransient ||
             !selectedLoaded || playback != Player.STATE_READY || !intent || !acknowledgedPlaying || seekAwaitingObservation() || cueReserved || naturalCommands != null ||
             repeat != Player.REPEAT_MODE_OFF || NativeCallbackTraversal.next(activeOrder(), index, repeat, true) != null ||
-            grant.device != null || grant.localOnly || grant.originalOnly || !assignmentCurrent() || !graph.session.remoteCurrent(grant.scope) ||
+            grant.device != null || grant.localOnly || grant.originalOnly || grant.phoneAdmission != null ||
+            outgoing.mediaMetadata.extras?.getString("soundqJam") != null ||
+            !assignmentCurrent() || !graph.session.remoteCurrent(grant.scope) ||
             !QueuePolicy.acceptsAppend(items.size, 1)) return null
         return NaturalSuccessorOwner(outgoing.mediaId, ordinaryIdentity, transportRevision, explicitSeek, successorRevision, eofCount)
     }

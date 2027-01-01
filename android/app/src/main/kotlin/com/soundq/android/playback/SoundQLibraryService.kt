@@ -430,7 +430,9 @@ class SoundQLibraryService : MediaLibraryService() {
         @Volatile private var cursor: ContextRadio? = null
         private var bound = -1L
         override fun modeRevision() = graph.listeningPreferences.state.value.let { state ->
-            state.revision.takeIf { !graph.listeningPreferences.modeChangeInProgress && state.ready && !state.error && state.mode == EndOfQueue.SimilarTrackRadio }
+            state.revision.takeIf { !graph.listeningPreferences.modeChangeInProgress && state.ready && !state.error &&
+                (state.mode == EndOfQueue.SimilarTrackRadio ||
+                    state.mode == EndOfQueue.ContextRadio && catalogListening?.contextTailEnabled() == true) }
                 ?.let { it + (cursor?.revision ?: 0L) }
         }
         override fun unbind() {
@@ -445,7 +447,7 @@ class SoundQLibraryService : MediaLibraryService() {
                 unbind()
                 return revoke
             }
-            page.restrict("library")
+            page.restrict(graph.listeningPreferences.state.value.mode.radioSources ?: return false)
             val changed = cursor !== page || bound != page.revision
             if (cursor !== page) {
                 unbind()
@@ -459,12 +461,14 @@ class SoundQLibraryService : MediaLibraryService() {
             val page = cursor ?: return emptyList()
             if (!sameRadioAccount(scope, page.scope) || !current()) return emptyList()
             val snapshot = page.continuation()
-            if (snapshot.sources != "library") return emptyList()
+            if (snapshot.sources != graph.listeningPreferences.state.value.mode.radioSources) return emptyList()
             // Driver invokes this on interruptible IO. Browse and native preparation join the same read.
             return runBlocking {
                 page.load(snapshot, request.denied.mapTo(linkedSetOf(), ::TrackId),
                     heard = request.seedTrackIds.map(::TrackId), budget = request.budget, valid = current)
-                    ?.rows.orEmpty().filterIsInstance<RadioRecommendation>()
+                    ?.rows.orEmpty()
+                    // A stream owns its rank. Only its authorized catalog handoff may pass it.
+                    .takeWhile { it is RadioRecommendation }.filterIsInstance<RadioRecommendation>()
             }
         }
         override fun onAccepted(row: RadioRecommendation): () -> Unit {
@@ -513,6 +517,7 @@ class SoundQLibraryService : MediaLibraryService() {
             stage = { scope, owner, row, current -> stageRecommendation(native, scope, owner, row, current, recommendations.onAccepted(row)) },
             sameAccount = ::sameRadioAccount,
             skip = { recommendations.onAccepted(it).invoke() },
+            preservePage = { graph.listeningPreferences.state.value.mode == EndOfQueue.ContextRadio },
         )
         radio = driver
         continuation.onCommand = driver::retire

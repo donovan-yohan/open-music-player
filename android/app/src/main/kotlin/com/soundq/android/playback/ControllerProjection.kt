@@ -471,7 +471,20 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
         val future=c.sendCustomCommand(command,Bundle().apply {putString("target",ref.wire());putLong("version",version)})
         future.addListener({if(continuation.isActive)continuation.resumeWith(Result.success(!closed&&connection.accepts(c)&&valid()&&runCatching {future.get().resultCode==SessionResult.RESULT_SUCCESS}.getOrDefault(false)))},Executor {handler.post(it)})
     } }
-    fun next(){contextIntent++;controller?.seekToNextMediaItem()}
+    private fun canSkipRadio(occurrence: String) = (appContext as? com.soundq.android.SoundQApplication)
+        ?.graph?.catalogListening?.canSkipLibrary(occurrence) == true
+
+    fun next() {
+        val c = controller ?: return
+        if (closed || !connection.accepts(c)) return
+        contextIntent++
+        if (c.hasNextMediaItem()) c.seekToNextMediaItem()
+        else {
+            val occurrence = c.currentMediaItem?.mediaId ?: return
+            if (state.value.selectedOccurrence != occurrence) return
+            (appContext as? com.soundq.android.SoundQApplication)?.graph?.catalogListening?.skipLibrary(occurrence)
+        }
+    }
     fun previous(){contextIntent++;controller?.seekToPrevious()}
     fun shuffle(){contextIntent++;controller?.let {it.shuffleModeEnabled=!it.shuffleModeEnabled}}
     fun repeat(){contextIntent++;controller?.let {it.repeatMode=when(it.repeatMode){Player.REPEAT_MODE_OFF->Player.REPEAT_MODE_ALL;Player.REPEAT_MODE_ALL->Player.REPEAT_MODE_ONE;else->Player.REPEAT_MODE_OFF}}}
@@ -755,7 +768,8 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
         }
         mutable.value=PlaybackProjection(PlaybackProjection.Connection.Connected,c.mediaMetadata.title?.toString(),c.isPlaying,c.isCommandAvailable(Player.COMMAND_PLAY_PAUSE)&&c.mediaItemCount>0,
             c.mediaMetadata.artist?.toString().orEmpty(),queue,c.currentMediaItem?.mediaId,c.currentPosition.coerceAtLeast(0),c.duration.coerceAtLeast(0),
-            c.hasNextMediaItem(),source!=PlaybackSource.DiscoveryPreview&&(c.hasPreviousMediaItem()||c.currentPosition>0),c.shuffleModeEnabled,c.repeatMode,
+            c.hasNextMediaItem() || (source == PlaybackSource.Queue && selected != null && c.isPlaying && canSkipRadio(selected)),
+            source!=PlaybackSource.DiscoveryPreview&&(c.hasPreviousMediaItem()||c.currentPosition>0),c.shuffleModeEnabled,c.repeatMode,
             if(c.playerError!=null) "Audio could not be played. Retry playback." else contextError,c.playbackState==Player.STATE_BUFFERING,c.sessionExtras.getBoolean("canUndo"),queueRevision,c.currentMediaItem?.mediaMetadata?.extras?.getBoolean("localOnly")==true,c.sessionExtras.getString("incarnation") ?: "redacted",c.sessionExtras.getLong("accountEpoch",-1),source,accepted,c.sessionExtras.getString("arrangementService").orEmpty(),c.sessionExtras.getString("sourceQueueIncarnation").orEmpty(),selectionIncarnation,
             canPlayMix=c.isSessionCommandAvailable(SessionCommand(SoundQLibraryService.PLAY_MIX,Bundle.EMPTY)),
             canAuditionArrangement=source!=PlaybackSource.DiscoveryPreview&&c.isSessionCommandAvailable(SessionCommand(SoundQLibraryService.APPLY_ARRANGEMENT,Bundle.EMPTY)),

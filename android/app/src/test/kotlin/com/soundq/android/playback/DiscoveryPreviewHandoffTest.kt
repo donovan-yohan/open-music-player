@@ -1952,6 +1952,188 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(queue.size + 1, f.player.mediaItemCount)
     }
 
+    @Test fun queueSwitchPreparesOwnedHeadAndNextSelectsItBeforeEnd() = Fixture().use { f ->
+        f.hw.publishNaturalEnd = true
+        val requests = CopyOnWriteArrayList<JSONObject>()
+        f.app.radioReply = { request ->
+            requests += JSONObject(request.body!!.utf8())
+            contextReply("${ownedRank(28)},${ownedRank(17)}")
+        }
+        f.chooseEnd(EndOfQueue.Off)
+        val queue = f.libraryQueue()
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        f.drain("contextual standby before EOF") {
+            f.hw.cursor(0, (f.player.currentPosition + 100).coerceAtMost(5000L))
+            f.player.captureNaturalSuccessorOwner()?.let(f.player::preparedNaturalSuccessor)
+                ?.item?.mediaMetadata?.extras?.getLong("trackId") == 28L
+        }
+        assertEquals("all", requests.single().getString("sources"))
+        assertEquals(queue.size, f.player.mediaItemCount)
+        assertTrue(f.hw.isPlaying(0))
+        f.projection.next()
+        f.drain("explicit Next without EOF") { f.player.isPlaying && f.player.mediaItemCount == 3 }
+        assertTrue(f.completed.isEmpty())
+        assertEquals(28L, f.player.currentMediaItem!!.mediaMetadata.extras!!.getLong("trackId"))
+        assertEquals(1, requests.size)
+    }
+
+    @Test fun contextStreamHeadBlocksOwnedStandbyAndSkipReturnsToSamePage() = Fixture().use { f ->
+        val station = Station(f)
+        val requests = CopyOnWriteArrayList<JSONObject>()
+        f.app.radioReply = { request ->
+            requests += JSONObject(request.body!!.utf8())
+            contextReply("""{"reason":"new_release","recording":${station.entry(0)}},${ownedRank(17)}""")
+        }
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        val queue = f.libraryQueue()
+        f.drain("stream page accepted before EOF") {
+            f.hw.cursor(0, (f.player.currentPosition + 100).coerceAtMost(5000L))
+            val page = f.graph.radios.queue(f.scope, queue.first().mediaId, null, emptyList())
+            page?.state?.value?.rows?.size == 2 && f.projection.state.value.canNext
+        }
+        assertTrue(station.streamed.isEmpty())
+        assertEquals(0L, f.hw.identity(1))
+        f.projection.next()
+        f.drain("explicit stream selected") { f.hw.isPlaying(2) && f.player.isPlaying }
+        assertTrue(f.completed.isEmpty())
+        assertEquals(listOf(0), station.checked.toList())
+        assertFalse(f.player.parkedQueue!!.cursor.ended)
+        f.graph.catalogListening!!.skip(checkNotNull(f.graph.catalogNow.value))
+        f.drain("back to owned radio") { f.player.isPlaying && f.player.mediaItemCount == 3 }
+        assertEquals(17L, f.player.currentMediaItem!!.mediaMetadata.extras!!.getLong("trackId"))
+        assertEquals(queue, (0..1).map(f.player::getMediaItemAt))
+        assertEquals(1, requests.size)
+    }
+
+    @Test fun manualAfterContextStandbyWinsAndRetainsTheUnconsumedHead() = Fixture().use { f ->
+        f.hw.publishNaturalEnd = true
+        val requests = CopyOnWriteArrayList<JSONObject>()
+        f.app.radioReply = { request ->
+            requests += JSONObject(request.body!!.utf8())
+            contextReply("${ownedRank(28)},${ownedRank(17)}")
+        }
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        val queue = f.libraryQueue()
+        fun ready() = f.drain("standby without consuming the page") {
+            f.hw.cursor(f.ordinarySlot(), (f.player.currentPosition + 100).coerceAtMost(5000L))
+            f.player.captureNaturalSuccessorOwner()?.let(f.player::preparedNaturalSuccessor)
+                ?.item?.mediaMetadata?.extras?.getLong("trackId") == 28L
+        }
+        ready()
+        val manual = Track(TrackId(31), "Manual", durationMs = 6000)
+        f.graph.rememberTracks(listOf(manual))
+        f.projection.enqueue(manual, next = true)
+        f.drain("manual accepted") { f.player.mediaItemCount == 3 && f.controller.hasNextMediaItem() }
+        f.projection.next()
+        f.drain("manual first") { f.player.isPlaying && f.player.currentMediaItemIndex == 2 }
+        assertEquals(31L, f.player.currentMediaItem!!.mediaMetadata.extras!!.getLong("trackId"))
+        ready()
+        assertEquals(1, requests.size)
+        assertEquals(queue, (0..1).map(f.player::getMediaItemAt))
+        f.chooseEnd(EndOfQueue.Off)
+        f.drain("standby withdrawn") { f.player.preparationSettled && !f.projection.state.value.canNext }
+        f.projection.next()
+        f.finishSong()
+        f.drain("off stays ended") { f.player.playbackState == Player.STATE_ENDED }
+        f.settled()
+        assertEquals(3, f.player.mediaItemCount)
+        assertEquals(1, requests.size)
+    }
+
+    @Test fun queueNextDoesNotRequestRadioWhilePausedRepeatingOrInLegacyModes() = Fixture().use { f ->
+        val requests = CopyOnWriteArrayList<JSONObject>()
+        f.app.radioReply = { request -> requests += JSONObject(request.body!!.utf8()); contextReply(ownedRank(28)) }
+        f.chooseEnd(EndOfQueue.Off)
+        val queue = f.libraryQueue()
+        fun refused() {
+            f.projection.next()
+            f.settled()
+            assertFalse(f.projection.state.value.canNext)
+            assertEquals(queue.last().mediaId, f.player.currentMediaItem?.mediaId)
+            assertTrue(requests.isEmpty())
+        }
+        refused()
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        refused()
+        f.controller.repeatMode = Player.REPEAT_MODE_ONE
+        f.drain("repeat admitted") { f.player.repeatMode == Player.REPEAT_MODE_ONE }
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        refused()
+        f.controller.pause()
+        f.controller.repeatMode = Player.REPEAT_MODE_OFF
+        f.drain("paused") { !f.player.playWhenReady && f.player.repeatMode == Player.REPEAT_MODE_OFF }
+        refused()
+        f.controller.play()
+        f.drain("contextual Next enabled") { f.projection.state.value.canNext }
+        f.projection.next()
+        f.drain("fresh Next accepted") { f.player.mediaItemCount == 3 && f.player.isPlaying }
+        assertTrue(f.completed.isEmpty())
+        assertEquals(1, requests.size)
+    }
+
+    @Test fun heldOrdinaryNextCannotPassManualAdmission() = Fixture().use { f ->
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        f.app.radioReply = {
+            entered.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+            contextReply(ownedRank(28))
+        }
+        f.chooseEnd(EndOfQueue.Off)
+        val queue = f.libraryQueue()
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        val manual = Track(TrackId(31), "Manual", durationMs = 6000)
+        f.graph.rememberTracks(listOf(manual))
+        try {
+            f.drain("Next enabled") { f.projection.state.value.canNext }
+            f.projection.next()
+            f.drain("held request") { entered.count == 0L }
+            f.projection.enqueue(manual, next = true)
+            f.drain("manual admitted") { f.player.mediaItemCount == 3 && f.controller.hasNextMediaItem() }
+        } finally { release.countDown() }
+        f.drain("retired read settled") { f.graph.catalogListening!!.contextTailEnabled() }
+        assertEquals(queue.last().mediaId, f.player.currentMediaItem?.mediaId)
+        f.projection.next()
+        f.drain("manual plays") { f.player.currentMediaItemIndex == 2 && f.player.isPlaying }
+        assertEquals(31L, f.player.currentMediaItem!!.mediaMetadata.extras!!.getLong("trackId"))
+        assertTrue(f.completed.isEmpty())
+    }
+
+    @Test fun playlistTailPrefetchSurvivesDismissalAndNaturalEndWithoutReranking() = Fixture().use { f ->
+        f.hw.publishNaturalEnd = true
+        val station = Station(f)
+        val requests = CopyOnWriteArrayList<JSONObject>()
+        f.app.radioReply = { request ->
+            requests += JSONObject(request.body!!.utf8())
+            contextReply("""${ownedRank(28)},{"reason":"new_release","recording":${station.entry(0)}},${ownedRank(17)}""")
+        }
+        val tracks = listOf(Track(TrackId(11), "First", durationMs = 6000))
+        f.graph.rememberTracks(tracks)
+        val detail = PlaylistDetail(PlaylistSummary(PlaylistId(41), PlaylistDraft("Private"), 1, 6000), tracks)
+        val page = checkNotNull(f.graph.radios.playlist(f.scope, detail))
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        f.projection.playContext(tracks, 0, radioToken = page.token)
+        f.drain("playlist playing") { f.player.isPlaying && f.hw.isPlaying(0) }
+        f.drain("first owned rank ready") {
+            f.hw.cursor(0, (f.player.currentPosition + 100).coerceAtMost(5000L))
+            f.player.captureNaturalSuccessorOwner()?.let(f.player::preparedNaturalSuccessor)
+                ?.item?.mediaMetadata?.extras?.getLong("trackId") == 28L
+        }
+        val accepted = page.state.value
+        assertEquals(41L, requests.single().getLong("playlistId"))
+        assertEquals(page.key.variation, requests.single().getInt("variation"))
+        page.dismiss(accepted, accepted.rows!!.first())
+        f.drain("dismissed standby drained") { f.hw.identity(1) == 0L }
+        assertTrue(station.streamed.isEmpty())
+        assertTrue(f.hw.isPlaying(0))
+        f.finishSong()
+        f.drain("first eligible stream after real end") { f.player.isPlaying && f.hw.isPlaying(2) }
+        assertEquals(listOf(0), station.checked.toList())
+        assertEquals(1, f.completed.size)
+        assertEquals(1, requests.size)
+        assertEquals(17L, (page.state.value.rows!!.single() as RadioRecommendation).track.id.value)
+    }
+
     @Test fun savedOnlyMissingSourceRefillsUnderSameStandbyOwner() = Fixture().use { f ->
         f.hw.publishNaturalEnd = true
         val ranks = CopyOnWriteArrayList<JSONObject>()
@@ -2291,7 +2473,8 @@ class DiscoveryPreviewHandoffTest {
         f.finishSong(); playing(17)
         assertEquals(listOf(11L, 31L, 23L, 28L, 17L), (0..4).map { f.player.getMediaItemAt(it).mediaMetadata.extras!!.getLong("trackId") })
         assertEquals("your_taste", f.player.currentMediaItem!!.mediaMetadata.extras!!.getString("radioReason"))
-        assertEquals(listOf("""{"context":"playlist","mode":"playlist","sources":"all","playlistId":41,"excludeTrackIds":[],"limit":5}"""), requests.toList())
+        assertTrue(page.key.variation > 0)
+        assertEquals(listOf("""{"context":"playlist","mode":"playlist","sources":"all","playlistId":41,"excludeTrackIds":[],"variation":${page.key.variation},"limit":5}"""), requests.toList())
     }
 
     @Test fun contextualRevokedStreamIsSkippedWithoutInventingAnOccurrence() = Fixture().use { f ->

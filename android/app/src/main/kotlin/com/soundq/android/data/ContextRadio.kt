@@ -195,6 +195,9 @@ internal class ContextRadio(val scope: AccountScope, val key: RadioSourceKey, pr
 
 /** Only a random handle crosses MediaSession. Never trust caller-provided playlist IDs or grants. */
 internal class ContextRadios(private val api: SoundQApi) {
+    // Only allocate on entry. Requests, offsets and mode changes use the accepted page.
+    private fun freshVariation() = Random.nextInt(1, Int.MAX_VALUE)
+
     private val pages = linkedMapOf<String, ContextRadio>()
     private var playingAnchor: String? = null
     private var playingToken: String? = null
@@ -209,27 +212,29 @@ internal class ContextRadios(private val api: SoundQApi) {
         it.scope.epoch == scope.epoch && it.scope.accountId == scope.accountId
     }
     // Only an accepted repository write can replace membership, never a retained UI capture.
-    @Synchronized fun accept(scope: AccountScope, id: Long, detail: PlaylistDetail?) {
+    @Synchronized fun accept(scope: AccountScope, id: Long, detail: PlaylistDetail?, newVisit: Boolean = false) {
         val page = pages.values.firstOrNull { it.scope.epoch == scope.epoch && it.key.playlistId == id } ?: return
-        if (detail == null || detail.playlist.draft.isPublic || !detail.canManage) {
+        // Reopening a playing playlist must show the very same remaining radio ranks.
+        if (detail == null || detail.playlist.draft.isPublic || !detail.canManage || newVisit && page.token != playingToken) {
             pages.remove(page.token)?.retire()
         } else page.membership(detail.tracks.map { it.id })
     }
     @Synchronized fun playlist(scope: AccountScope, detail: PlaylistDetail): ContextRadio? {
         if (detail.playlist.draft.isPublic || !detail.canManage) return null
-        val key = RadioSourceKey(playlistId = detail.playlist.id.value)
-        return pages.values.firstOrNull { it.scope.epoch == scope.epoch && it.key == key }
-            ?: register(ContextRadio(scope, key, api, detail.tracks.map { it.id }))
+        val id = detail.playlist.id.value
+        return pages.values.firstOrNull { it.scope.epoch == scope.epoch && it.key.playlistId == id }
+            ?: register(ContextRadio(scope, RadioSourceKey(playlistId = id, variation = freshVariation()),
+                api, detail.tracks.map { it.id }))
     }
     @Synchronized fun library(scope: AccountScope, id: TrackId) = register(ContextRadio(scope,
-        RadioSourceKey(library = true, seeds = listOf(id), variation = Random.nextInt(Int.MAX_VALUE)), api))
+        RadioSourceKey(library = true, seeds = listOf(id), variation = freshVariation()), api))
 
     private val queues = mutableMapOf<String, String>()
     @Synchronized fun queue(scope: AccountScope, anchor: String, token: String?, seeds: List<TrackId>): ContextRadio? {
         if (token != null) return find(scope, token)
         find(scope, queues[anchor])?.let { return it }
         if (seeds.isEmpty()) return null
-        return register(ContextRadio(scope, RadioSourceKey(seeds = seeds.distinct().take(8)), api)).also {
+        return register(ContextRadio(scope, RadioSourceKey(seeds = seeds.distinct().take(8), variation = freshVariation()), api)).also {
             queues[anchor] = it.token
         }
     }

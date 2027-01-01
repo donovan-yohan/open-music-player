@@ -40,7 +40,11 @@ class QueueRadioJourneyTest {
 
     @Test fun wholeLibraryCanRecommendEarlierSongsWithoutReplayingRequests() = exerciseQueue(wholeLibrary = true)
 
-    private fun exerciseQueue(wholeLibrary: Boolean) {
+    @Test fun legacyLibraryOnlyFilteredQueueStillPrepares() = exerciseQueue(wholeLibrary = false, libraryOnly = true)
+
+    @Test fun legacyLibraryOnlyWholeQueueStillPrepares() = exerciseQueue(wholeLibrary = true, libraryOnly = true)
+
+    private fun exerciseQueue(wholeLibrary: Boolean, libraryOnly: Boolean = false) {
         val app = instrumentation.targetContext.applicationContext as CallbackFrontendFixtureApplication
         val graph = app.graph
         val server = ProductTransportFixture.server
@@ -154,10 +158,11 @@ class QueueRadioJourneyTest {
             radio.assertIsOff().performClick()
             compose.waitUntil(10000) { graph.listeningPreferences.state.value.mode == EndOfQueue.ContextRadio }
             radio.assertIsOn()
-            // The earlier Library-only choice still owns the private, pre-EOF native standby.
-            val settings = graph.listeningPreferences
-            assertTrue(settings.setMode(settings.capture()!!, EndOfQueue.SimilarTrackRadio) { true })
-            radio.assertIsOn()
+            if (libraryOnly) {
+                val settings = graph.listeningPreferences
+                assertTrue(settings.setMode(settings.capture()!!, EndOfQueue.SimilarTrackRadio) { true })
+                radio.assertIsOn()
+            }
             paused(original.size)
             assertEquals(original, model.playback.value.queue)
             capture("on")
@@ -181,8 +186,20 @@ class QueueRadioJourneyTest {
             playing(1L, QueueOrigin.Manual)
             assertTrue(ranks.isEmpty())
             playing(3L, QueueOrigin.Context)
-            compose.waitUntil(8000) { ranks.isNotEmpty() }
-            assertEquals("[3,1,2]", ranks.first().getJSONArray("excludeTrackIds").toString())
+            compose.waitUntil(8000) { compose.runOnIdle {
+                val native = app.callbackPlayer as NativeCallbackPlayer
+                native.isPlaying && native.currentMediaItem?.mediaMetadata?.extras?.getLong("trackId") == 3L &&
+                    native.captureNaturalSuccessorOwner()?.let(native::preparedNaturalSuccessor)
+                        ?.item?.mediaMetadata?.extras?.getLong("trackId") == 4L
+            } }
+            // The whole-Library preview was already accepted with sources=all before the switch.
+            val reusePreview = wholeLibrary && !libraryOnly
+            if (reusePreview) {
+                assertTrue(ranks.isEmpty())
+                assertEquals("all", browsing.single().getString("sources"))
+            } else {
+                assertEquals("[3,1,2]", ranks.single().getJSONArray("excludeTrackIds").toString())
+            }
             playing(4L, QueueOrigin.Continuation)
             playing(5L, QueueOrigin.Continuation)
             compose.waitUntil(8000) { compose.runOnIdle {
@@ -208,8 +225,13 @@ class QueueRadioJourneyTest {
             assertEquals(current.queue, model.playback.value.queue)
             assertEquals(current.selectedOccurrence, model.playback.value.selectedOccurrence)
             assertFalse(catalog.get())
-            assertTrue(ranks.all { it.optString("mode") == "playlist" && it.getString("sources") == "library" })
-            assertEquals(listOf("[3,1,2]", "[4,3,1,2]", "[5,4,3,1,2]"), ranks.map { it.getJSONArray("seedTrackIds").toString() })
+            val sources = if (libraryOnly) "library" else "all"
+            assertTrue(ranks.all { it.optString("mode") == "playlist" && it.getString("sources") == sources })
+            val expectedSeeds = listOf("[3,1,2]", "[4,3,1,2]", "[5,4,3,1,2]")
+            assertEquals(if (reusePreview) expectedSeeds.drop(1) else expectedSeeds,
+                ranks.map { it.getJSONArray("seedTrackIds").toString() })
+            val variation = (browsing + ranks).map { it.getInt("variation") }.distinct().single()
+            assertTrue(variation > 0)
             capture("off")
         } catch (error: Throwable) {
             runCatching { capture("failure") }

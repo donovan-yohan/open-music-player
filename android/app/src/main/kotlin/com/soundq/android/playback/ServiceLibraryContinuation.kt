@@ -162,6 +162,7 @@ internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
     private val stage: (Scope, Owner, Candidate, () -> Boolean) -> RadioStandby?,
     private val sameAccount: (Scope, Scope) -> Boolean = { a, b -> a === b },
     private val skip: (Candidate) -> Unit = {},
+    private val preservePage: () -> Boolean = { false },
 ) {
     private data class Staged(val track: Long, val standby: RadioStandby)
     private class Attempt {
@@ -215,7 +216,9 @@ internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
         val owner = capture() ?: return
         val queued = queuedTracks() ?: return
         if (track !in queued) return
-        val request = policy.request(track, queued, withdrawnStandbys)
+        // A contextual standby is a loan from the visible page. A manual insert or Pause
+        // revokes the loan, not the rank. Legacy Library-only predictions retain their veto.
+        val request = policy.request(track, queued, if (preservePage()) emptyList() else withdrawnStandbys)
         attemptedOccurrences.add(occurrence)
         val active = Attempt().also { attempt = it }
         val intent = intentRevision()

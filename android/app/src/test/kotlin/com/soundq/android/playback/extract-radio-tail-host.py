@@ -97,7 +97,7 @@ private class AccountSession {
     fun checkScope(owner:AccountScope)=check(current(owner))
     fun version()=1L
 }
-private interface CatalogListening {fun onEndModeChanged()}
+private interface CatalogListening {fun onEndModeChanged();fun contextTailEnabled():Boolean}
 private class JamAdmissionPort(session:AccountSession) {
     var incarnation:String?=null
     fun replaceOwner()=UUID.randomUUID().toString().also {incarnation=it}
@@ -105,7 +105,7 @@ private class JamAdmissionPort(session:AccountSession) {
 private class Endpoint {val identity="fixture"}
 private class SafeFailure(reason:Reason):Exception(reason.name) {enum class Reason {Retired,AudioUnavailable}}
 private object PlaybackRef {class Server(e:String,a:String,t:Long) {fun wire()="test"}}
-private enum class EndOfQueue {Off,ShuffleLibrary,SimilarTrackRadio}
+private enum class EndOfQueue(val radioSources:String?=null) {Off,ShuffleLibrary,SimilarTrackRadio("library"),ContextRadio("all")}
 private data class Mode(val mode:EndOfQueue=EndOfQueue.SimilarTrackRadio,val revision:Long=1,val ready:Boolean=true,val error:Boolean=false)
 private class EndOfQueuePreferences {
     val state=MutableStateFlow(Mode())
