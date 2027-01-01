@@ -1857,6 +1857,102 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(queue.size, f.player.parkedQueue!!.items.size)
     }
 
+    @Test fun contextualManualDuringStreamWinsAtNaturalEnd() = manualDuringStream(skip = false)
+    @Test fun contextualManualDuringStreamWinsOnNext() = manualDuringStream(skip = true)
+
+    private fun manualDuringStream(skip: Boolean) = Fixture().use { f ->
+        val station = Station(f)
+        val requests = CopyOnWriteArrayList<String>()
+        f.app.radioReply = { request ->
+            requests += request.body!!.utf8()
+            contextReply("""{"reason":"new_release","recording":${station.entry(0)}},${ownedRank(17)},${ownedRank(28)}""")
+        }
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        val original = f.libraryQueue()
+        f.finishSong()
+        f.drain("automatic stream") { f.hw.isPlaying(2) && f.player.isPlaying && f.controller.currentMediaItem?.mediaId == f.graph.catalogNow.value?.occurrence }
+        val stream = requireNotNull(f.graph.catalogNow.value)
+        val add = Track(TrackId(17), "Add", durationMs = 6000)
+        val next = Track(TrackId(31), "Next", durationMs = 6000)
+        f.graph.rememberTracks(listOf(add, next))
+        f.projection.enqueue(add, next = false)
+        f.projection.enqueue(next, next = true)
+        f.projection.enqueue(add, next = false)
+        f.drain("service accepted all three parked occurrences") { f.player.parkedQueue?.items?.size == original.size + 3 }
+        val parked = f.player.parkedQueue!!.items
+        assertEquals(original, parked.take(original.size))
+        val manual = parked.drop(original.size)
+        assertEquals(listOf(31L, 17L, 17L), manual.map { it.mediaMetadata.extras!!.getLong("trackId") })
+        assertTrue(manual.all { it.mediaMetadata.extras!!.getBoolean("manual") })
+        assertEquals(3, manual.map { it.mediaId }.distinct().size)
+        assertSame(stream, f.graph.catalogNow.value)
+        assertTrue(f.hw.isPlaying(2) && f.player.isPlaying)
+        if (skip) requireNotNull(f.graph.catalogListening).skip(stream) else f.hw.eof(2)
+        manual.forEach { item ->
+            f.drain("manual ${item.mediaId}") {
+                f.player.currentMediaItem?.mediaId == item.mediaId && f.player.isPlaying && f.hw.isPlaying(f.ordinarySlot())
+            }
+            assertNull(f.graph.catalogNow.value)
+            f.finishSong()
+        }
+        f.drain("remaining eligible rank") {
+            f.player.currentMediaItem?.mediaMetadata?.extras?.getLong("trackId") == 28L && f.player.isPlaying && f.hw.isPlaying(f.ordinarySlot())
+        }
+        assertEquals(parked, parked.indices.map(f.player::getMediaItemAt))
+        assertEquals(parked.size + 1, f.player.mediaItemCount)
+        assertEquals(1, requests.size)
+        assertEquals(listOf(0), station.streamed.toList())
+    }
+
+    @Test fun contextualManualPreemptsHeldSkipWithoutConsumingStream() = Fixture().use { f ->
+        val station = Station(f)
+        f.app.radioReply = { contextReply((0..1).joinToString(",") { """{"reason":"new_release","recording":${station.entry(it)}}""" }) }
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        val original = f.libraryQueue()
+        f.finishSong()
+        f.drain("stream before skip") { f.hw.isPlaying(2) && f.player.isPlaying }
+        val first = requireNotNull(f.graph.catalogNow.value)
+        val release = CountDownLatch(1)
+        station.beforeCheck = { check(release.await(10, TimeUnit.SECONDS)) }
+        try {
+            f.graph.catalogListening!!.skip(first)
+            f.drain("next stream held") { 1 in station.checked }
+            f.projection.enqueue(Track(TrackId(11), "Opening"), next = true)
+            f.drain("manual accepted ahead of in-flight stream") { f.player.parkedQueue?.items?.size == original.size + 1 }
+        } finally { release.countDown() }
+        f.drain("skip retired") { f.pendingPreview() == null && f.graph.catalogNow.value?.advancing == false }
+        assertEquals(first.occurrence, f.player.currentMediaItem?.mediaId)
+        assertTrue(f.hw.isPlaying(2))
+        f.hw.eof(2)
+        f.drain("manual plays") { f.player.currentMediaItem?.mediaMetadata?.extras?.getBoolean("manual") == true && f.hw.isPlaying(0) }
+        f.finishSong()
+        f.drain("same unconsumed stream revalidated") { f.hw.isPlaying(2) && f.graph.catalogNow.value?.song?.mbid == station.ids[1] }
+        assertEquals(listOf(0, 1, 1), station.checked.toList())
+    }
+
+    @Test fun contextualLeaveKeepsManualAndParkedCursorPaused() = Fixture().use { f ->
+        val station = Station(f)
+        f.app.radioReply = { contextReply("""{"reason":"new_release","recording":${station.entry(0)}},${ownedRank(28)}""") }
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        val original = f.libraryQueue()
+        f.drain("radio Next available") { f.projection.state.value.canNext }
+        f.projection.next()
+        f.drain("stream after Next") { f.hw.isPlaying(2) && f.player.isPlaying }
+        val stream = requireNotNull(f.graph.catalogNow.value)
+        val pick = Track(TrackId(11), "Opening")
+        f.projection.enqueue(pick, next = false, localOnly = true)
+        f.projection.enqueue(pick, next = false, expectedEpoch = f.scope.epoch + 1)
+        f.projection.enqueue(pick, next = false)
+        f.drain("only fresh Library pick accepted") { f.player.parkedQueue?.items?.size == original.size + 1 }
+        val parked = f.player.parkedQueue!!
+        f.graph.catalogListening!!.exit(stream)
+        f.drain("paused original plus pick") { f.controller.mediaItemCount == parked.items.size && !f.controller.playWhenReady }
+        assertEquals(parked.items, parked.items.indices.map(f.player::getMediaItemAt))
+        assertEquals(original.last().mediaId, f.player.currentMediaItem?.mediaId)
+        assertEquals(parked.position, f.player.currentPosition)
+        assertFalse(f.player.playWhenReady)
+    }
+
     @Test fun contextualSkipToStreamFollowsTheSameRankOnce() = Fixture().use { f ->
         val station = Station(f)
         f.app.radioReply = { contextReply("""{"reason":"new_release","recording":${station.entry(0)}},{"reason":"new_release","recording":${station.entry(1)}},${ownedRank(17)}""") }

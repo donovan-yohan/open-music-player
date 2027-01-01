@@ -81,7 +81,7 @@ internal class CatalogListening(
         fun cancel() { calls.cancel(); job?.cancel() }
     }
     private inner class Follow(val page: ContextRadio, val optedIn: () -> Boolean, val skipFrom: String? = null) {
-        private val selection = graph.contextStarts.observeSelection()
+        val selection = graph.contextStarts.observeSelection()
         val sources = page.state.value.sources
         var pending: Job? = null
         fun enabled() = selection() && optedIn() && page.state.value.sources == sources
@@ -506,9 +506,32 @@ internal class CatalogListening(
         if (player.awaitingCatalog) player.releaseCatalog(item.occurrence)
     }
 
+    /** Only automatic mixed radio has a Follow and a completed ordinary traversal. */
+    fun enqueueManual(row: MediaItem) {
+        val route = checkNotNull(follow)
+        val item = checkNotNull(now)
+        check(owns(item) && admitted(item.scope) && route.enabled() && route.sources == "all" &&
+            graph.session.remoteCurrent(item.scope) && graph.session.discoveryCurrent(item.scope))
+        player.enqueueDuringRadio(item.occurrence, row)
+        // Detach before cancellation: a retiring skip's finally cannot hand back
+        // the stream or advance its page across this accepted queue edit.
+        val old = route.pending
+        route.pending = null
+        old?.cancel()
+        if (item.advancing) now = item.stationState()
+        if (player.awaitingCatalog) playManual(route, item)
+    }
+
+    private fun playManual(route: Follow, item: CatalogNow): Boolean {
+        if (!route.selection() || !admitted(item.scope) || !player.hasParkedNext()) return false
+        librarySelection = route.selection
+        return player.playParkedNext(item.occurrence)
+    }
+
     private fun ended(occurrence: String): Boolean {
         val item = now ?: return false
         if (item.occurrence != occurrence || !selected(item)) return false
+        follow?.let { if (player.hasParkedNext()) return playManual(it, item) }
         val automatic = station?.takeIf { it.autoCurrent != null && !it.enabled() }
         // Changing the shared page retires the staged source, not the listener's radio choice.
         val continuation = follow ?: automatic?.let {
@@ -541,6 +564,7 @@ internal class CatalogListening(
     fun skip(item: CatalogNow) {
         if (!owns(item) || !item.radio || item.advancing || !player.playWhenReady) return
         follow?.let { route ->
+            if (player.hasParkedNext()) { playManual(route, item); return }
             if (player.awaitingCatalog || !route.enabled() || item.exhausted) return
             val advancing = item.stationState(advancing = true)
             now = advancing

@@ -119,7 +119,7 @@ internal class NativeCallbackPlayer(
         val position get() = cursor.position
     }
     private class Preview(val input: DiscoveryPreviewInput, val scope: AccountScope,
-        val queue: ParkedQueue, val order: List<Int>, val durations: Map<String, Long>,
+        var queue: ParkedQueue, var order: List<Int>, val durations: Map<String, Long>,
         var firstPlayCurrent: (() -> Boolean)?)
     private class PreviewPreparation(val input: DiscoveryPreviewInput, val scope: AccountScope) {
         val drained = CompletableDeferred<Boolean>()
@@ -275,6 +275,44 @@ internal class NativeCallbackPlayer(
                 repeat == Player.REPEAT_MODE_OFF && immediateSuccessor() == null &&
                 (playback == Player.STATE_READY || playback == Player.STATE_ENDED)
         }
+    }
+
+    /** A mixed radio stream parks at the traversal tail. Only new manual rows can
+     * follow it, even if Shuffle left already-heard rows after its physical index. */
+    internal fun enqueueDuringRadio(occurrence: String, item: MediaItem) {
+        val installed = checkNotNull(preview)
+        check(!released && intent && selected()?.mediaId == occurrence && assignmentCurrent())
+        val parked = installed.queue
+        check(installed.input.expected != null && (parked.cursor.ended || parked.radioSkip))
+        val extras = requireNotNull(item.mediaMetadata.extras)
+        require(extras.getBoolean("manual") && !extras.getBoolean("localOnly") && item.localConfiguration?.uri?.scheme == "soundq")
+        val next = parked.index + 1
+        val future = installed.order.drop(installed.order.indexOf(parked.index) + 1)
+        val playNext = extras.getBoolean("playNext")
+        val at = if (playNext) next else next + future.size
+        val rows = parked.items.toMutableList().apply { add(at, item) }
+        validate(rows)
+        installed.order = NativeCallbackTraversal.insert(installed.order, at, 1, parked.index,
+            manual = true, continuation = false, oldManual = future.toSet(), shuffled = shuffle, prioritizePlayNext = playNext)
+        installed.queue = ParkedQueue(rows, parked.index, parked.cursor, parked.radioSkip)
+    }
+
+    internal fun hasParkedNext() = preview?.let { it.order.lastOrNull() != it.queue.index } == true
+
+    internal fun playParkedNext(occurrence: String): Boolean {
+        val installed = preview ?: return false
+        if (released || !intent || selected()?.mediaId != occurrence || !assignmentCurrent()) return false
+        val at = NativeCallbackTraversal.next(installed.order, installed.queue.index, Player.REPEAT_MODE_OFF, true) ?: return false
+        if (installed.queue.items[at].mediaMetadata.extras?.getBoolean("manual") != true) return false
+        finishDiscoveryPreview(publish = false)
+        restoredPark = null
+        previewQueueTransient = false
+        index = at
+        position = 0
+        intent = true
+        applyPrepare(null, allowSavedResume = false, naturalAdvance = true)
+        invalidateState()
+        return true
     }
 
     /** Keep the outgoing queue or its temporary radio song until the spare decoder confirms this source. */

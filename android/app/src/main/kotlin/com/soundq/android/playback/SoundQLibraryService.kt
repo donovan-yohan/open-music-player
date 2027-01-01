@@ -1393,9 +1393,20 @@ class SoundQLibraryService : MediaLibraryService() {
             return SessionResult.RESULT_SUCCESS
         }
         override fun onAddMediaItems(mediaSession:MediaSession,controller:MediaSession.ControllerInfo,mediaItems:List<MediaItem>):ListenableFuture<List<MediaItem>> =
-            if (parkedQueue != null && player.playWhenReady) Futures.immediateFailedFuture(SafeFailure(SafeFailure.Reason.AudioUnavailable)) else
                 try {
-                    Futures.immediateFuture(resolve(browserRequests(controller,mediaItems),compose={next->validateInsertion(next);next}))
+                    val requests = browserRequests(controller, mediaItems)
+                    if (parkedQueue != null && player.playWhenReady) {
+                        require(own(controller) && requests.single().requestMetadata.extras?.getBoolean("manual") == true)
+                        val listening = checkNotNull(catalogListening)
+                        val row = resolve(requests).single()
+                        try { listening.enqueueManual(row) } catch (failure: Exception) {
+                            grants.remove(row.localConfiguration!!.uri.toString())
+                            throw failure
+                        }
+                        // Already inserted into the parked queue. The controller's speculative
+                        // insertion index addresses the one-item preview, not that queue.
+                        Futures.immediateFuture(emptyList())
+                    } else Futures.immediateFuture(resolve(requests,compose={next->validateInsertion(next);next}))
                 } catch(_:Exception) {
                     // An append owns no replacement selection. A stale request must not pause the current one.
                     Futures.immediateFailedFuture(SafeFailure(SafeFailure.Reason.AudioUnavailable))
