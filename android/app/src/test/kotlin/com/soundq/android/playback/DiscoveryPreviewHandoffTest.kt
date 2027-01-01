@@ -1860,6 +1860,41 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(queue, (0 until f.player.mediaItemCount).map(f.player::getMediaItemAt))
     }
 
+    @Test fun contextualOffThenManualWinsOnNext() = manualAfterOff(skip = true)
+    @Test fun contextualOffThenManualWinsAtEnd() = manualAfterOff(skip = false)
+
+    private fun manualAfterOff(skip: Boolean) = Fixture().use { f ->
+        val station = Station(f)
+        f.app.radioReply = { contextReply("""{"reason":"new_release","recording":${station.entry(0)}},${ownedRank(28)}""") }
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        val original = f.libraryQueue()
+        f.finishSong()
+        f.drain("mixed stream") { f.hw.isPlaying(2) && f.player.isPlaying }
+        f.chooseEnd(EndOfQueue.Off)
+        f.drain("Off before any manual choice") { f.graph.catalogNow.value?.exhausted == true }
+        val disabled = requireNotNull(f.graph.catalogNow.value)
+        f.projection.enqueue(Track(TrackId(11), "Opening"), next = false)
+        f.projection.enqueue(Track(TrackId(23), "Later"), next = true)
+        f.drain("both accepted after Off") { f.player.parkedQueue?.items?.size == original.size + 2 }
+        val queue = f.player.parkedQueue!!.items
+        val manual = queue.drop(original.size)
+        assertEquals(listOf(23L, 11L), manual.map { it.mediaMetadata.extras!!.getLong("trackId") })
+        val stream = requireNotNull(f.graph.catalogNow.value)
+        assertEquals(disabled.occurrence, stream.occurrence)
+        assertFalse(stream.exhausted || stream.advancing)
+        assertTrue(f.hw.isPlaying(2) && f.player.isPlaying)
+        assertTrue(f.projection.state.value.queue.isEmpty())
+        if (skip) f.graph.catalogListening!!.skip(stream) else f.hw.eof(2)
+        for (item in manual) {
+            f.drain("manual ${item.mediaId}") { f.player.currentMediaItem?.mediaId == item.mediaId && f.hw.isPlaying(f.ordinarySlot()) && f.player.isPlaying }
+            f.finishSong()
+        }
+        f.drain("Off still stops") { f.player.playbackState == Player.STATE_ENDED }
+        f.settled()
+        assertEquals(queue, (0 until f.player.mediaItemCount).map(f.player::getMediaItemAt))
+        assertEquals(listOf(0), station.checked.toList())
+    }
+
     @Test fun contextualOffKeepsQueuedManualNextButStopsAfterIt() = Fixture().use { f ->
         val station = Station(f)
         f.app.radioReply = { contextReply("""{"reason":"new_release","recording":${station.entry(0)}},${ownedRank(28)}""") }
@@ -2251,6 +2286,70 @@ class DiscoveryPreviewHandoffTest {
         f.drain("fresh Next accepted") { f.player.mediaItemCount == 3 && f.player.isPlaying }
         assertTrue(f.completed.isEmpty())
         assertEquals(1, requests.size)
+    }
+
+    @Test fun pausedTailAuthorizationDrainsBeforeFreshEnd() = tailAuthorizationAcrossEnd(pause = true)
+    @Test fun liveTailAuthorizationJoinsNaturalEnd() = tailAuthorizationAcrossEnd(pause = false)
+    @Test fun pausedTailAuthorizationCannotRetakeSelectionDuringDrain() = tailAuthorizationAcrossEnd(pause = true, replace = true)
+    @Test fun pausedTailOpenDrainsBeforeFreshEnd() = tailAuthorizationAcrossEnd(pause = true, opening = true)
+
+    private fun tailAuthorizationAcrossEnd(pause: Boolean, replace: Boolean = false, opening: Boolean = false) = Fixture().use { f ->
+        val station = Station(f)
+        val checking = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        // Hold the client inside the stream open or final sources call, not just the server.
+        // Socket cancellation must not make the retiring preparation disappear early.
+        f.app.afterHeaders = { path ->
+            if (path.endsWith(if (opening) "/stream" else "/sources")) {
+                checking.countDown(); check(release.await(10, TimeUnit.SECONDS))
+            }
+        }
+        f.app.radioReply = { contextReply("""{"reason":"new_release","recording":${station.entry(0)}},${ownedRank(28)}""") }
+        f.chooseEnd(EndOfQueue.ContextRadio)
+        val original = f.libraryQueue()
+        try {
+            f.drain("Next enabled") { f.projection.state.value.canNext }
+            f.projection.next()
+            f.drain("held HTTP response") { checking.count == 0L && (opening || f.hw.previewOpened.contains(2)) }
+            if (opening) assertTrue(f.hw.previewLoads.isEmpty())
+            val preparation = requireNotNull(f.pendingPreview())
+            if (pause) {
+                f.controller.pause()
+                f.drain("paused incumbent") { !f.player.playWhenReady && !f.hw.isPlaying(0) }
+                f.controller.play()
+                f.drain("resumed incumbent") { f.player.isPlaying && f.hw.isPlaying(0) }
+            }
+            f.finishSong()
+            f.drain("natural end during authorization") { f.player.playbackState == Player.STATE_ENDED }
+            assertSame(preparation, f.pendingPreview())
+            assertEquals(pause, f.pendingInput().canceled)
+            assertFalse(f.hw.isPlaying(2))
+            if (replace) f.graph.contextStarts.captureRead()
+        } finally { release.countDown() }
+        if (replace) {
+            f.drain("retired decoder released") { f.pendingPreview() == null && f.hw.identity(2) == 0L }
+            f.settled()
+            assertTrue(f.hw.previewLoads.single().source.awaitBytes(0) < 0)
+            assertTrue(f.hw.played.none { it >= 2 })
+            assertEquals(Player.STATE_ENDED, f.player.playbackState)
+            assertEquals(original, (0 until f.player.mediaItemCount).map(f.player::getMediaItemAt))
+            return@use
+        }
+        f.drain("validated stream after ordinary end") { f.hw.isPlaying(2) && f.player.isPlaying && f.pendingPreview() == null }
+        f.settled()
+        val expected = if (pause && !opening) listOf(0, 0) else listOf(0)
+        assertEquals(if (pause) listOf(0, 0) else listOf(0), station.streamed.toList())
+        assertEquals(expected, station.checked.toList())
+        assertEquals(expected.size, f.hw.previewLoads.size)
+        if (pause && !opening) assertTrue(f.hw.previewLoads.first().source.awaitBytes(0) < 0)
+        assertEquals(f.hw.previewLoads.last().generation, f.hw.identity(2))
+        assertEquals(listOf(2), f.hw.played.filter { it >= 2 })
+        assertEquals(listOf(original.last().mediaId), f.completed)
+        assertEquals(original, f.player.parkedQueue!!.items)
+        f.hw.eof(2)
+        f.drain("next rank exactly once") { f.player.isPlaying && f.player.mediaItemCount == original.size + 1 && f.hw.identity(2) == 0L }
+        assertEquals(28L, f.player.currentMediaItem!!.mediaMetadata.extras!!.getLong("trackId"))
+        assertTrue(f.hw.previewLoads.last().source.awaitBytes(0) < 0)
     }
 
     @Test fun heldOrdinaryNextRetiredByPauseCannotSuppressResumedNaturalEnd() = ordinaryNextAcrossEnd(pause = true)
@@ -5626,11 +5725,17 @@ class PreviewHandoffApplication : SoundQApplication() {
     @Volatile internal var beforeOrdinary: (Long) -> Unit = {}
     @Volatile internal var radioReply: ((RecordedRequest) -> MockResponse)? = null
     @Volatile internal var catalogReply: ((RecordedRequest) -> MockResponse)? = null
+    @Volatile internal var afterHeaders: ((String) -> Unit)? = null
     @Volatile internal var holdPreviewTail: CountDownLatch? = null
     @Volatile internal var previewBody: mockwebserver3.MockResponseBody? = null
     @Volatile internal var failSave = false
     override fun onCreate() {
-        graph = AppGraph(this, fixture.endpoint, fixture.client, store = object : SessionStore {
+        val client = fixture.client.newBuilder().eventListener(object : okhttp3.EventListener() {
+            override fun responseHeadersEnd(call: okhttp3.Call, response: okhttp3.Response) {
+                afterHeaders?.invoke(response.request.url.encodedPath)
+            }
+        }).build()
+        graph = AppGraph(this, fixture.endpoint, client, store = object : SessionStore {
             override fun load(endpoint: ApiEndpoint): SecretTokens? = null
             override fun save(endpoint: ApiEndpoint, tokens: SecretTokens) {
                 if (tokens.access == "b") {

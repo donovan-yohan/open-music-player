@@ -121,14 +121,14 @@ internal class NativeCallbackPlayer(
     private class Preview(val input: DiscoveryPreviewInput, val scope: AccountScope,
         var queue: ParkedQueue, var order: List<Int>, val durations: Map<String, Long>,
         var firstPlayCurrent: (() -> Boolean)?)
-    private class PreviewPreparation(val input: DiscoveryPreviewInput, val scope: AccountScope) {
+    private class PreviewPreparation(val input: DiscoveryPreviewInput, val scope: AccountScope, val automaticTail: Boolean) {
         val drained = CompletableDeferred<Boolean>()
     }
     private var previewPreparation: PreviewPreparation? = null
     private var previewStartFence: Deferred<Boolean>? = null
     @Volatile private var preview: Preview? = null
     internal var onCatalogEnd: ((String) -> Boolean)? = null
-    internal var onNaturalQueueEnd: ((MediaGrant, () -> Boolean) -> Unit)? = null
+    internal var onNaturalQueueEnd: ((MediaGrant, Deferred<Boolean>?, () -> Boolean) -> Unit)? = null
     internal var awaitingCatalog = false
         private set
     // Once the ordinary queue is live, only its retained selection owns the
@@ -152,14 +152,14 @@ internal class NativeCallbackPlayer(
     /** Called on Main. Native loads a paused spare deck; old audio remains selected and playing. */
     internal suspend fun prepareDiscoveryPreview(item: MediaItem, input: DiscoveryPreviewInput, scope: AccountScope,
         beforeCommit: (suspend (() -> Boolean) -> Boolean)? = null, firstPlayCurrent: (() -> Boolean)? = null,
-        radioSkip: Boolean = false, current: () -> Boolean): Boolean {
+        radioSkip: Boolean = false, automaticTail: Boolean = false, current: () -> Boolean): Boolean {
         while (true) {
             if (!current() || released || arrangement != null) return false
             val previous = previewPreparation ?: break
             previous.input.cancel()
             if (!previous.drained.await()) return false
         }
-        val request = PreviewPreparation(input, scope)
+        val request = PreviewPreparation(input, scope, automaticTail && preview == null)
         previewPreparation = request
         // Catalog audio loads on a separate deck. Keep the Library standby through a failed open.
         if (input.expected == null || successor?.natural?.destination != NaturalDestination.HiddenRecommendation)
@@ -3405,14 +3405,17 @@ internal class NativeCallbackPlayer(
     private fun offerLibraryEnd(outgoing: MediaItem) {
         val offer = onNaturalQueueEnd ?: return
         val grant = activeGrant ?: return
-        if (repeat != Player.REPEAT_MODE_OFF || previewQueueTransient || previewPreparation != null ||
+        // An independent audition still owns its handoff. A radio preparation can
+        // instead be the same live Next, or a retired request still unloading.
+        val preparing = previewPreparation
+        if (repeat != Player.REPEAT_MODE_OFF || previewQueueTransient || preparing?.automaticTail == false ||
             naturalCommands != null || cueReserved || grant.device != null || grant.localOnly || grant.originalOnly ||
             grant.phoneAdmission != null || outgoing.localConfiguration?.uri?.scheme != "soundq" ||
             outgoing.mediaMetadata.extras?.getString("soundqJam") != null || immediateSuccessor() != null) return
         val transport = transportRevision
         val queue = successorRevision
         val seek = explicitSeek
-        offer(grant) {
+        offer(grant, preparing?.drained) {
             !released && intent && playback == Player.STATE_ENDED && transport == transportRevision &&
                 queue == successorRevision && seek == explicitSeek && selected() === outgoing &&
                 activeGrant === grant && assignmentCurrent()

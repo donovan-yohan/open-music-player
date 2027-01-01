@@ -231,7 +231,7 @@ internal class CatalogListening(
         requestLibrary(grant, occurrence, current)
     }
 
-    private fun continueLibrary(grant: MediaGrant, ended: () -> Boolean) {
+    private fun continueLibrary(grant: MediaGrant, drain: Deferred<Boolean>?, ended: () -> Boolean) {
         // Join only the original live Next. Pause/resume can retain the occurrence
         // and preference while retiring both command and native transport authority.
         librarySkip?.let { skip ->
@@ -240,10 +240,10 @@ internal class CatalogListening(
             librarySkip = null
             skip.pending?.cancel()
         }
-        requestLibrary(grant, null, ended)
+        requestLibrary(grant, null, ended, drain)
     }
 
-    private fun requestLibrary(grant: MediaGrant, skipFrom: String?, requested: () -> Boolean) {
+    private fun requestLibrary(grant: MediaGrant, skipFrom: String?, requested: () -> Boolean, drain: Deferred<Boolean>? = null) {
         val preference = graph.listeningPreferences
         val mode = preference.state.value
         val scope = grant.scope
@@ -263,7 +263,7 @@ internal class CatalogListening(
             if (mode.mode == EndOfQueue.ContextRadio) {
                 val route = Follow(page, ::optedIn, skipFrom, if (skipFrom != null) ::current else null)
                 if (skipFrom != null) librarySkip = route
-                advanceContext(route, null, ::current)
+                advanceContext(route, null, drain, ::current)
                 return
             }
             // Dispatch after the ordinary completion and ENDED listeners have settled. A failed
@@ -271,6 +271,7 @@ internal class CatalogListening(
             jobs.launch(Dispatchers.Main) {
                 try {
                     withRadioDeadline {
+                        if (drain?.await() == false || !current()) return@withRadioDeadline
                         start(scope, CatalogPlay.Radio(CatalogSeed.Page(page)),
                             PreviewLifetime(::current, ::wire), autoCurrent = ::optedIn)
                     }
@@ -281,7 +282,7 @@ internal class CatalogListening(
     }
 
     /** Natural end or explicit Next on the exact queue tail or its temporary successor. */
-    private fun advanceContext(route: Follow, from: CatalogNow?, requested: () -> Boolean) {
+    private fun advanceContext(route: Follow, from: CatalogNow?, drain: Deferred<Boolean>? = null, requested: () -> Boolean) {
         val page = route.page
         val command = graph.contextStarts.observeIntent()
         val scope = page.scope
@@ -291,7 +292,8 @@ internal class CatalogListening(
         route.pending = jobs.launch(Dispatchers.Main) {
             try {
                 withRadioDeadline {
-                    if (!current()) return@withRadioDeadline
+                    // Capture the command at EOF, not after the old decoder retires.
+                    if (drain?.await() == false || !current()) return@withRadioDeadline
                     val queue = player.parkedQueue?.items ?: (0 until player.mediaItemCount).map(player::getMediaItemAt)
                     val selected = player.parkedQueue?.index ?: player.currentMediaItemIndex
                     val queued = queue.mapIndexedNotNull { index, item ->
@@ -448,12 +450,13 @@ internal class CatalogListening(
         val input = graph.api.catalogStream(scope, copy, ::wireCurrent)
         val release: (suspend (() -> Boolean) -> Boolean)? = if (contextual != null) { valid ->
             val calls = DiscoveryCalls()
+            input.onStandbyCancelled = calls::cancel
             try {
                 valid() && withContext(Dispatchers.IO) {
-                    val check = graph.api.music.sources(scope, copy.recording, calls = calls, valid = ::wireCurrent)
+                    val check = graph.api.music.sources(scope, copy.recording, calls = calls, valid = { !input.canceled && wireCurrent() })
                     check.recording.trackId == null && check.sources.any { it.match == CatalogMatch.Authorized && it.copy == copy }
                 } && valid()
-            } finally { calls.cancel() }
+            } finally { input.onStandbyCancelled = null; calls.cancel() }
         } else if (pending == null) null else { valid ->
             // Keep exactly one paused, sealed spare deck. No stale authorization from the rank or stream.
             input.onStandbyCancelled = pending::cancel
@@ -473,7 +476,7 @@ internal class CatalogListening(
             // not the completed job, across the final dispatch.
             val firstPlay = if (contextual != null || pending == null && route?.autoCurrent != null) ::wireCurrent else route?.autoCurrent
             player.prepareDiscoveryPreview(item, input, scope, release, firstPlay,
-                radioSkip = contextual?.skipFrom != null) { current() && eligible() }
+                radioSkip = contextual?.skipFrom != null, automaticTail = contextual != null) { current() && eligible() }
         } catch (cancelled: CancellationException) { throw cancelled }
         // A missing Library receipt is not a bad song. Do not reopen the stream or try another rank.
         catch (e: NativeCallbackPlayer.PreviewHandoffUnavailable) { throw e }
@@ -537,11 +540,16 @@ internal class CatalogListening(
     fun enqueueManual(row: MediaItem) {
         val route = checkNotNull(follow)
         val item = checkNotNull(now)
-        check(owns(item) && admitted(item.scope) && route.enabled() && route.sources == "all" &&
+        // Off withdraws automatic recommendations, not the parked Library queue.
+        val preferences = graph.listeningPreferences
+        val mode = preferences.state.value
+        val off = mode.ready && !mode.error && mode.mode == EndOfQueue.Off && !preferences.modeChangeInProgress
+        check(owns(item) && admitted(item.scope) && route.sources == "all" &&
+            (route.enabled() || off && route.selection() && route.page.state.value.sources == route.sources) &&
             graph.session.remoteCurrent(item.scope) && graph.session.discoveryCurrent(item.scope))
         player.enqueueDuringRadio(item.occurrence, row)
         route.retirePending()
-        if (item.advancing) now = item.stationState()
+        if (item.advancing || item.exhausted) now = item.stationState()
         if (player.awaitingCatalog) playManual(route, item)
     }
 
