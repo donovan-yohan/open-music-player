@@ -37,7 +37,13 @@ final class _CatalogBuffer {
   // Mixed pages yield one stream at a time; only streams-only radio owns a spare.
   bool get mixed => direct != null && page != null && queueOwner != null;
   bool get stationSong => radio || mixed;
-  bool get canSkip => radio || (mixed && !exhausted && returning == null);
+  bool get canSkip =>
+      radio ||
+      (mixed &&
+          !exhausted &&
+          returning == null &&
+          page!.current &&
+          (page!.rows?.isEmpty != true || page!.depleted));
   final _remaining = <CatalogEntry>[];
   final _played = <String>[];
   final _window = RadioWindow();
@@ -47,6 +53,7 @@ final class _CatalogBuffer {
   bool _requestedStream = false;
   bool exhausted = false;
   bool awaitingOptInSource = false;
+  Object? pendingNext;
   Future<void>? returning;
   Future<void>? editing;
   int? replacement;
@@ -131,6 +138,7 @@ final class _CatalogBuffer {
   }
 
   void clear({bool adopted = false}) {
+    pendingNext = null;
     _request?.cancel();
     _request = null;
     _requestedStream = false;
@@ -264,6 +272,43 @@ extension _CatalogListening on PlaybackState {
 
   bool get _hasRadioRequests => radioLoan?.hasRequests == true;
 
+  // Unlike an ordinary parked cue, this copy is released on return. Join
+  // the metadata read before giving it up for a potentially empty page.
+  Future<void> _skipCatalog(_CatalogBuffer buffer) async {
+    if (!buffer.mixed || _hasRadioRequests || buffer.editing != null) {
+      return _advanceCatalog(buffer);
+    }
+    if (!buffer.canSkip || buffer.pendingNext != null) return;
+    final page = buffer.page!;
+    if (!page.depleted && page.rows != null) return _advanceCatalog(buffer);
+    final revision = page.revision;
+    final next = buffer.pendingNext = Object();
+    final transport = _transportCommandGeneration;
+    final request = _playRequestGeneration;
+    try {
+      await page
+          .read(next: true, queue: _radioIds)
+          .timeout(_continuationTimeout);
+      if (buffer.pendingNext != next ||
+          !identical(buffer, _catalog) ||
+          transport != _transportCommandGeneration ||
+          !_isCurrentPlayRequest(request) ||
+          buffer.editing != null ||
+          _hasRadioRequests ||
+          !identical(page, recommendations) ||
+          revision != page.revision ||
+          !buffer.canSkip ||
+          page.failed) {
+        return;
+      }
+    } on TimeoutException {
+      return;
+    } finally {
+      if (buffer.pendingNext == next) buffer.pendingNext = null;
+    }
+    return _advanceCatalog(buffer);
+  }
+
   Future<void> _advanceCatalog(_CatalogBuffer buffer, {Object? end}) async {
     while (buffer.editing != null) {
       final transport = _transportCommandGeneration;
@@ -294,12 +339,12 @@ extension _CatalogListening on PlaybackState {
     }
     final loan = _mixPreview;
     if (loan == null || !loan.ownsIncumbent(_queueController)) return;
+    final page = buffer.page!;
+    final revision = page.revision;
     final transfer = end == null
         ? _queueController.captureRadioSkip(currentItem, loan.queue)
         : _queueController.captureRadioReturn(end, loan.queue);
     if (transfer == null) return;
-    final page = buffer.page!;
-    final revision = page.revision;
     final result = leaveCatalog();
     // Pause, Stop and Exit can join the return without changing its transport.
     final selected = _selectAfterCatalogReturn();

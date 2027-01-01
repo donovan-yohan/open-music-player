@@ -610,7 +610,15 @@ void main() {
     });
   }
 
-  for (final action in ['next', 'end', 'off', 'manual']) {
+  for (final action in [
+    'next',
+    'end',
+    'off',
+    'manual',
+    'empty',
+    'toggle',
+    'pause',
+  ]) {
     test('last mixed stream warms one shared next page: $action', () async {
       final release = Completer<void>();
       var reads = 0;
@@ -618,6 +626,7 @@ void main() {
         if (o.path != '/radio/recommendations') return null;
         if (++reads == 1) return jsonReply(ranked([stream()]));
         await release.future;
+        if (action == 'empty') return jsonReply(ranked([]));
         return jsonReply(ranked([owned(11), owned(12)]));
       })
         ..accountId = 'A';
@@ -643,13 +652,38 @@ void main() {
       expect(p.isPlaying, isTrue);
       if (action == 'manual') await p.playNext(local(11));
       if (action == 'off') p.setEndOfQueueMode(EndOfQueueMode.off);
-      final pending = action == 'next' ? p.skipToNext() : null;
+      final early = const {'next', 'empty', 'toggle', 'pause'}.contains(action);
+      final pending = early ? p.skipToNext() : null;
       if (pending == null) f.advance(2401);
       await pumpEventQueue();
       if (action == 'manual') expect(p.currentItem?.id, '11');
+      if (action == 'pause') await p.pause();
+      if (action == 'next') await p.skipToNext();
+      if (action == 'toggle') {
+        p.setEndOfQueueMode(EndOfQueueMode.off);
+        p.setEndOfQueueMode(EndOfQueueMode.contextRadio);
+      }
       release.complete();
       await pending;
       await pumpEventQueue();
+      if (action == 'pause') {
+        expect(p.currentItem?.id, 'catalog:$songId');
+        expect(p.isPlaying, isFalse);
+        return;
+      }
+      if (action == 'empty' || action == 'toggle') {
+        expect(p.currentItem?.id, 'catalog:$songId');
+        expect(audio.available, isTrue);
+        expect(p.isPlaying, isTrue);
+        expect(p.canSkipNext, action == 'toggle');
+        await p.skipToNext();
+        if (action == 'empty') {
+          expect(p.currentItem?.id, 'catalog:$songId');
+          expect(p.isPlaying, isTrue);
+          expect(reads, 2);
+          return;
+        }
+      }
       expect(p.currentItem?.id, action == 'off' ? '7' : '11');
       expect(p.isPlaying, action != 'off');
       if (action == 'manual') {
@@ -738,6 +772,10 @@ void main() {
         await settleCatalog(tester);
         await tap(tester, find.text('Radio after queue'));
         expect(p.endOfQueueMode, EndOfQueueMode.contextRadio);
+        expect(find.byTooltip('Hide Owned 9'), findsNothing);
+        expect(find.byTooltip('Hide Owned 7'),
+            filtered ? findsNothing : findsOneWidget);
+        expect(find.byTooltip('Hide Owned 11'), findsOneWidget);
         for (final id in [
           '10',
           if (filtered) ...['11', '12'] else ...['7', '8']

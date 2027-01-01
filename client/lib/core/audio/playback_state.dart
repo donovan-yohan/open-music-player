@@ -3581,7 +3581,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<void> skipToNext() async {
     final buffer = _catalog;
     if (buffer != null) {
-      if (_catalogIntent?.installed != false) await _advanceCatalog(buffer);
+      if (_catalogIntent?.installed != false) await _skipCatalog(buffer);
       return;
     }
     // A second headset Next can arrive after Pause but before the new row
