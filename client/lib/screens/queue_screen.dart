@@ -22,6 +22,9 @@ import '../core/audio/playback_context.dart';
 import '../core/audio/playback_session.dart';
 import '../core/audio/playback_queue_projection.dart';
 import '../core/audio/queue_persistence.dart';
+import '../core/audio/queue_ordering.dart';
+import '../core/audio/queue_timeline_controller.dart'
+    show BorrowedMixPreviewQueue;
 import '../core/commands/app_command.dart';
 import '../core/commands/command_registry.dart';
 import '../core/commands/command_widgets.dart';
@@ -328,8 +331,17 @@ class _QueueScreenState extends State<QueueScreen> {
                         actions: [
                           CatalogTransportActions(item: item, showNext: true)
                         ]),
-                    if (playbackView.playback.isQueueRadioLoan)
+                    if (playbackView.playback.isQueueRadioLoan) ...[
+                      Selector<PlaybackState, BorrowedMixPreviewQueue?>(
+                          selector: (_, state) => state.radioLoan,
+                          builder: (_, loan, __) => Column(children: [
+                                if (loan != null)
+                                  for (final request in loan.requests)
+                                    _radioRequest(
+                                        request.item, request.queueItemId),
+                              ])),
                       _radioFooter(playbackView.playback),
+                    ],
                   ]);
                 }
                 if (playbackView.queue.isEmpty) {
@@ -461,6 +473,22 @@ class _QueueScreenState extends State<QueueScreen> {
     );
   }
 
+  Widget _radioRequest(audio_service.MediaItem item, String queueItemId) {
+    final track = playbackTrackForMediaItem(item, queueItemId: queueItemId);
+    return TrackTile(
+        key: ValueKey('playback_queue_$queueItemId'),
+        queueItemId: queueItemId,
+        trackId: item.id,
+        title: item.title,
+        artist: item.artist,
+        album: item.album,
+        originLabel: 'Queued by you',
+        duration: _formatQueueRuntime(item.duration?.inMilliseconds ?? 0),
+        coverArtUrl: track.artworkUrl,
+        artworkKind: track.artworkKind,
+        analysis: track.analysis);
+  }
+
   Widget _radioFooter(PlaybackState playback) {
     if (_settingsContainer(context) == null ||
         context.read<ApiClient?>() == null ||
@@ -470,8 +498,16 @@ class _QueueScreenState extends State<QueueScreen> {
     return riverpod.Consumer(builder: (context, ref, _) {
       final mode = ref.watch(settingsProvider.select((s) => s.endOfQueueMode));
       final enabled = mode.radioSources != null;
-      final page =
-          enabled ? context.watch<PlaybackState>().recommendations : null;
+      final projection = enabled
+          ? context.select((PlaybackState state) => (
+                page: state.recommendations,
+                queue: state.queue,
+                cursor: state.currentIndex,
+                loan: state.radioLoan,
+                shuffle: state.shuffleEnabled,
+              ))
+          : null;
+      final page = projection?.page;
       return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         SwitchListTile(
             title: const Text('Radio after queue'),
@@ -487,7 +523,11 @@ class _QueueScreenState extends State<QueueScreen> {
                 .read(settingsProvider.notifier)
                 .setEndOfQueueMode(
                     on ? EndOfQueueMode.contextRadio : EndOfQueueMode.off)),
-        if (page != null) SongRadioPanel(key: ObjectKey(page), page: page),
+        if (page != null)
+          SongRadioPanel(
+              key: ObjectKey(page),
+              page: page,
+              excludedIds: playback.radioExcludedIds),
       ]);
     });
   }
@@ -780,6 +820,9 @@ class _QueueScreenState extends State<QueueScreen> {
             onLongPress: () => _showQueueItemCommands(context, commandContext),
             child: TrackTile(
               key: ValueKey('playback_queue_$queueItemId'),
+              originLabel: itemOrigin(item) == queueOriginManual
+                  ? 'Queued by you'
+                  : null,
               title: item.title,
               artist: item.artist,
               album: item.album,

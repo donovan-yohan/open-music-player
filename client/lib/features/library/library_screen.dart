@@ -1023,7 +1023,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
             .map((track) => track.toPlaybackJson())
             .toList(),
         startIndex: radio ? 0 : index,
-        context: const PlaybackContext(
+        context: PlaybackContext(
+          implicitLibrary: !_hasActiveFilters,
           kind: PlaybackContextKind.library,
           label: 'Library',
         ),

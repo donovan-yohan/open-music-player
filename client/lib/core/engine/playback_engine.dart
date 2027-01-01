@@ -700,6 +700,7 @@ class PlaybackEngine implements PlaybackEngineControls {
     required bool Function() canPublish,
     required void Function() publish,
     bool Function()? canLoad,
+    bool classifyLoadFailure = false,
     Set<String>? authoredRenewalCueIds,
   }) async {
     _requireNoSignedQueueLease();
@@ -716,6 +717,7 @@ class PlaybackEngine implements PlaybackEngineControls {
       return await _pool.prepareSourceRenewal(model, positionMs,
           cueId: cueId,
           canLoad: canLoad,
+          classifyLoadFailure: classifyLoadFailure,
           authoredRenewalCueIds: authoredRenewalCueIds, commit: () {
         if (!canPublish()) return false;
         _model = model;
@@ -737,12 +739,16 @@ class PlaybackEngine implements PlaybackEngineControls {
     required bool Function() canPublish,
     required void Function() publish,
     bool Function()? canLoad,
+    bool classifyLoadFailure = false,
   }) async {
     if (usesNativeBackend || isPlaying || !canPublish()) return false;
     _parkedContinuationPosition = this.positionMs;
     try {
       return await prepareSourceRenewal(model, positionMs,
-          cueId: cueId, canPublish: canPublish, canLoad: canLoad, publish: () {
+          cueId: cueId,
+          classifyLoadFailure: classifyLoadFailure,
+          canPublish: canPublish,
+          canLoad: canLoad, publish: () {
         _lastPositionMs = clock.positionMs;
         _parkedContinuationPosition = null;
         publish();
