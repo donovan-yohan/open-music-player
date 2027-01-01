@@ -36,6 +36,7 @@ class _Voice extends FakeVoice {
   Future<void> play() async {
     fixture.plays.add(loads.last);
     if (loads.last == fixture.rejectPlay) throw StateError('Play refused');
+    if (loads.last.scheme == 'soundq-catalog') await fixture.playGate?.call();
     await super.play();
   }
 }
@@ -48,7 +49,7 @@ class CatalogPlaybackFixture {
   final QueuePersistenceStore? store;
   final loads = <Uri>[], plays = <Uri>[];
   Uri? rejectPlay;
-  Future<void> Function()? loadGate;
+  Future<void> Function()? loadGate, playGate;
   var now = DateTime.utc(2026);
   late final clock = DefaultTimelineClock(
       now: () => now, uiTickInterval: const Duration(hours: 1));

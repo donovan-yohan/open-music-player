@@ -192,6 +192,51 @@ void main() {
       expect(p.queue.map((item) => item.id), ['7', if (saved) '12']);
     });
   }
+  for (final saved in [true, false]) {
+    test('Next while a mixed song is starting is kept, saved=$saved', () async {
+      final f = CatalogPlaybackFixture(
+          override: (o) => o.path == '/radio/recommendations'
+              ? jsonReply(ranked([
+                  stream(),
+                  if (saved)
+                    owned(12)
+                  else
+                    {
+                      'reason': 'new_release',
+                      'recording': song(id: nextId, source: nextCopy)
+                    }
+                ]))
+              : null)
+        ..accountId = 'A';
+      addTearDown(f.dispose);
+      final p = f.player
+        ..setDiscoveryRadioSource(f.catalog)
+        ..setEndOfQueueMode(EndOfQueueMode.contextRadio);
+      await p.playQueue([local(7)]);
+      final starting = Completer<void>(), release = Completer<void>();
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+      });
+      f.playGate = () {
+        if (!starting.isCompleted) starting.complete();
+        return release.future;
+      };
+      f.advance(60001);
+      await starting.future.timeout(const Duration(seconds: 2));
+      expect(p.currentItem?.id, 'catalog:$songId');
+      expect(p.canSkipNext, isTrue);
+      final skipped = p.skipToNext();
+      await pumpEventQueue();
+      f.playGate = null;
+      release.complete();
+      await skipped;
+      await pumpEventQueue();
+      // The skipped song is spent, so it cannot come straight back.
+      expect(p.currentItem?.id, saved ? '12' : 'catalog:$nextId');
+      expect(p.isPlaying, isTrue);
+      expect(f.streamed, [copyId, if (!saved) nextCopy]);
+    });
+  }
   for (final (command, skip) in [
     for (final command in ['pause', 'stop', 'exit', 'replace'])
       for (final skip in [false, true]) (command, skip),

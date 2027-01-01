@@ -3448,7 +3448,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<void> skipToNext() async {
     final buffer = _catalog;
     if (buffer != null) {
-      if (buffer.mixed && buffer.canSkip && _catalogIntent == null) {
+      if (buffer.mixed &&
+          buffer.canSkip &&
+          _catalogIntent?.installed != false) {
         await _resumeAfterStream(buffer);
       } else if (buffer.radio) {
         await _listen(buffer, current: () => true, advancing: true);
