@@ -74,6 +74,8 @@ func (r *LibraryRepository) ownedRadio(ctx context.Context, tx *sql.Tx, userID u
 		), candidates AS MATERIALIZED (
 			SELECT t.id, m.revision FROM membership m JOIN tracks t ON t.id = m.track_id
 			LEFT JOIN track_metadata_overrides o ON $15 AND o.user_id=$1 AND o.track_id=t.id
+			LEFT JOIN catalog_entries link ON $14 AND link.kind='song' AND link.mbid=t.mb_recording_id
+				AND t.mb_verified AND t.private_owner_id IS NULL AND NOT t.metadata_user_edited
 			WHERE (t.private_owner_id IS NULL OR t.private_owner_id = $1) AND `+radioEligibility+`
 			  AND (t.mb_recording_id IS NULL OR t.mb_recording_id <> ALL($11::uuid[]))
 			  AND (t.mb_artist_id IS NULL OR t.mb_artist_id <> ALL($12::uuid[]))
@@ -84,13 +86,19 @@ func (r *LibraryRepository) ownedRadio(ctx context.Context, tx *sql.Tx, userID u
 			  AND NOT EXISTS (SELECT 1 FROM omitted o WHERE o.mb_recording_id=t.mb_recording_id)
 			ORDER BY CASE
 				WHEN NOT $15 THEN 0
+				WHEN link.mbid=ANY($27::uuid[]) OR link.artist_ids && $28::uuid[] OR link.album_ids && $29::uuid[] THEN 0
 				WHEN t.mb_verified AND (t.mb_artist_id=ANY($18::uuid[]) OR t.mb_artist_id IN (SELECT artist_id FROM seeds)) THEN 0
 				WHEN lower(trim(t.artist))<>ALL($20::text[]) AND
 				     (lower(trim(t.artist))=ANY($16::text[]) OR lower(trim(t.artist)) IN (SELECT artist FROM seeds)) THEN 0
 				WHEN lower(trim(t.genre))<>ALL($21::text[]) AND
 				     (lower(trim(t.genre))=ANY($17::text[]) OR lower(trim(t.genre)) IN (SELECT genre FROM seeds)) THEN 1
-				WHEN lower(trim(coalesce(o.artist,t.artist)))=ANY($19::text[]) THEN 2
-				ELSE 3 END,
+				WHEN (lower(trim(coalesce(o.artist,t.artist)))=ANY($19::text[]) OR
+				      link.mbid=ANY($25::uuid[]) OR link.artist_ids && $25::uuid[] OR link.album_ids && $25::uuid[]) AND
+				     (lower(trim(coalesce(o.artist,t.artist))),lower(trim(coalesce(o.title,t.title))))
+				     NOT IN (SELECT * FROM unnest($23::text[], $24::text[])) THEN 2
+				WHEN lower(trim(coalesce(o.artist,t.artist)))=ANY($22::text[]) OR
+				     link.mbid=ANY($26::uuid[]) OR link.artist_ids && $26::uuid[] OR link.album_ids && $26::uuid[] THEN 3
+				ELSE 4 END,
 				CASE WHEN $13::bigint>0 THEN hashint8extended(t.id,$13) END, t.id DESC LIMIT $5
 		), plays AS (
 			SELECT track_id, COUNT(*) FILTER (WHERE NOT skipped) AS n,
@@ -138,8 +146,10 @@ func (r *LibraryRepository) ownedRadio(ctx context.Context, tx *sql.Tx, userID u
 		userID, pq.Array(seedIDs), pq.Array(request.Exclusions()), radioMembershipWindow, radio.CandidateLimit, AnalysisStatusAnalyzed,
 		request.Mode() != "", request.Mode() == radio.Mix || scope.Kind != "",
 		scope.Sources != "catalog", scope.PlaylistID, pq.Array(w.excluded), pq.Array(w.blocked), scope.Variation, w.published,
-		scope.Kind != "", pq.Array(h.credits), pq.Array(h.genres), pq.Array(h.artistIDs), pq.Array(h.personal),
-		pq.Array(radio.ArtistPlaceholders()), pq.Array(radio.GenrePlaceholders()))
+		scope.Kind != "", pq.Array(h.credits), pq.Array(h.genres), pq.Array(h.artistIDs), pq.Array(h.library),
+		pq.Array(radio.ArtistPlaceholders()), pq.Array(radio.GenrePlaceholders()), pq.Array(h.imports),
+		pq.Array(h.loneArtists), pq.Array(h.loneTitles), pq.Array(h.libraryIDs), pq.Array(h.importIDs),
+		pq.Array(h.direct), pq.Array(append(h.artistIDs, h.neighbors...)), pq.Array(h.albums))
 	if err != nil {
 		return nil, nil, fmt.Errorf("read radio candidate window: %w", err)
 	}

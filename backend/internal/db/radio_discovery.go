@@ -109,6 +109,7 @@ func (w radioWindow) discoveryPostings(ctx context.Context, index *metadataindex
 	const maxArtists = 16
 	const perArtist = 32
 	c := w.request.Context()
+	contextCount := len(artists)
 	for _, a := range w.profile.Artists[:min(len(w.profile.Artists), 32)] {
 		artists = append(artists, radio.Features{Artist: a.Sample.Artist})
 	}
@@ -120,9 +121,11 @@ func (w radioWindow) discoveryPostings(ctx context.Context, index *metadataindex
 	}
 	selected := index.Selections()
 	through := index.Info().AsOf.UTC().Format(time.DateOnly)
-	var batches [][]catalog.Record
+	// Keep the alternating artist lookup budget, but interleave the returned
+	// songs within evidence tiers before the candidate and remaining-room caps.
+	var contextBatches, libraryBatches, importBatches [][]catalog.Record
 	var queried []string
-	for _, f := range artists[:min(len(artists), 64)] {
+	for n, f := range artists[:min(len(artists), 64)] {
 		if len(queried) == maxArtists {
 			break
 		}
@@ -176,13 +179,22 @@ func (w radioWindow) discoveryPostings(ctx context.Context, index *metadataindex
 			seen[rec.MBID] = true
 			usable = append(usable, rec)
 		}
-		batches = append(batches, usable)
+		switch {
+		case n < contextCount:
+			contextBatches = append(contextBatches, usable)
+		case w.profile.LibraryArtist(name):
+			libraryBatches = append(libraryBatches, usable)
+		default:
+			importBatches = append(importBatches, usable)
+		}
 	}
 	var out []catalog.Record
-	for i := range perArtist {
-		for _, batch := range batches {
-			if i < len(batch) {
-				out = append(out, batch[(int(c.Variation)%len(batch)+i)%len(batch)])
+	for _, batches := range [][][]catalog.Record{contextBatches, libraryBatches, importBatches} {
+		for i := range perArtist {
+			for _, batch := range batches {
+				if i < len(batch) {
+					out = append(out, batch[(int(c.Variation)%len(batch)+i)%len(batch)])
+				}
 			}
 		}
 	}

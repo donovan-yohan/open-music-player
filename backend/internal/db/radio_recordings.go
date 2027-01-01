@@ -21,25 +21,17 @@ const radioRecording = ` FROM catalog_entries e ` + catalogAvailability + `
 const radioUnowned = `e.kind='song' AND mine.id IS NULL AND (e.released_on IS NULL OR e.released_on<=CURRENT_DATE)
  AND NOT EXISTS (SELECT 1 FROM user_library l JOIN tracks t ON t.id=l.track_id WHERE l.user_id=$1 AND t.mb_recording_id=e.mbid)`
 
-func (r *LibraryRepository) radioRecordings(ctx context.Context, tx *sql.Tx, user uuid.UUID, w radioWindow) ([]radio.Candidate, error) {
+func (r *LibraryRepository) radioRecordings(ctx context.Context, tx *sql.Tx, user uuid.UUID, w radioWindow, seeds []radio.Seed) ([]radio.Candidate, error) {
 	c := w.request.Context()
-	// A nil slice binds SQL NULL, which sorts ahead of TRUE in a DESC
-	// overlap test and crowds album matches out of the limited window.
-	direct, albums, personal := []string{}, []string{}, []string{}
-	artists := append([]string{}, w.hints().artistIDs...)
-	for _, seed := range w.selected {
-		direct = append(direct, seed.RelatedMBIDs...)
-		artists = append(artists, seed.Neighbors...)
-		albums = append(albums, seed.Groups()...)
+	h := w.hints()
+	// Verified context uses IDs, not a possibly shared artist label.
+	for _, seed := range seeds {
+		h.addContextArtist(seed.Features)
 	}
-	for _, seed := range w.personal {
-		personal = append(personal, seed.ArtistMBIDs...)
-		personal = append(personal, seed.Neighbors...)
-		personal = append(personal, seed.RelatedMBIDs...)
-		personal = append(personal, seed.Groups()...)
-	}
+	artists := append(h.artistIDs, h.neighbors...)
 	// Start from grants rather than scanning the public metadata catalog.
-	// Ineligible copies must not consume any of the bounded scoring window.
+	// CASE treats absent arrays as nonmatches. Rank evidence before variation
+	// and popularity, including credits without a published representative.
 	rows, err := tx.QueryContext(ctx, `WITH pool AS MATERIALIZED (
         SELECT DISTINCT recording_id FROM catalog_grants WHERE ready_at IS NOT NULL AND revoked_at IS NULL AND expires_at>now()
     ) SELECT e.record,playable.source_id,playable.can_save,exact.storage_key,exact.file_size_bytes,
@@ -50,11 +42,17 @@ func (r *LibraryRepository) radioRecordings(ctx context.Context, tx *sql.Tx, use
     WHERE `+radioUnowned+`
         AND e.mbid <> ALL($2::uuid[]) AND NOT (e.artist_ids && $3::uuid[])
         AND NOT EXISTS (SELECT 1 FROM playlist_tracks p JOIN tracks t ON t.id=p.track_id WHERE p.playlist_id=$4 AND t.mb_recording_id=e.mbid)
-    ORDER BY (e.mbid=ANY($5::uuid[])) DESC,(e.artist_ids && $6::uuid[] OR e.album_ids && $7::uuid[]) DESC,
-        (e.mbid=ANY($8::uuid[]) OR e.artist_ids && $8::uuid[] OR e.album_ids && $8::uuid[]) DESC,
-        CASE WHEN $9::bigint>0 THEN hashtextextended(e.mbid::text,$9) END, e.weight DESC,e.mbid LIMIT $10`,
-		user, pq.Array(w.excluded), pq.Array(w.blocked), c.PlaylistID, pq.Array(direct), pq.Array(artists), pq.Array(albums),
-		pq.Array(personal), c.Variation, radio.CandidateLimit)
+    ORDER BY CASE
+        WHEN e.mbid=ANY($5::uuid[]) THEN 0
+        WHEN e.artist_ids && $6::uuid[] OR e.album_ids && $7::uuid[] OR lower(trim(e.record->>'artist'))=ANY($8::text[]) THEN 1
+        WHEN e.mbid=ANY($9::uuid[]) OR e.artist_ids && $9::uuid[] OR e.album_ids && $9::uuid[]
+            OR lower(trim(e.record->>'artist'))=ANY($10::text[]) THEN 2
+        WHEN e.mbid=ANY($11::uuid[]) OR e.artist_ids && $11::uuid[] OR e.album_ids && $11::uuid[]
+            OR lower(trim(e.record->>'artist'))=ANY($12::text[]) THEN 3
+        ELSE 4 END,
+        CASE WHEN $13::bigint>0 THEN hashtextextended(e.mbid::text,$13) END, e.weight DESC,e.mbid LIMIT $14`,
+		user, pq.Array(w.excluded), pq.Array(w.blocked), c.PlaylistID, pq.Array(h.direct), pq.Array(artists), pq.Array(h.albums),
+		pq.Array(h.unverified), pq.Array(h.libraryIDs), pq.Array(h.library), pq.Array(h.importIDs), pq.Array(h.imports), c.Variation, radio.CandidateLimit)
 	if err != nil {
 		return nil, err
 	}

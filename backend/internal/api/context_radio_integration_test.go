@@ -433,6 +433,112 @@ func TestContextRadioAlbumSurvivesMissingArtistIDs(t *testing.T) {
 	}
 }
 
+func TestContextRadioLibraryBeforeCatalogCutoff(t *testing.T) {
+	for _, scenario := range []string{"resolved", "credit", "selected", "full"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newCatalogFixture(t, CatalogOptions{})
+			saved := catalogSong(uuid.NewString(), "Saved")
+			saved.Artist = "Local group"
+			follow := catalogSong(saved.ArtistMBIDs[0], "Follow-up")
+			follow.Artist, follow.Weight = saved.Artist, 1
+			other := catalogSong(uuid.NewString(), "Imported")
+			other.Artist = "Imported group"
+			seed := newRadioSeed(t, f.db, t.Context())
+			id := seed(f.account, saved.Title, saved.Artist, "owned/saved", 180000, 0)
+			rows := []catalog.Record{other}
+			imports := []taste.Song{{Artist: other.Artist, Title: other.Title, Weight: 100}}
+			var selection string
+			switch scenario {
+			case "full":
+				// Require the resolved ID path independently of credit spelling.
+				follow.Artist = "Alternate credit"
+				for i := range taste.MaxSongs - 1 {
+					imports = append(imports, taste.Song{Artist: fmt.Sprintf("Supplement %d", i), Title: "Known", Weight: 99})
+				}
+				fallthrough
+			case "resolved":
+				rows = append(rows, saved)
+			case "selected":
+				// The other artist now has Library evidence too. The unlinked
+				// selection must lead the shortlist, not just the final sort.
+				seed(f.account, other.Title, other.Artist, "owned/other", 180000, 0)
+				selection = fmt.Sprintf(`,"seedTrackIds":[%d]`, id)
+			}
+			var popular []catalog.Record
+			for i := range radio.CandidateLimit {
+				song := catalogSong(other.ArtistMBIDs[0], fmt.Sprintf("Popular %d", i))
+				song.Artist, song.Weight = other.Artist, 50
+				popular = append(popular, song)
+			}
+			rows = append(rows, follow)
+			f.importRows(0, 1, append(rows, popular...)...)
+			want := f.grant(follow, false)
+			grants := map[string]string{}
+			for _, song := range popular {
+				grants[song.MBID] = f.grant(song, false).SourceID
+			}
+			if summary := importsOf(t, f, f.account, replaceImport("none", "spotify", imports...)); summary.SongCount != len(imports) {
+				t.Fatalf("imported %d of %d", summary.SongCount, len(imports))
+			}
+			get := contextRadio(t, f, starterProbe(func(key string) (*storage.ObjectInfo, error) {
+				return &storage.ObjectInfo{Size: int64(len(f.objects.data[key]))}, nil
+			}))
+			seconds := map[string]bool{}
+			for _, v := range []int{0, 1, 49} {
+				body := fmt.Sprintf(`{"context":"library","mode":"playlist","sources":"catalog","limit":1,"variation":%d%s`, v, selection)
+				got := get(f.account, body+`}`)
+				if len(got) != 1 || got[0].Recording == nil || got[0].Recording.MBID != follow.MBID || got[0].Recording.SourceID != want.SourceID {
+					t.Errorf("variation %d lost Library recording %s before limit", v, follow.MBID)
+				}
+				next := get(f.account, body+`,"offset":1}`)
+				if len(next) != 1 || next[0].Recording == nil || next[0].Recording.SourceID == "" || grants[next[0].Recording.MBID] != next[0].Recording.SourceID {
+					t.Fatalf("variation %d lost supplemental grant", v)
+				}
+				seconds[next[0].Recording.MBID] = true
+			}
+			if len(seconds) < 2 {
+				t.Error("refresh did not vary the crowded artist")
+			}
+			f.count("play_events", 0)
+		})
+	}
+}
+
+func TestContextRadioLibraryBeforeOwnedCutoff(t *testing.T) {
+	f := newCatalogFixture(t, CatalogOptions{})
+	known := catalogSong(uuid.NewString(), "First")
+	known.Artist = "Local"
+	linked := catalogSong(known.ArtistMBIDs[0], "Archive")
+	linked.Artist = "Alias"
+	f.importRows(0, 1, known, linked)
+	archive := f.owned(linked)
+	seed := newRadioSeed(t, f.db, t.Context())
+	first := seed(f.account, "First", "Local", "owned/first", 180000, 0)
+	second := seed(f.account, "Second", "Local", "owned/second", 180000, 0)
+	// Higher IDs but older memberships than the 512-save window.
+	f.mustExec(`WITH added AS (
+		INSERT INTO tracks(identity_hash,title,artist,storage_key,duration_ms)
+		SELECT 'old-'||i,'Track '||i,'Imported','owned/old',180000 FROM generate_series(1,$2::int) i RETURNING id)
+		INSERT INTO user_library(user_id,track_id,added_at) SELECT $1,id,now()-interval '1 day' FROM added`, f.account, radio.CandidateLimit)
+	f.mustExec(`WITH added AS (
+		INSERT INTO tracks(identity_hash,title,artist,storage_key,duration_ms)
+		SELECT 'single-'||i,'Single','Solo '||i,'owned/single',180000 FROM generate_series(1,510) i RETURNING id)
+		INSERT INTO user_library(user_id,track_id) SELECT $1,id FROM added`, f.account)
+	importsOf(t, f, f.account, replaceImport("none", "spotify", taste.Song{Artist: "Imported", Title: "Known", Weight: 100}))
+	get := contextRadio(t, f, radioPresentAudio{})
+	got := get(f.account, fmt.Sprintf(`{"context":"library","mode":"playlist","sources":"library","limit":3,"excludeTrackIds":[%d]}`, archive))
+	if len(got) != 3 || got[0].Track == nil || got[1].Track == nil || got[2].Track == nil ||
+		!slices.Contains([]int64{first, second}, got[0].Track.ID) || !slices.Contains([]int64{first, second}, got[1].Track.ID) || got[0].Track.ID == got[1].Track.ID || got[2].Track.Artist != "Imported" {
+		t.Fatal("expected both Library matches, then an import-backed choice")
+	}
+	// With only the older copy and imported artist left in the pool, an
+	// alternate display credit must not erase the catalog relationship.
+	got = get(f.account, fmt.Sprintf(`{"context":"library","mode":"playlist","sources":"library","limit":1,"excludeTrackIds":[%d,%d]}`, first, second))
+	if len(got) != 1 || got[0].Track == nil || got[0].Track.ID != archive {
+		t.Fatal("lost linked owned recording before scoring")
+	}
+}
+
 func TestContextRadioPlaylistBeatsCatalogPopularityBeforeScoring(t *testing.T) {
 	f := newCatalogFixture(t, CatalogOptions{})
 	artist := uuid.NewString()

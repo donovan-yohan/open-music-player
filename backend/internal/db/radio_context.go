@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/lib/pq"
@@ -71,7 +72,7 @@ func (r *LibraryRepository) RadioCandidates(ctx context.Context, user uuid.UUID,
 		seeds = []radio.Seed{{Features: f}}
 	}
 	if w.published && source.Sources != "library" {
-		streams, err := r.radioRecordings(ctx, tx, user, w)
+		streams, err := r.radioRecordings(ctx, tx, user, w, seeds)
 		if err != nil {
 			return nil, nil, fmt.Errorf("read radio recordings: %w", err)
 		}
@@ -225,7 +226,12 @@ func (r *LibraryRepository) applyRecording(f *radio.Features, rec catalog.Record
 // Retrieval hints for the bounded SQL windows, not scores. A matching label
 // cannot overrule different verified artists in the final ranking.
 type radioHints struct {
-	credits, genres, artistIDs, personal []string
+	credits, genres, artistIDs []string
+	unverified                 []string
+	direct, albums, neighbors  []string
+	library, imports           []string
+	libraryIDs, importIDs      []string
+	loneArtists, loneTitles    []string
 }
 
 func (w *radioWindow) hints() radioHints {
@@ -237,20 +243,48 @@ func (w *radioWindow) hints() radioHints {
 		f := group.Features
 		h.credits = append(h.credits, taste.Key(f.Artist))
 		h.genres = append(h.genres, taste.Key(f.Genre))
-		if f.VerifiedArtistID != uuid.Nil {
-			h.artistIDs = append(h.artistIDs, f.VerifiedArtistID.String())
-		}
+		h.addContextArtist(f)
 	}
 	for _, seed := range w.selected {
 		h.credits = append(h.credits, taste.Key(seed.Artist))
 		h.artistIDs = append(h.artistIDs, seed.ArtistMBIDs...)
+		h.direct = append(h.direct, seed.RelatedMBIDs...)
+		h.albums = append(h.albums, seed.Groups()...)
+		h.neighbors = append(h.neighbors, seed.Neighbors...)
+	}
+	for _, seed := range w.personal {
+		ids := &h.importIDs
+		if seed.FromLibrary {
+			ids = &h.libraryIDs
+		}
+		*ids = append(*ids, seed.ArtistMBIDs...)
+		*ids = append(*ids, seed.Neighbors...)
+		*ids = append(*ids, seed.RelatedMBIDs...)
+		*ids = append(*ids, seed.Groups()...)
 	}
 	for _, artist := range w.profile.Artists {
-		if !artist.LoneSave {
-			h.personal = append(h.personal, taste.Key(artist.Sample.Artist))
+		name := taste.Key(artist.Sample.Artist)
+		if !artist.FromLibrary {
+			h.imports = append(h.imports, name)
+			continue
+		}
+		h.library = append(h.library, name)
+		if artist.LoneSave {
+			h.loneArtists = append(h.loneArtists, name)
+			h.loneTitles = append(h.loneTitles, taste.Key(artist.Sample.Title))
 		}
 	}
 	return h
+}
+
+// A selected track need not have a published recording. Carry the actual
+// owned seed evidence into retrieval, not just the resolved catalog seeds.
+func (h *radioHints) addContextArtist(f radio.Features) {
+	if f.VerifiedArtistID != uuid.Nil {
+		h.artistIDs = append(h.artistIDs, f.VerifiedArtistID.String())
+	} else if name := taste.Key(f.Artist); !slices.Contains(radio.ArtistPlaceholders(), name) {
+		h.unverified = append(h.unverified, name)
+	}
 }
 
 func (w *radioWindow) personalize(c *radio.Candidate, rec catalog.Record) {
