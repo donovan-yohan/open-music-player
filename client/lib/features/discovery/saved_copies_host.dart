@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -62,17 +60,24 @@ class _SavedCopiesHostState extends State<SavedCopiesHost> {
   /// Downloads are followed for as long as somebody listens.
   void _followed() {}
 
-  void _saved() {
+  Future<void> _saved() async {
     final api = _api, copy = api?.savedCopies.value;
     final old = copy?.replaced;
     if (api == null || copy == null || old == null || !api.isCurrent) return;
-    final song = DiscoverAdds.of(api)[copy.mbid]?.song;
+    final adds = DiscoverAdds.of(api);
+    final song = adds[copy.mbid]?.song;
     if (song == null) return;
     final likes = context.read<LikedTracksState?>();
     if (likes?.isLiked(old) case final liked?) {
       likes!.seedValue(copy.trackId, liked);
     }
-    unawaited(widget.playback.replaceTrack(old, song.payload(copy.trackId)));
+    final playback = widget.playback;
+    await adds.measure([copy.trackId]);
+    if (!api.isCurrent) return;
+    await playback.replaceTrack(
+        old,
+        song.payload(copy.trackId,
+            lengthMs: adds.lengthOf(copy.trackId, song.durationMs)));
   }
 
   @override

@@ -531,6 +531,26 @@ extension DiscoverMusicApi on CatalogApi {
         return null;
       });
 
+  /// How long saved copies really are: one of them, or those of an album.
+  Future<Map<int, int>> savedLengths(
+          {int? trackId, String? album, required bool Function() current}) =>
+      _discover(() async {
+        final json = await _json('/library',
+            query: {
+              if (trackId != null) 'track_id': trackId,
+              if (album != null) ...{'album': album, 'limit': 200},
+              'fields': 'id,duration_ms'
+            },
+            accepts: const {200},
+            // Play waits for this, and can do without it.
+            budget: const Duration(seconds: 5),
+            current: current);
+        return {
+          for (final row in json['tracks'] as List? ?? const [])
+            if (_length(row['duration_ms']) case final ms?) _id(row['id']): ms
+        };
+      });
+
   Future<({String status, int? trackId})> addJob(String jobId,
           {required bool Function() current}) =>
       _discover(() async {

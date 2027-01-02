@@ -80,6 +80,51 @@ class DiscoverAdds extends ChangeNotifier {
     return _removed.contains(track) ? null : track;
   }
 
+  /// Each copy's own length. A file is often not as long as the catalog says.
+  final _lengths = <int, int>{};
+  final _measuring = <int>{};
+  final _measured = <int>{};
+
+  /// The length to show for a song of [catalogMs] that is saved as [track].
+  /// Null while its own is on the way, because the catalog's may be wrong.
+  int? lengthOf(int? track, int? catalogMs) => track == null
+      ? catalogMs
+      : _lengths[track] ?? (_measuring.contains(track) ? null : catalogMs);
+
+  /// Asks for the lengths of [tracks] that are not known yet, an [album]'s at
+  /// once as far as the Library files them under it. One that gave no answer is
+  /// asked for [again] only when the listener does something new.
+  Future<void> measure(Iterable<int> tracks,
+      {String? album, bool again = true}) async {
+    final unknown = tracks
+        .where((track) =>
+            !_lengths.containsKey(track) &&
+            !_measuring.contains(track) &&
+            (again || !_measured.contains(track)))
+        .toSet();
+    if (unknown.isEmpty || !api.isCurrent) return;
+    _measuring.addAll(unknown);
+    _measured.addAll(unknown);
+    bool current() => api.isCurrent;
+    try {
+      if (album != null && album.isNotEmpty && unknown.length > 1) {
+        _lengths.addAll(await api.savedLengths(album: album, current: current));
+      }
+      await Future.wait([
+        for (final track in unknown)
+          if (!_lengths.containsKey(track))
+            api
+                .savedLengths(trackId: track, current: current)
+                .then(_lengths.addAll)
+      ]);
+    } catch (_) {
+      // The catalog's length is the next best.
+    } finally {
+      _measuring.removeAll(unknown);
+      if (api.isCurrent) notifyListeners();
+    }
+  }
+
   /// Songs whose download was accepted and is not done, newest first.
   List<SongAdd> get imports =>
       _adds.values.where((add) => add.inImports).toList().reversed.toList();
@@ -397,6 +442,7 @@ class DiscoverAdds extends ChangeNotifier {
     _lastJob.clear();
     _adds.clear();
     _tracks.clear();
+    _lengths.clear();
     notifyListeners();
   }
 

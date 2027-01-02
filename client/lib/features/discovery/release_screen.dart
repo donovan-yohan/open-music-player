@@ -57,11 +57,36 @@ class _ReleaseScreenState extends State<ReleaseScreen> {
       case ReleaseByEdition(:final id):
         _wanted = id;
     }
+    _adds.addListener(_measure);
     unawaited(_load());
+  }
+
+  DiscoverAdds get _adds => DiscoverAdds.of(_api);
+
+  /// Saved songs are as long as their own files.
+  void _measure({bool again = false}) {
+    final page = _page;
+    if (page == null) return;
+    unawaited(_adds.measure(
+        page.tracks
+            .map((track) => _song(page, track))
+            .nonNulls
+            .map(_adds.trackOf)
+            .nonNulls,
+        album: page.title,
+        again: again));
+  }
+
+  int? _lengthOf(ReleasePage page, ReleaseTrack track) {
+    final song = _song(page, track);
+    return song == null
+        ? track.durationMs
+        : _adds.lengthOf(_adds.trackOf(song), track.durationMs);
   }
 
   @override
   void dispose() {
+    _adds.removeListener(_measure);
     _request?.cancel();
     super.dispose();
   }
@@ -76,6 +101,7 @@ class _ReleaseScreenState extends State<ReleaseScreen> {
       final page = await _ask((request) => _api.release(group,
           edition: _wanted, current: request.current, cancel: request.cancel));
       setState(() => _page = page);
+      _measure(again: true);
     } on _Superseded {
       return;
     } catch (error) {
@@ -170,7 +196,9 @@ class _ReleaseScreenState extends State<ReleaseScreen> {
         playback,
         () => playback.playQueue([
               for (final song in saved)
-                song.payload(DiscoverAdds.of(_api).trackOf(song)!)
+                song.payload(_adds.trackOf(song)!,
+                    lengthMs:
+                        _adds.lengthOf(_adds.trackOf(song), song.durationMs))
             ],
                 context: PlaybackContext(
                     kind: PlaybackContextKind.album,
@@ -183,7 +211,7 @@ class _ReleaseScreenState extends State<ReleaseScreen> {
     if (_older case final edition?) {
       return AlbumDetailScreen(edition: edition, apiClient: widget.client);
     }
-    final adds = DiscoverAdds.of(_api);
+    final adds = _adds;
     return ListenableBuilder(
         listenable: adds, builder: (context, _) => _content(context, adds));
   }
@@ -264,7 +292,7 @@ class _ReleaseScreenState extends State<ReleaseScreen> {
     if (_shown) {
       final lengths = page!.tracks
           .where((track) => track.counted)
-          .map((track) => track.durationMs)
+          .map((track) => _lengthOf(page, track))
           .toList();
       // The server counts songs. Rows can also be data or hidden tracks.
       final songs = page.edition.trackCount ?? 0;
@@ -567,9 +595,8 @@ class _TrackRow extends StatelessWidget {
     final wide = discoverWide(context);
     final large = discoverLargeText(context);
     final number = track.number ?? '${track.position}';
-    final length = track.durationMs == null
-        ? null
-        : DiscoverCopy.length(track.durationMs!);
+    final ms = control == null ? track.durationMs : control.durationMs;
+    final length = ms == null ? null : DiscoverCopy.length(ms);
     final cannot = song == null;
     final status = cannot ? DiscoverCopy.cannotAdd : control?.status;
     final row = DiscoverTap(
@@ -590,13 +617,11 @@ class _TrackRow extends StatelessWidget {
                   child: Semantics(
                       label: cannot
                           ? DiscoverCopy.spoken([
-                              DiscoverCopy.trackSpoken(
-                                  number, track.title, track.durationMs),
+                              DiscoverCopy.trackSpoken(number, track.title, ms),
                               DiscoverCopy.cannotAddSpoken(track.title)
                             ])
                           : DiscoverCopy.spoken([
-                              DiscoverCopy.trackSpoken(
-                                  number, track.title, track.durationMs),
+                              DiscoverCopy.trackSpoken(number, track.title, ms),
                               artist,
                               control?.spokenStatus
                             ]),

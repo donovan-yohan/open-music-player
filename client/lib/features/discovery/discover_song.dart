@@ -72,12 +72,15 @@ class DiscoverSong {
   final CatalogEntry? entry;
   bool get catalogCopy => entry?.sourceId != null;
 
-  Map<String, dynamic> payload(int trackId) => buildPlaybackPayload(
-      id: trackId,
-      title: title,
-      artist: artist,
-      album: album,
-      duration: Duration(milliseconds: durationMs ?? 0),
-      artworkUrl: covers.firstOrNull,
-      artworkKind: covers.isEmpty ? null : 'release_cover');
+  /// What the player needs. It stops at the length it is given, so that must
+  /// be the copy's own wherever it is known.
+  Map<String, dynamic> payload(int trackId, {int? lengthMs}) =>
+      buildPlaybackPayload(
+          id: trackId,
+          title: title,
+          artist: artist,
+          album: album,
+          duration: Duration(milliseconds: lengthMs ?? durationMs ?? 0),
+          artworkUrl: covers.firstOrNull,
+          artworkKind: covers.isEmpty ? null : 'release_cover');
 }

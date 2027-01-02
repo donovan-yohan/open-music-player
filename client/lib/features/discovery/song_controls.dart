@@ -27,6 +27,7 @@ class SongControl {
       required this.onTap,
       required this.focusNode,
       this.trackId,
+      this.durationMs,
       this.status,
       String? spokenStatus})
       : spokenStatus = spokenStatus ?? status;
@@ -34,6 +35,9 @@ class SongControl {
   final VoidCallback onTap;
   final FocusNode focusNode;
   final int? trackId;
+
+  /// The saved copy's own length, or else the catalog's.
+  final int? durationMs;
   final String? status, spokenStatus;
 }
 
@@ -124,16 +128,32 @@ class _SongControlsState extends State<SongControls> {
   }
 
   Future<void> _play(int trackId) async {
-    _adds.attend();
+    final adds = _adds..attend();
+    final song = _song;
     final playback = context.read<PlaybackState?>();
-    if (playback == null || _playing || !_song.api.isCurrent) return;
+    if (playback == null || _playing || !song.api.isCurrent) return;
     _playing = true;
     try {
+      await adds.measure([trackId]);
+      if (!mounted || !song.api.isCurrent) return;
       await withPlaybackResumeFeedback(
-          context, playback, () => playback.playTrack(_song.payload(trackId)));
+          context,
+          playback,
+          () => playback.playTrack(song.payload(trackId,
+              lengthMs: adds.lengthOf(trackId, song.durationMs))));
     } finally {
       _playing = false;
     }
+  }
+
+  Future<void> _playNext(int trackId) async {
+    final adds = _adds;
+    final song = _song;
+    final playback = context.read<PlaybackState>();
+    await adds.measure([trackId]);
+    if (!song.api.isCurrent) return;
+    await playback.playNext(song.payload(trackId,
+        lengthMs: adds.lengthOf(trackId, song.durationMs)));
   }
 
   /// A published catalog's own copy, as it has always played.
@@ -198,8 +218,7 @@ class _SongControlsState extends State<SongControls> {
           (
             icon: Icons.playlist_play,
             label: DiscoverCopy.playNext,
-            onTap: () => unawaited(
-                context.read<PlaybackState>().playNext(_song.payload(trackId)))
+            onTap: () => unawaited(_playNext(trackId))
           ),
           (
             icon: Icons.playlist_add,
@@ -271,6 +290,7 @@ class _SongControlsState extends State<SongControls> {
         context,
         SongControl(
             trackId: trackId,
+            durationMs: _adds.lengthOf(trackId, _song.durationMs),
             focusNode: _row,
             status: switch (phase) {
               AddPhase.needsSource => DiscoverCopy.needsSource,

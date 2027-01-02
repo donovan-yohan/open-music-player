@@ -336,6 +336,9 @@ class DiscoverBench {
 /// Says what would have played. Nothing here makes a sound.
 class RecordedPlayback extends Fake implements PlaybackState {
   final calls = <String>[];
+
+  /// In seconds, as each song was last handed over.
+  List<int> lengths = const [];
   final _changes = ChangeNotifier();
   @override
   final snapshot = PlaybackSnapshot.empty();
@@ -356,15 +359,24 @@ class RecordedPlayback extends Fake implements PlaybackState {
           String trackId, AuthSessionScope session) =>
       throw UnimplementedError();
   @override
-  Future<void> playTrack(Map<String, dynamic> track) async =>
-      calls.add('play ${track['id']} ${track['title']}');
+  Future<void> playTrack(Map<String, dynamic> track) async {
+    calls.add('play ${track['id']} ${track['title']}');
+    lengths = [track['duration'] as int];
+  }
+
   @override
   Future<void> playQueue(List<Map<String, dynamic>> tracks,
-          {int startIndex = 0, PlaybackContext? context}) async =>
-      calls.add('queue ${tracks.map((track) => track['id']).join(',')}');
+      {int startIndex = 0, PlaybackContext? context}) async {
+    calls.add('queue ${tracks.map((track) => track['id']).join(',')}');
+    lengths = [for (final track in tracks) track['duration'] as int];
+  }
+
   @override
-  Future<void> replaceTrack(int from, Map<String, dynamic> copy) async =>
-      calls.add('replace $from with ${copy['id']} ${copy['title']}');
+  Future<void> replaceTrack(int from, Map<String, dynamic> copy) async {
+    calls.add('replace $from with ${copy['id']} ${copy['title']}');
+    lengths = [copy['duration'] as int];
+  }
+
   @override
   Future<void> playNext(Map<String, dynamic> track) async =>
       calls.add('next ${track['id']}');
