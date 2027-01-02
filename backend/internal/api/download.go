@@ -235,6 +235,9 @@ func (h *DownloadHandlers) GetUserJobs(w http.ResponseWriter, r *http.Request) {
 
 	responses := make([]GetJobResponse, 0, len(jobs))
 	for _, job := range jobs {
+		if job.Replaced() {
+			continue // the listener picked another upload; only that one is theirs to follow
+		}
 		resp := GetJobResponse{
 			JobID:      job.ID,
 			Status:     job.Status,

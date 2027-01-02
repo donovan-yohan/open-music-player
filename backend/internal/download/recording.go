@@ -1,5 +1,7 @@
 package download
 
+import "strings"
+
 // How the source of a recording was picked.
 const (
 	// ChosenAutomatic means the server's own matcher accepted the upload.
@@ -20,6 +22,12 @@ type replacedError struct{}
 
 func (replacedError) Error() string   { return "a newer choice for this song replaced this download" }
 func (replacedError) Retryable() bool { return false }
+
+// Replaced reports whether a newer choice ended the job. The queue keeps only an
+// error's text, and a job that was already saving wraps it.
+func (j *DownloadJob) Replaced() bool {
+	return j.Status == StatusFailed && strings.HasSuffix(j.Error, ErrReplaced.Error())
+}
 
 // UploadUsedError refuses an upload that the account's Library already has as
 // another song. One upload is one track, so the new song would replace the old.

@@ -89,6 +89,9 @@ func TestNewestPickWins(t *testing.T) {
 		if err := f.db.QueryRow(`SELECT status FROM download_jobs WHERE id = $1`, old.JobID).Scan(&status); err != nil || status != download.StatusFailed {
 			t.Errorf("replaced row = %s %v", status, err)
 		}
+		if list := f.send(f.account, "downloads", nil).Body.String(); strings.Contains(list, old.JobID) || !strings.Contains(list, latest.JobID) {
+			t.Errorf("imports = %s; want the latest pick and not the replaced one", list)
+		}
 		if f.owned(f.account) != track || f.audio(track) != link {
 			t.Errorf("trackId %d plays %s, want %d playing %s", f.owned(f.account), f.audio(f.owned(f.account)), track, link)
 		}
