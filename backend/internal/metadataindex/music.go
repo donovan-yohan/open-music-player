@@ -208,35 +208,51 @@ func (s *Selections) music(ctx context.Context, kind, key string) ([]catalog.Hit
 		catalog.Rank(hits, key)
 	}
 
-	if len(hits) > 0 && hits[0].Fits(asked) {
-		return hits, nil
+	// A known row settles a search. One that nobody knows may only share the
+	// words: "beonce" is also a song by Dave Toon.
+	fit, err := s.reach(ctx, hits, asked, len(kinds) > 1)
+	if err != nil || fit >= known {
+		return hits, err
 	}
-	// A correction that led to a known artist stands. A guess has to be better
-	// known than any other correction, and never comes before a real match.
-	than := 0
-	if real == 0 {
+	// So does a correction that led to a known artist. A guess has to be better
+	// known than any other correction, and clearly better than any real match.
+	than := 2 * fit
+	if key != asked {
 		for _, h := range hits {
 			than = max(than, h.Record.Weight)
 		}
+		if than >= known && hits[0].Entry.Kind == catalog.Artist {
+			return hits, nil
+		}
 	}
-	if than >= known && hits[0].Entry.Kind == catalog.Artist {
-		return hits, nil
+	// If somebody is called exactly that, they're probably who was meant. It
+	// isn't a name and a title, and only a famous name may follow theirs.
+	titles := len(kinds) > 1
+	if slices.ContainsFunc(hits, func(h catalog.Hit) bool { return h.Entry.Kind == catalog.Artist && whole(h.Record, asked) }) {
+		titles, than = false, max(than, famous-1)
 	}
-	if len(kinds) > 1 {
+	if titles {
 		found, err := s.byName(ctx, asked)
 		if err != nil {
 			return nil, err
 		}
 		if len(found) > 0 {
-			hits = join(found, hits)
-			catalog.Rank(hits, asked)
-			return hits, nil
+			// Nothing moves ahead of a title that has all the words, however
+			// rare that is.
+			last := len(hits)
+			for last > 0 && !whole(hits[last-1].Record, asked) {
+				last--
+			}
+			rest := join(found, hits[last:])
+			catalog.Rank(rest, asked)
+			hits, real = join(hits[:last:last], rest), real+len(found)
+			if fit, err = s.reach(ctx, hits, asked, true); err != nil || fit >= known {
+				return hits, err
+			}
+			than = max(than, 2*fit)
 		}
 	}
-	if real > 0 && key != asked {
-		return hits, nil
-	}
-	guessed, err := s.guess(ctx, asked, len(kinds) > 1, than)
+	guessed, err := s.guess(ctx, asked, titles, than)
 	if err != nil {
 		return nil, err
 	}
@@ -244,6 +260,62 @@ func (s *Selections) music(ctx context.Context, kind, key string) ([]catalog.Hit
 		return join(hits, guessed), nil
 	}
 	return join(guessed, hits), nil
+}
+
+// reach is how widely the best of the rows that fit the words is issued. An
+// artist is as well known as their own work, or for having that exact name on
+// many credits, as a composer may.
+func (s *Selections) reach(ctx context.Context, hits []catalog.Hit, key string, works bool) (int, error) {
+	best, artists := 0, []string{}
+	for _, h := range hits {
+		if h.Entry.Kind == catalog.Artist {
+			if h.Fits(key) {
+				if h.Record.Weight >= famous && whole(h.Record, key) {
+					return known, nil
+				}
+				artists = append(artists, h.Record.MBID)
+			}
+		} else if h.Record.Weight > best && (slices.Contains(artists, first(h.Record)) || h.Fits(key)) {
+			if best = h.Record.Weight; best >= known {
+				return best, nil
+			}
+		}
+	}
+	if works || len(artists) == 0 {
+		return best, nil
+	}
+	// The Artists tab has no works in its list, and has to agree with the rest.
+	var theirs []string
+	for _, id := range artists[:min(len(artists), 8)] {
+		theirs = append(theirs, scope(catalog.Song, id))
+	}
+	songs, err := s.index.lanes(ctx, s.ids, lane{strings.Join(theirs, " OR "), 8})
+	for _, h := range songs {
+		if slices.Contains(artists, first(h.Record)) {
+			best = max(best, h.Record.Weight)
+		}
+	}
+	return best, err
+}
+
+// first is the artist whose work it is. Anyone after them may be a guest.
+func first(r catalog.Record) string {
+	if len(r.ArtistMBIDs) == 0 {
+		return ""
+	}
+	return r.ArtistMBIDs[0]
+}
+
+// whole reports whether a title or an artist's name has all the words.
+func whole(r catalog.Record, key string) bool {
+	fold := func(name string) string {
+		if name = textfold.Words(name); r.Kind == catalog.Artist {
+			return strings.TrimPrefix(name, "the ")
+		}
+		return name
+	}
+	key = fold(key)
+	return slices.ContainsFunc(append([]string{r.Title}, r.Aliases...), func(name string) bool { return fold(name) == key })
 }
 
 // join puts the rows that only the second list has after the first.
