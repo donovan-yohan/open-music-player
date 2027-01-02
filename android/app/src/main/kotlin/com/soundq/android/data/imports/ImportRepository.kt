@@ -7,7 +7,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 class ImportDraft internal constructor(val text:String) { override fun toString()="ImportDraft([redacted])" }
-class ImportView internal constructor(internal val scope:AccountScope)
+class ImportView internal constructor(internal val scope:AccountScope) {
+    /** The list of imports was asked for when this page opened. */
+    @Volatile internal var arrived=false
+}
 class ImportSubmission internal constructor(internal val scope:AccountScope,internal val source:ImportSource,internal val choice:SourceChoice?=null,internal val playlist:PlaylistId?=null,internal val routeValid:()->Boolean={true}) {
     internal var dispatched=false
     internal var wireEntered=false
@@ -79,6 +82,8 @@ class ImportRepository(private val session:AccountSession,private val api:SoundQ
         }catch(_:Exception){mutable.value=mutable.value.copy(consumed=true,error=SafeFailure.Reason.StoreRejected)}
         return ImportView(scope).also {view=it}
     }
+    /** The page that is still open when the phone has turned. */
+    @Synchronized internal fun kept():ImportView?=view?.takeIf(::current)
     @Synchronized fun current(candidate:ImportView)=view===candidate && session.current(candidate.scope)
     @Synchronized fun close(candidate:ImportView) {if(view===candidate){
         val post=submission
@@ -199,8 +204,10 @@ class ImportRepository(private val session:AccountSession,private val api:SoundQ
     @Volatile internal var songs:(AccountScope,List<ImportJob>)->Unit={_,_->}
     /** The list is there when Imports opens. It waits for nothing the listener asks for, and holds nothing up. */
     fun arrive(candidate:ImportView) {
-        if(!current(candidate))return
+        if(!current(candidate)||candidate.arrived)return
+        candidate.arrived=true
         val jobs=try {api.recentImports(candidate.scope){current(candidate)}} catch(_:Exception) {
+            candidate.arrived=false
             synchronized(this){if(current(candidate)&&mutable.value.recent.isEmpty())mutable.value=mutable.value.copy(recentFailed=true)}
             return
         }

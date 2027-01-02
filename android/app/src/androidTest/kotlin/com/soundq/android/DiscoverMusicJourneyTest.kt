@@ -848,10 +848,28 @@ class DiscoverMusicJourneyTest {
         until("the song shows its cover", 20_000) { painted("media-artwork", covers.tint(WHY_EDITION)) > .3f }
         assertEquals("Only an ordinary link is named after its provider", 1, compose.onAllNodesWithText("YouTube import").fetchSemanticsNodes().size)
         capture("imports-after-restart")
+
+        // Turning the phone leaves the page, the link that is half typed and the sheet over it as they are.
+        val asked = server.sent("/downloads").size
+        fun scrollTo(row: SemanticsMatcher) { compose.onNode(hasScrollToNodeAction()).performScrollToNode(row) }
+        scrollTo(hasContentDescription("Source URL") and hasSetTextAction())
+        field("Source URL").performTextReplacement("https://youtu.be/half-")
+        androidx.test.espresso.Espresso.closeSoftKeyboard()
+        scrollTo(named("Choose source for Pop Off Pop Off"))
         tap(named("Choose source for Pop Off Pop Off"))
         waitFor(sheet)
+        turn(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)
+        waitFor(sheet, 20)
+        capture("imports-turned-sheet")
         compose.onNodeWithContentDescription("Close").performClick()
         until("the sheet closes") { !shown(sheet) }
+        scrollTo(hasContentDescription("Source URL") and hasSetTextAction())
+        field("Source URL").assertTextContains("https://youtu.be/half-")
+        capture("imports-turned")
+        scrollTo(named("Retry Pop Off Pop Off"))
+        turn(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+        waitFor(named("Retry Pop Off Pop Off"), 20); assertTrue(shown(named("Choose source for Pop Off Pop Off")))
+        assertEquals("The list is not asked for again", asked, server.sent("/downloads").size)
 
         server.broken = emptySet()
         val sent = server.adds().size
@@ -862,6 +880,17 @@ class DiscoverMusicJourneyTest {
         waitFor(hasContentDescription("In Library: Pop Off Pop Off"), 20)
         waitFor(hasContentDescription("In Library: SWEET SOUR"), 20)
         capture("imports-after-retry")
+
+        // It comes back after Android has closed the app, and once it is closed a turn does not bring it back.
+        onceSaved({ app.graph.imports.retire() }) { compose.activityRule.scenario.recreate() }
+        waitFor(named("Close Imports"), 20)
+        waitFor(hasText("SWEET SOUR"), 20)
+        tap(named("Close Imports"))
+        val library = hasContentDescription("Library search query") and hasSetTextAction()
+        waitFor(library, 20) // Where it was opened.
+        turn(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE); turn(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+        waitFor(library, 20)
+        assertFalse(shown(named("Close Imports")))
     }
 
     /** Nothing of the old screen is left but what it saved. [gone] is what else goes with it. */

@@ -53,7 +53,11 @@ internal class ListPlace(index: Int = 0, offset: Int = 0, private val make: (Int
 }
 
 /** The Choose source sheet that is open over one page, if any. */
-internal class SheetSlot { var request by mutableStateOf<SourceRequest?>(null) }
+internal class SheetSlot {
+    var request by mutableStateOf<SourceRequest?>(null)
+    /** The screen under it is going away. */
+    fun rest() { request?.search?.list?.rest() }
+}
 
 /** Artist and release pages over one search. They close when that search is replaced. */
 internal class MusicPageEntry(val draft: DiscoveryDraft, pages: List<EntityDestination>, /** What an older server opens instead, when it turns out to have no music pages. */
@@ -80,6 +84,8 @@ internal class DiscoverPlace {
     var podcastsOnly by mutableStateOf(false)
     var newReleases by mutableStateOf(false)
     val sheet = SheetSlot()
+    /** The sheet over Imports. It lasts as long as that page is open. */
+    val imports = SheetSlot()
 
     fun list(key: Any, make: (Int, Int) -> LazyListState = { at, by -> LazyListState(at, by) }) = lists.getOrPut(key) { ListPlace(make = make) }
     /** The list under one answer. The first one after a restart goes on where the last one was. */
@@ -88,11 +94,11 @@ internal class DiscoverPlace {
         ListPlace(at?.first ?: 0, at?.second ?: 0)
     }
     /** The screen is going away. */
-    fun rest() { lists.values.forEach(ListPlace::rest); entry?.nav?.trail?.forEach { page -> page.lists.forEach(ListPlace::rest) }; sheets().forEach { it.request?.search?.list?.rest() } }
-    private fun sheets() = listOf(sheet) + entry?.nav?.trail.orEmpty().map { it.sheet }
+    fun rest() { lists.values.forEach(ListPlace::rest); entry?.nav?.trail?.forEach { page -> page.lists.forEach(ListPlace::rest) }; sheets().forEach(SheetSlot::rest) }
+    private fun sheets() = listOf(sheet, imports) + entry?.nav?.trail.orEmpty().map { it.sheet }
     /** The listener asked for Discover while looking at it. */
     fun top() { entry = null; podcastsOnly = false; newReleases = false; sheet.request = null; lists.clear(); resumedList = null }
-    private fun clear() { top(); uploads = false }
+    private fun clear() { top(); uploads = false; imports.request = null }
 
     /** Everything here belongs to one sign-in. */
     fun enter(model: ProductViewModel, view: DiscoveryView) {
