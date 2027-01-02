@@ -228,6 +228,44 @@ void main() {
     await closeDiscover(tester);
   });
 
+  for (final size in [phone, desktop]) {
+    testWidgets(
+        '${size.width.toInt()} wide: from an album, uploads are asked for that '
+        'edition of the song', (tester) async {
+      final bench = await openDiscover(tester, size: size, (request) {
+        if (request.path.startsWith('/discover/releases/')) {
+          return release(
+              id: request.queryParameters['edition'] as String? ?? whyEdition);
+        }
+        return songUploads([songUpload('a', 'First')], failed: {'soundcloud'});
+      });
+      unawaited(openRelease(tester.element(find.byType(Scaffold).first),
+          bench.wire.api, ReleaseByGroup(ReleaseGroupId(whyGroup))));
+      await rest(tester);
+      await tester.tap(find.text('Digital · Worldwide · 10 Aug 2026'));
+      await rest(tester);
+      await tester.tap(find.text('CD · South Korea'));
+      await rest(tester);
+      await tester.tap(find.text('Pop Off Pop Off'));
+      await rest(tester);
+      await tester.tap(find.text(DiscoverCopy.chooseSource));
+      await rest(tester);
+      // The edition on screen, not the one the page opened with.
+      expect(bench.asked(uploadsPath).single.queryParameters,
+          {'editionMbid': whyCd});
+      await tester.tap(find.text(DiscoverCopy.retry));
+      await rest(tester);
+      expect(bench.asked(uploadsPath).last.queryParameters,
+          {'provider': 'soundcloud', 'editionMbid': whyCd});
+      await tester.enterText(
+          find.byKey(const ValueKey('choose_source_field')), 'pop off live');
+      await rest(tester, 2000);
+      expect(bench.asked(uploadsPath).last.queryParameters,
+          {'q': 'pop off live', 'editionMbid': whyCd});
+      await closeDiscover(tester);
+    });
+  }
+
   testWidgets('a spinner is a part of its row, not a new kind of row',
       (tester) async {
     final semantics = tester.ensureSemantics();

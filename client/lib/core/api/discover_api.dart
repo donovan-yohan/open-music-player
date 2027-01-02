@@ -444,6 +444,7 @@ extension DiscoverMusicApi on CatalogApi {
   Future<SongUploads> uploadsFor(String recording,
           {String? query,
           UploadProvider? provider,
+          EditionId? edition,
           String? indexRef,
           required bool Function() current,
           required CancelToken cancel}) =>
@@ -453,6 +454,7 @@ extension DiscoverMusicApi on CatalogApi {
                 query: {
                   if (query != null) 'q': query,
                   if (provider != null) 'provider': provider.name,
+                  if (edition != null) 'editionMbid': edition.value,
                   if (indexRef != null) 'indexRef': indexRef,
                 },
                 accepts: const {200},

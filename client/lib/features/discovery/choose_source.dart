@@ -155,6 +155,7 @@ class _ChooseSourceState extends State<ChooseSource> {
       final found = await _song.api.uploadsFor(_song.mbid,
           query: _asked,
           provider: again,
+          edition: _song.edition,
           indexRef: _song.indexRef,
           current: current,
           cancel: cancel);
