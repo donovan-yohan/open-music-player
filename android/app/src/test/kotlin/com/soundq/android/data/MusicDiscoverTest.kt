@@ -7,6 +7,7 @@ import com.soundq.android.data.imports.ImportBatchProgress
 import com.soundq.android.data.imports.ImportStatus
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.onEach
 import kotlinx.serialization.json.*
 import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
@@ -235,8 +236,9 @@ class MusicDiscoverTest {
 
     private val dropped = CopyOnWriteArrayList<String>()
     private val announced = CopyOnWriteArrayList<TrackId?>()
+    @Volatile private var heard: Map<String, ImportStatus?>? = null
     private fun adds(api: SoundQApi, jobs: MutableStateFlow<Map<String, ImportStatus?>>, io: CoroutineScope) =
-        MusicAdds(api, io, { _, job -> jobs.value += job.value to ImportStatus.Queued; null }, { dropped += it.value }) { _, track, _ -> announced += track?.id }.also { adds -> io.launch { adds.observe(jobs) } }
+        MusicAdds(api, io, { _, job -> jobs.value += job.value to ImportStatus.Queued; null }, { dropped += it.value }) { _, track, _ -> announced += track?.id }.also { adds -> io.launch { adds.observe(jobs.onEach { heard = it }) } }
     private fun until(what: String, condition: () -> Boolean) { repeat(300) { if (condition()) return; Thread.sleep(10) }; fail(what) }
 
     @Test fun addSendsIdentityOnlyUsesThePlayedChoiceAndIsAddedOnlyWithATrack() = HttpsFixture().use { f ->
@@ -380,7 +382,9 @@ class MusicDiscoverTest {
             val adds = adds(api, jobs, io)
             fun now() = adds.find(scope, facts.recording)!!
             fun pick(n: Int, copy: Int? = null) = runBlocking { adds.add(scope, facts, chosen(n), copy?.let { TrackId(it.toLong()) }).await() }
-            fun finish(n: Int) { jobs.value += job(n) to ImportStatus.Complete; until("upload $n is saved") { now().phase == AddPhase.Saved } }
+            // These jobs run again under the same ID. A listener that missed the step between would see no change at all.
+            fun tell(n: Int, status: ImportStatus) { until("the listener is up to date") { heard == jobs.value }; jobs.value += job(n) to status }
+            fun finish(n: Int) { tell(n, ImportStatus.Complete); until("upload $n is saved") { now().phase == AddPhase.Saved } }
             fun sent() = seen.count { it.path.endsWith("/add") }
             library = emptyList()
             assertEquals(AddOutcome.Accepted, pick(1)); assertFalse(now().replaces); finish(1)
@@ -408,13 +412,13 @@ class MusicDiscoverTest {
             assertEquals(AddOutcome.Accepted, pick(3)); assertEquals(AddOutcome.AlreadyYours, pick(2))
             assertEquals(listOf(job(3)), dropped); assertEquals(TrackId(72), now().track); assertFalse(now().busy)
 
-            assertEquals(AddOutcome.Accepted, pick(4)); jobs.value += job(4) to ImportStatus.Failed
+            assertEquals(AddOutcome.Accepted, pick(4)); tell(4, ImportStatus.Failed)
             until("the new download failed") { now().phase == AddPhase.Failed }
             assertEquals(1, adds.batch(ImportBatchProgress(2, 0, 0, 1, 0))!!.size)
             assertEquals(AddOutcome.Accepted, pick(4))
             assertEquals("A retry in the same batch is still one song", 1, adds.batch(ImportBatchProgress(2, 1, 0, 0, 0))!!.size)
-            jobs.value += job(4) to ImportStatus.Downloading; until("it runs") { now().phase == AddPhase.Working }
-            jobs.value += job(4) to ImportStatus.Failed; until("it failed again") { now().phase == AddPhase.Failed }
+            tell(4, ImportStatus.Downloading); until("it runs") { now().phase == AddPhase.Working }
+            tell(4, ImportStatus.Failed); until("it failed again") { now().phase == AddPhase.Failed }
             assertEquals("The copy is still there", TrackId(72), adds.changes.value.copy(now().copy!!))
             // Saved in an earlier session: the row knows the copy, and this session did not add it.
             adds.retire()
