@@ -39,8 +39,10 @@ play it. `match` is `strong` when the first result fits the words typed,
 `weak` for scattered words, a corrected typo or a guess, and `none` for no
 results.
 
-If nothing fits all the words, the search looks for an artist and one of their
-titles, in either order:
+If nothing that fits all the words was issued at least three times, the search
+also looks for an artist and one of their titles, in either order. An obscure
+song may only share its words with what was meant: "beonce" finds a song by Dave
+Toon, and then Beyoncé.
 
 - **Another name.** Any name MusicBrainz lists for the artist works with a
   title, such as 아이유 밤편지 for a song credited to IU.
@@ -48,8 +50,9 @@ titles, in either order:
   letter can be missing, extra, different or swapped with the next. The name
   can be typed alone or with a complete title. The artist must be well known,
   and their work issued at least twice as often as that of anyone else the
-  name could mean. Otherwise nothing is guessed. A guess comes after every row
-  that has the words typed, and is always `weak`.
+  name could mean. If another artist has exactly the name typed, the guess needs
+  a song issued 20 times. Otherwise nothing is guessed. A guess comes after every
+  row that has the words typed, and `match` is `weak` if it comes first.
 
 A title that has all the words comes before a title that needs part of an
 artist's name to have them, so "plastic love" isn't a song called Love by the

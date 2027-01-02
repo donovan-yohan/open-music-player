@@ -10,8 +10,13 @@ import (
 	"github.com/openmusicplayer/backend/internal/textfold"
 )
 
-// known is how widely a work must be issued to be more than a one-off.
-const known = 3
+// How widely a work must be issued to be more than a one-off, and for its
+// artist to be a likely slip for somebody else's real name. An artist with that
+// many credits is known too.
+const (
+	known  = 3
+	famous = 20
+)
 
 // A reading is one way to understand a search: an artist's name, their ID once
 // it's found, and a title of theirs.
@@ -189,7 +194,7 @@ func guessed(hits []catalog.Hit, key string) []catalog.Hit {
 // own. A guest credit on somebody else's song makes nobody known.
 func (way reading) has(r catalog.Record) bool {
 	if way.title == "" {
-		return len(r.ArtistMBIDs) > 0 && r.ArtistMBIDs[0] == way.artist
+		return first(r) == way.artist
 	}
 	return slices.Contains(r.ArtistMBIDs, way.artist) && textfold.Words(r.Title) == way.title
 }

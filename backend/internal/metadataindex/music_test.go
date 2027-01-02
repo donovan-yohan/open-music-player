@@ -119,25 +119,26 @@ func TestMusicByAnotherNameAndTitle(t *testing.T) {
 		row("song", 4, "First Light", "灯ひかる", 21, hikaru), row("album", 4, "First Light", "灯ひかる", 12, hikaru),
 		note(row("song", 5, "First Light", "灯ひかる", 30, hikaru), "live"), row("song", 6, "First Light (by Akari Hikaru)", "Somebody", 60, id("artist", 9)),
 		row("song", 7, "Duet", "Somebody & 灯ひかる", 5, id("artist", 9), hikaru), row("song", 8, "Duet", "Somebody", 90, id("artist", 9)),
+		row("song", 12, "밤편지 (Oar remix)", "아이유 x Oar", 1, id("artist", 8)), row("song", 13, "First Light (Oar remix)", "Akari Hikaru", 2, id("artist", 8)),
 		row("song", 9, "아이유 좋은 날", "누구", 1, id("artist", 9)), row("song", 10, "Hello", "Duo", 4, duo), row("song", 11, "Hello", "The Night Letter", 9, band),
 	})
 	for _, tc := range []struct {
 		kind, text, match string
 		want              []string
 	}{
-		{"all", "아이유 밤편지", "strong", []string{id("song", 1), id("album", 1)}},
-		{"all", "밤편지 아이유", "strong", []string{id("song", 1), id("album", 1)}},
+		{"all", "아이유 밤편지", "strong", []string{id("song", 1), id("album", 1), id("song", 12)}}, // before a remix that is credited that way
+		{"all", "밤편지 아이유", "strong", []string{id("song", 1), id("album", 1), id("song", 12)}},
 		{"album", "아이유 밤편지", "strong", []string{id("album", 1)}},
 		{"song", "lee ji eun 밤편지", "strong", []string{id("song", 1)}},
-		{"all", "아이유 밤편", "strong", []string{id("song", 1), id("album", 1)}},                                                 // still typing
-		{"all", "akari hikaru first light", "strong", []string{id("song", 4), id("album", 4), id("song", 5), id("song", 6)}}, // before a title that only mentions them
-		{"all", "first light akari", "strong", []string{id("song", 4), id("album", 4), id("song", 5), id("song", 6)}},
-		{"all", "duet akari", "strong", []string{id("song", 7)}}, // a guest
-		{"all", "아이유 좋은 날", "strong", []string{id("song", 9)}},   // the whole title, however rare
-		{"all", "아이유 hello", "strong", []string{id("song", 10)}}, // whoever of that name has the song
-		{"all", "아이유 first light", "none", nil},                  // not theirs
-		{"all", "아이유 밤편지 official video", "none", nil},           // an upload's title
-		{"artist", "아이유 밤편지", "none", nil},                       // as for "iu 밤편지"
+		{"all", "아이유 밤편", "strong", []string{id("song", 1), id("album", 1), id("song", 12)}},                                                 // still typing
+		{"all", "akari hikaru first light", "strong", []string{id("song", 4), id("album", 4), id("song", 13), id("song", 5), id("song", 6)}}, // before a title that only mentions them
+		{"all", "first light akari", "strong", []string{id("song", 4), id("album", 4), id("song", 13), id("song", 5), id("song", 6)}},
+		{"all", "duet akari", "strong", []string{id("song", 7)}},              // a guest
+		{"all", "아이유 좋은 날", "strong", []string{id("song", 9), id("song", 2)}}, // the whole title comes first, however rare
+		{"all", "아이유 hello", "strong", []string{id("song", 10)}},              // whoever of that name has the song
+		{"all", "아이유 first light", "none", nil},                               // not theirs
+		{"all", "아이유 밤편지 official video", "none", nil},                        // an upload's title
+		{"artist", "아이유 밤편지", "none", nil},                                    // as for "iu 밤편지"
 	} {
 		if got, match := first(t, idx, tc.kind, tc.text); match != tc.match || !slices.Equal(got, tc.want) {
 			t.Errorf("%s %q: %s %v; want %s %v", tc.kind, tc.text, match, got, tc.match, tc.want)
@@ -191,6 +192,51 @@ func TestMusicGuessesAMisspeltArtist(t *testing.T) {
 	} {
 		got, match := first(t, idx, tc.kind, tc.text)
 		if match != tc.match || tc.want != nil && !slices.Equal(got, tc.want) || (match == "none") != (len(got) == 0) {
+			t.Errorf("%s %q: %s %v; want %s %v", tc.kind, tc.text, match, got, tc.match, tc.want)
+		}
+	}
+}
+
+// A row that nobody knows may only share the words with what was meant. It
+// stays first, and a guess can follow it.
+func TestMusicGuessesAfterAnObscureMatch(t *testing.T) {
+	marlow, hollis, hollies, tern := id("artist", 1), id("artist", 2), id("artist", 3), id("artist", 4)
+	_, idx := snapshot(t, []catalog.Record{
+		row("artist", 1, "Billie Marlow", "", 56), row("song", 1, "Bad Habit", "Billie Marlow", 40, marlow), row("song", 2, "Kelp", "Billie Marlow", 20, marlow),
+		row("song", 3, "Jam (Bilie Marlow vs Oar)", "Somebody", 1, id("artist", 9)), row("song", 4, "Kelp", "Bilie Marlow", 1, id("artist", 8)),
+		row("artist", 2, "Hollis", "", 4), row("song", 5, "Lamp", "Hollis", 2, hollis), row("song", 6, "Door", "Hollis", 1, hollis), row("album", 6, "Porch", "Hollis", 1, hollis),
+		row("artist", 3, "Hollies", "", 30), row("song", 7, "Bus", "Hollies", 50, hollies),
+		row("artist", 4, "Terns", "", 9), row("song", 8, "Cliff", "Terns", 6, tern), row("artist", 5, "Terns", "", 30), row("artist", 6, "Terne", "", 90), row("song", 9, "Roof", "Terne", 90, id("artist", 6)),
+		row("artist", 12, "Sig Oar", "", 1), row("song", 14, "Lamp", "Sig Oar", 1, id("artist", 12)), row("song", 15, "Sig Oar", "Somebody", 2, id("artist", 9)),
+		row("artist", 13, "Oar", "", 20), row("song", 16, "Signal", "Oar", 2, id("artist", 13)),
+		row("artist", 14, "Plover", "", 3), row("song", 17, "Sand", "Plover", 1, id("artist", 14)), row("artist", 15, "Clover", "", 9), row("song", 18, "Field", "Clover", 12, id("artist", 15)),
+		row("song", 19, "Flover", "Somebody", 1, id("artist", 9)),
+		row("song", 20, "Broken", "Chest", 2, id("artist", 16)), row("artist", 16, "Chest", "", 2), row("song", 21, "Broken Chest", "Somebody", 1, id("artist", 9)),
+		row("song", 22, "Broken Hearts", "Chest", 1, id("artist", 16)),
+		row("artist", 17, "Heronn", "", 40), row("song", 23, "Overture", "Heronn", 1, id("artist", 17)), row("artist", 18, "Heron", "", 60), row("song", 24, "Reed", "Heron", 80, id("artist", 18)),
+		row("artist", 7, "Gannet", "", 2), row("song", 10, "Nest", "Gannet", 2, id("artist", 7)), row("artist", 10, "Ganmet", "", 9), row("song", 11, "Egg", "Ganmet", 4, id("artist", 10)),
+	})
+	for _, tc := range []struct {
+		kind, text, match string
+		want              []string
+	}{
+		{"all", "bilie marlow", "strong", []string{id("song", 3), id("song", 4), id("artist", 1), id("song", 1), id("song", 2)}},
+		{"song", "bilie marlow", "strong", []string{id("song", 3), id("song", 4), id("song", 1), id("song", 2)}},
+		{"artist", "bilie marlow", "weak", []string{id("artist", 1)}}, // the first row here is a guess
+		{"all", "bilie marlow kelp", "strong", []string{id("song", 4), id("song", 2)}},
+		{"all", "hollis", "strong", []string{id("artist", 2), id("song", 5), id("album", 6), id("song", 6), id("artist", 3), id("song", 7)}},
+		{"artist", "hollis", "strong", []string{id("artist", 2), id("artist", 3)}},
+		{"all", "terns", "strong", []string{id("artist", 5), id("artist", 4), id("song", 8)}}, // known, so nothing to guess
+		{"artist", "terns", "strong", []string{id("artist", 5), id("artist", 4)}},
+		{"all", "sig oar", "strong", []string{id("artist", 12), id("song", 14), id("song", 15)}},    // a name, so not a title by Oar
+		{"all", "plover", "strong", []string{id("artist", 14), id("song", 17)}},                     // somebody is called that, and Clover isn't famous
+		{"all", "flover", "strong", []string{id("song", 19), id("artist", 15), id("song", 18)}},     // nobody is called that
+		{"all", "broken chest", "strong", []string{id("song", 20), id("song", 21), id("song", 22)}}, // ranks as usual, but not ahead of the whole title
+		{"all", "heronn", "strong", []string{id("artist", 17), id("song", 23)}},                     // credited often, if not for songs
+		{"artist", "heronn", "strong", []string{id("artist", 17)}},
+		{"all", "gannet", "strong", []string{id("artist", 7), id("song", 10)}}, // hardly better known
+	} {
+		if got, match := first(t, idx, tc.kind, tc.text); match != tc.match || !slices.Equal(got, tc.want) {
 			t.Errorf("%s %q: %s %v; want %s %v", tc.kind, tc.text, match, got, tc.match, tc.want)
 		}
 	}
