@@ -158,3 +158,123 @@ func TestArtistResultIncludesItsOwnSongAndAlbum(t *testing.T) {
 		}
 	}
 }
+
+func named(kind, id, title, by string, weight int, credits ...string) Hit {
+	i := Identity{Kind: kind, MBID: id, Title: title, Artist: by, ArtistMBIDs: credits}
+	return Hit{Entry: Entry{Identity: i}, Record: Record{Identity: i, Weight: weight}}
+}
+
+func (h Hit) note(version string) Hit {
+	h.Entry.Version, h.Record.Version = version, version
+	return h
+}
+
+func (h Hit) alias(names ...string) Hit {
+	h.Record.Aliases = names
+	return h
+}
+
+func order(hits []Hit) (ids []string) {
+	for _, h := range hits {
+		ids = append(ids, h.Entry.MBID)
+	}
+	return ids
+}
+
+// Each list is what a listener should see first, in order.
+func TestRankForListeners(t *testing.T) {
+	band := named(Artist, "band", "The Lanterns", "", 40)
+	hit := named(Song, "hit", "Low Tide", "The Lanterns", 90, "band")
+	record := named(Album, "record", "Harbour", "The Lanterns", 60, "band")
+	for _, tc := range []struct {
+		name, key string
+		want      []Hit
+	}{
+		{"a label that only tells recordings apart", "low tide", []Hit{
+			named(Song, "known", "Low Tide", "The Lanterns", 120, "band").note("You’re so very far"),
+			named(Song, "copy", "Low Tide", "The Lanterns", 1, "band"),
+			named(Song, "stage", "Low Tide", "The Lanterns", 300, "band").note("live, 1993-07-13: Harbour Hall"),
+		}},
+		{"a language version", "low tide", []Hit{
+			named(Song, "english", "Low Tide", "The Lanterns", 300, "band").note("English version"),
+			named(Song, "swedish", "Low Tide", "The Lanterns", 30, "band").note("Swedish version"),
+			named(Song, "club", "Low Tide", "The Lanterns", 500, "band").note("Hot Tub club mix"),
+		}},
+		{"a small act with a big song's name", "low tide", []Hit{
+			hit, named(Song, "second", "Low Tide", "Second", 50, "b"), named(Song, "third", "Low Tide", "Third", 40, "c"),
+			named(Artist, "duo", "Low Tide", "", 12), named(Song, "fourth", "Low Tide", "Fourth", 30, "d"),
+		}},
+		{"a band known by its own songs", "the lanterns", []Hit{
+			named(Artist, "band", "The Lanterns", "", 4), hit, record,
+			named(Song, "cover", "The Lanterns", "Somebody", 30, "x"),
+		}},
+		{"more of the artist before a stranger's title", "the lanterns", []Hit{
+			band, hit, record,
+			named(Song, "s2", "Undertow", "The Lanterns", 80, "band"), named(Song, "s3", "Gull", "The Lanterns", 70, "band"),
+			named(Song, "stranger", "The Lanterns", "Somebody", 2, "x"),
+		}},
+		{"without the article", "lanterns", []Hit{band, hit, named(Song, "stranger", "Lanterns", "Somebody", 20, "x")}},
+		{"a name still being typed", "the lant", []Hit{band, hit, record, named(Song, "mashup", "The Lanterns: Megamix", "DJ & The Lanterns", 0, "dj", "band")}},
+		{"a cover band while typing", "low ti", []Hit{hit, named(Artist, "tribute", "Low Tide", "", 1)}},
+		{"another name for the artist", "등불", []Hit{band.alias("등불"), hit, named(Song, "namesake", "등불", "누구", 1, "y")}},
+		{"a romanized title", "yoru no umi", []Hit{
+			named(Song, "original", "夜の海", "灯", 9, "j").alias("Yoru no Umi"), named(Song, "oneoff", "Yoru no Umi", "Someone", 1, "z"),
+		}},
+		{"a word in an artist's note", "pop off", []Hit{
+			named(Song, "words", "Off With Pop", "Somebody", 9, "x"), named(Artist, "other", "ALT", "", 3).note("one-off pop collaboration"),
+		}},
+		{"punctuation only", "!!!", []Hit{named(Artist, "marks", "!!!", "", 11), named(Song, "words", "Hello", "!!!", 90, "x")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 2 {
+				hits := slices.Clone(tc.want)
+				slices.Reverse(hits)
+				Rank(hits, tc.key)
+				if !slices.Equal(order(hits), order(tc.want)) {
+					t.Fatalf("got %v; want %v", order(hits), order(tc.want))
+				}
+			}
+		})
+	}
+}
+
+func TestLeadingMatch(t *testing.T) {
+	artist := named(Artist, "iu", "IU", "", 90).alias("아이유")
+	song := named(Song, "song", "Good Day", "IU", 20, "iu")
+	for _, tc := range []struct {
+		key, kind, want string
+		hits            []Hit
+	}{
+		{"good day", "all", Strong, []Hit{song}},
+		{"iu good day", "", Strong, []Hit{song}},
+		{"good day iu", Song, Strong, []Hit{song}},
+		{"good d", Song, Strong, []Hit{song}},                                            // still typing
+		{"good day", Song, Strong, []Hit{named(Song, "x", "One Good Day", "B", 1, "b")}}, // together in the title
+		{"iu", Song, Strong, []Hit{song}},                                                // the whole credit
+		{"아이유", Song, Strong, []Hit{artist, song}},                                       // the artist's other name
+		{"", Song, Strong, []Hit{song}},                                                  // one artist's list, no words
+		{"day good", Song, Weak, []Hit{song}},
+		{"good day live", Song, Weak, []Hit{song.note("live")}},
+		{"god day", Song, Weak, []Hit{song}},
+		{"아이유", Song, Weak, []Hit{artist, named(Song, "x", "Other", "Somebody", 3, "x")}},
+		{"good day", Album, None, []Hit{song}},
+		{"good day", "all", None, nil},
+		{"", Song, None, nil},
+	} {
+		rows, match := Leading(tc.hits, tc.kind, tc.key)
+		if match != tc.want || (len(rows) == 0) != (tc.want == None) {
+			t.Errorf("%q in %q: %s with %d rows; want %s", tc.key, tc.kind, match, len(rows), tc.want)
+		}
+	}
+}
+
+// Unmerged copies of one song go last. They're still separate recordings.
+func TestLeadingListsRepeatsLast(t *testing.T) {
+	a, copyA := named(Song, "a", "Creek", "Act", 9, "act"), named(Song, "copy", "CREEK", "Act", 1, "act")
+	live, other := named(Song, "live", "Creek", "Act", 5, "act").note("live"), named(Song, "other", "Creek", "Cover", 1, "cover")
+	first, second := named(Album, "one", "Creek", "Act", 2, "act"), named(Album, "two", "Creek", "Act", 1, "act")
+	rows, _ := Leading([]Hit{a, copyA, first, second, live, other}, "all", "creek")
+	if want := []string{"a", "one", "two", "live", "other", "copy"}; !slices.Equal(order(rows), want) {
+		t.Fatalf("got %v; want %v", order(rows), want)
+	}
+}

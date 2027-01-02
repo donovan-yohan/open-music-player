@@ -94,12 +94,13 @@ func (r *CatalogRepository) Search(ctx context.Context, user uuid.UUID, s catalo
 		} else if query.Key != "" {
 			catalog.Rank(hits, query.Key)
 		}
+		_, page.Match = catalog.Leading(hits, "", query.Key)
 		lo := min(s.Offset, len(hits))
 		hi := min(lo+s.Limit, len(hits))
 		for _, hit := range hits[lo:hi] {
 			page.Results = append(page.Results, hit.Entry)
 		}
-		page.HasMore = hi < len(hits) && hi <= 200
+		page.HasMore = hi < len(hits) && hi <= catalog.MaxOffset
 		return nil
 	})
 	if err != nil {
@@ -107,6 +108,30 @@ func (r *CatalogRepository) Search(ctx context.Context, user uuid.UUID, s catalo
 	}
 	page.Revision = revision
 	return page, nil
+}
+
+// Owned maps recordings to this account's own verified copies, by the same
+// rule that marks a published song as already in the Library.
+func (r *CatalogRepository) Owned(ctx context.Context, user uuid.UUID, recordings []string) (map[string]int64, error) {
+	owned := make(map[string]int64)
+	if len(recordings) == 0 {
+		return owned, nil
+	}
+	rows, err := r.db.QueryContext(ctx, `SELECT e.mbid,mine.id FROM (SELECT 'song' AS kind,unnest($2::uuid[]) AS mbid) e
+ JOIN LATERAL (SELECT t.id `+ownedCatalogTrack+` ORDER BY t.id LIMIT 1) mine ON TRUE`, user, pq.Array(recordings))
+	if err != nil {
+		return nil, fmt.Errorf("find owned recordings: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var mbid string
+		var track int64
+		if err := rows.Scan(&mbid, &track); err != nil {
+			return nil, fmt.Errorf("find owned recordings: %w", err)
+		}
+		owned[mbid] = track
+	}
+	return owned, rows.Err()
 }
 
 // Broad prefixes can hit millions of rows. Read the high-weight part of

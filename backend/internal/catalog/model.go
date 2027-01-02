@@ -75,7 +75,18 @@ type Page struct {
 	Results       []Entry `json:"results"`
 	HasMore       bool    `json:"hasMore"`
 	OffersEnabled bool    `json:"offersEnabled,omitempty"`
+	Match         string  `json:"-"` // how well the leading result of the whole search fits
 }
+
+// Found is one page of public metadata, before anything about the account.
+type Found struct {
+	Rows  []Record
+	More  bool
+	Match string
+}
+
+// MaxOffset is the last place a page may start.
+const MaxOffset = 200
 
 type Search struct {
 	Text, Kind, ArtistMBID, AlbumMBID string

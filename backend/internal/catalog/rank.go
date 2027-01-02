@@ -19,7 +19,7 @@ type Phrase struct {
 // Query separates navigation (by exact credited ID) from lexical searches.
 // Words and romaji.Query emit no user-supplied tsquery operators.
 func (s Search) Query() (Phrase, error) {
-	if s.Limit < 1 || s.Limit > 50 || s.Offset < 0 || s.Offset > 200 || !utf8.ValidString(s.Text) || utf8.RuneCountInString(s.Text) > 160 || !validText(s.Text) ||
+	if s.Limit < 1 || s.Limit > 50 || s.Offset < 0 || s.Offset > MaxOffset || !utf8.ValidString(s.Text) || utf8.RuneCountInString(s.Text) > 160 || !validText(s.Text) ||
 		(s.ArtistMBID != "" && (!ValidID(s.ArtistMBID) || s.AlbumMBID != "")) || (s.AlbumMBID != "" && !ValidID(s.AlbumMBID)) {
 		return Phrase{}, ErrInvalid
 	}
@@ -112,8 +112,9 @@ func titleCredit(title, artist, q string) int {
 	}
 	// An artist prefix is not two independent pieces of evidence. In
 	// “the wind”, don't count “the” in the title and “wind” in the credit
-	// as a stronger match than the whole artist name “The Windows”.
-	if title == "" || artist == "" || strings.HasPrefix(artist, q) {
+	// as a stronger match than the whole artist name “The Windows”. Nor does
+	// a title that begins with all of the words need help from its credit.
+	if title == "" || artist == "" || strings.HasPrefix(artist, q) || strings.HasPrefix(title, q) {
 		return 0
 	}
 	best := 0
@@ -129,6 +130,10 @@ func titleCredit(title, artist, q string) int {
 			best = 8
 		case (!wholeCredit && utf8.RuneCountInString(credit) == 1) || (name != title && utf8.RuneCountInString(name) == 1):
 			return
+		case credit == "the" || name == "the" && name != title:
+			return
+		case !wholeCredit && len(credit) == 2 && !strings.HasPrefix(artist, credit):
+			return // “pop off po” isn't “Pop Off” by somebody's Ping Pong band
 		case title == name || wholeCredit:
 			best = max(best, 7)
 		default:
@@ -154,25 +159,42 @@ func editionIntent(q, title, artist, version string) int {
 		}
 	}
 	// The original recording often has a more precise label than a lone
-	// compilation copy. Only neutral descriptors are interchangeable here:
-	// "original live version" and "album remix" are still alternatives.
+	// compilation copy, and labels such as "English version" or a quoted
+	// lyric only tell namesakes apart. Step back for words that name another
+	// performance or edit, not for every note that isn't on a known list.
+	other := false
 	for _, word := range words {
 		switch word {
-		case "original", "album", "studio", "version", "mono", "stereo", "explicit", "12", "7", "inch":
-		case "mix":
-			if len(words) == 1 {
-				return -1
-			}
-		default:
+		case "live", "remix", "remixed", "rmx", "demo", "demos", "acoustic", "unplugged", "instrumental", "karaoke",
+			"acapella", "cappella", "dub", "edit", "clean", "re", "rerecorded", "rehearsal", "session", "sessions",
+			"take", "outtake", "bootleg", "medley", "mashup", "cover", "commentary", "fake", "dj", "reprise", "alternate", "alternative":
 			return -1
+		case "original", "album", "studio", "version", "mono", "stereo", "explicit", "12", "7", "inch", "mix":
+		default:
+			other = true
 		}
+	}
+	// "original stereo mix" is the song; "mix" alone or "club mix" is not.
+	if slices.Contains(words, "mix") && (other || len(words) == 1) {
+		return -1
 	}
 	return 0
 }
 
+// Names made only of punctuation ("!!!") have no words to compare.
+func foldTitle(s string) string {
+	if words := textfold.Words(s); words != "" {
+		return words
+	}
+	return textfold.Fold(s)
+}
+
 func (h Hit) rank(q string) relevance {
-	title := textfold.Words(h.Entry.Title)
+	title := foldTitle(h.Entry.Title)
 	artist := textfold.Words(h.Entry.Artist)
+	if h.Entry.Kind == Artist && !strings.HasPrefix(q, "the ") {
+		title = strings.TrimPrefix(title, "the ") // “beatles”
+	}
 	r := relevance{weight: h.Record.Weight, length: utf8.RuneCountInString(title), id: h.Entry.MBID}
 	if h.Entry.TrackID != 0 {
 		r.owned = 1
@@ -207,12 +229,22 @@ func (h Hit) rank(q string) relevance {
 	// Artist weights count distinct credits, whereas songs count editions.
 	// Prefer artists for comparable matches, not a one-off namesake over
 	// a well-attested recording, album or a copy the listener actually kept.
-	if r.field == 8 && (r.weight >= 3 || r.owned == 1) {
-		r.established = 1
+	if r.field >= 7 {
+		if r.weight >= 3 || r.owned == 1 {
+			r.established = 1
+		} else {
+			// A one-off of that exact name doesn't beat a well-known work
+			// whose translated or romanized title it is.
+			r.field = 7
+		}
 	}
 	switch h.Entry.Kind {
 	case Artist:
-		r.artist = 1
+		// A word in the note that tells two artists apart ("pop/punk group")
+		// is not a name. It can't put an artist ahead of songs.
+		if r.field > 1 {
+			r.artist = 1
+		}
 	case Song:
 		r.song = 1
 		if h.Entry.Version != "" {
@@ -222,56 +254,177 @@ func (h Hit) rank(q string) relevance {
 	return r
 }
 
+// Answers reports whether the words name this row in full: its title or an
+// alias, or its title together with its credit. A one-off release may share
+// the start of a name that's still being typed, so it doesn't settle a search.
+func (h Hit) Answers(key string) bool { return h.rank(key).established == 1 }
+
+// Starts reports whether the title or the title and credit begin that way.
+func (h Hit) Starts(key string) bool { return h.rank(key).field >= 5 }
+
+func (h Hit) id() [2]string { return [2]string{h.Entry.Kind, h.Entry.MBID} }
+
+// The first credit owns the work. A guest or remixer credit is not enough.
+func (h Hit) by(artist Hit) bool {
+	return len(h.Entry.ArtistMBIDs) > 0 && h.Entry.ArtistMBIDs[0] == artist.Entry.MBID
+}
+
 func Rank(hits []Hit, key string) {
 	scores := make(map[[2]string]relevance, len(hits))
 	for _, h := range hits {
-		scores[[2]string{h.Entry.Kind, h.Entry.MBID}] = h.rank(key)
+		scores[h.id()] = h.rank(key)
 	}
-	slices.SortStableFunc(hits, func(x, y Hit) int {
-		a, b := scores[[2]string{x.Entry.Kind, x.Entry.MBID}], scores[[2]string{y.Entry.Kind, y.Entry.MBID}]
-		return cmp.Or(cmp.Compare(b.field, a.field), cmp.Compare(b.edition, a.edition),
-			cmp.Compare(b.established, a.established), cmp.Compare(b.artist, a.artist),
+	// An artist comes before comparable works of the same name. One whose
+	// own work is far less widely issued doesn't: “Creep” is a song before
+	// it's a duo. Credits alone undercount bands that never collaborate.
+	// While a name is being typed, only a one-off namesake steps back.
+	reach := make(map[string]int)
+	for _, h := range hits {
+		if ids := h.Entry.ArtistMBIDs; h.Entry.Kind != Artist && len(ids) > 0 {
+			reach[ids[0]] = max(reach[ids[0]], h.Record.Weight)
+		}
+	}
+	for _, h := range hits {
+		r := scores[h.id()]
+		if r.artist == 0 || r.field < 7 && r.weight >= 3 {
+			continue
+		}
+		own := max(r.weight, reach[h.Entry.MBID])
+		for _, work := range hits {
+			w := scores[work.id()]
+			if w.artist == 0 && work.Entry.Kind != Artist && w.field >= r.field && w.edition >= 0 && w.weight > 2*own && !work.by(h) {
+				r.artist = 0
+				scores[h.id()] = r
+				break
+			}
+		}
+	}
+	order := func(x, y Hit) int {
+		a, b := scores[x.id()], scores[y.id()]
+		// Any complete match of the right version beats a live take or remix.
+		return cmp.Or(cmp.Compare(min(b.field, 7), min(a.field, 7)), cmp.Compare(b.edition, a.edition),
+			cmp.Compare(b.field, a.field), cmp.Compare(b.established, a.established), cmp.Compare(b.artist, a.artist),
 			cmp.Compare(b.owned, a.owned), cmp.Compare(b.weight, a.weight),
 			cmp.Compare(b.song, a.song), cmp.Compare(a.length, b.length), cmp.Compare(a.id, b.id))
-	})
+	}
+	slices.SortStableFunc(hits, order)
 	// When the first two hits are a title track and its own collection,
 	// overlapping editions are not independent votes for the song. Lead
 	// with the collection unless the track has at least twice its reach,
 	// is already saved, or the query picks that recording specifically.
 	if len(hits) > 1 && hits[0].Entry.Kind == Song && hits[1].Entry.Kind == Album {
 		cut, group := hits[0].Entry, hits[1].Entry
-		a, b := scores[[2]string{Song, cut.MBID}], scores[[2]string{Album, group.MBID}]
+		a, b := scores[hits[0].id()], scores[hits[1].id()]
 		if cut.AlbumMBID == group.MBID && cut.Title == group.Title && len(cut.ArtistMBIDs) > 0 &&
 			slices.Equal(cut.ArtistMBIDs, group.ArtistMBIDs) && a.field == b.field &&
 			a.edition == 0 && a.owned == 0 && a.weight < 2*b.weight {
 			hits[0], hits[1] = hits[1], hits[0]
 		}
 	}
-	// If the best result is the exact artist, show a representative song
-	// and album by that artist before namesakes and incidental title hits.
-	// A shared display name or a guest credit alone is not enough.
-	if len(hits) > 1 && hits[0].Entry.Kind == Artist && textfold.Words(hits[0].Entry.Title) == key {
-		artist := hits[0].Entry.MBID
-		next := 1
-		for _, kind := range []string{Song, Album} {
-			best := -1
-			var top relevance
-			for i := next; i < len(hits); i++ {
-				e := hits[i].Entry
-				if e.Kind != kind || len(e.ArtistMBIDs) == 0 || e.ArtistMBIDs[0] != artist {
-					continue
-				}
-				r := scores[[2]string{kind, e.MBID}]
-				if best == -1 || cmp.Or(cmp.Compare(r.edition, top.edition), cmp.Compare(r.owned, top.owned), cmp.Compare(r.weight, top.weight)) > 0 {
-					best, top = i, r
-				}
-			}
-			if best >= 0 {
-				h := hits[best]
-				copy(hits[next+1:best+1], hits[next:best])
-				hits[next] = h
-				next++
+	if len(hits) < 2 {
+		return
+	}
+	lift := func(from, to int) {
+		h := hits[from]
+		copy(hits[to+1:from+1], hits[to:from])
+		hits[to] = h
+	}
+	leader, top := hits[0], scores[hits[0].id()]
+	if leader.Entry.Kind != Artist {
+		// Keep the artist of that name in sight behind better known works.
+		const shelf = 3
+		for i := shelf + 1; i < len(hits); i++ {
+			if r := scores[hits[i].id()]; hits[i].Entry.Kind == Artist && r.field == 8 {
+				lift(i, shelf)
+				break
 			}
 		}
+		return
 	}
+	// If the best result is the exact artist, show representative songs and
+	// albums by that artist before namesakes and incidental title hits. Rank
+	// the rest of their work with exact titles by lesser known artists.
+	// A shared display name or a guest credit alone is not enough. While the
+	// name is still being typed, one song and one album are enough.
+	shown := []string{Song, Album}
+	switch {
+	case top.field >= 7:
+		for _, h := range hits[1:] {
+			if r := scores[h.id()]; h.by(leader) && r.field < 8 {
+				r.field, r.established = 8, 0
+				scores[h.id()] = r
+			}
+		}
+		slices.SortStableFunc(hits[1:], order)
+		shown = []string{Song, Album, Song, Song, Album, Song, Song, Album, Song, Album}
+	case top.field < 4:
+		return
+	}
+	next := 1
+	for _, kind := range shown {
+		best := -1
+		var most relevance
+		for i := next; i < len(hits); i++ {
+			if hits[i].Entry.Kind != kind || !hits[i].by(leader) {
+				continue
+			}
+			r := scores[hits[i].id()]
+			if best == -1 || cmp.Or(cmp.Compare(r.edition, most.edition), cmp.Compare(r.owned, most.owned), cmp.Compare(r.weight, most.weight)) > 0 {
+				best, most = i, r
+			}
+		}
+		if best >= 0 {
+			lift(best, next)
+			next++
+		}
+	}
+}
+
+// How well the leading result answers the words typed.
+const (
+	Strong = "strong"
+	Weak   = "weak"
+	None   = "none"
+)
+
+// Leading keeps one kind of a ranked pool (or all of them) and grades its
+// first row. Strong means the typed words begin, or appear together in, its
+// title, or name the title and the credit, or its artist. Words scattered
+// over the title, credit and version note, and corrected typos, are weak.
+func Leading(ranked []Hit, kind, key string) ([]Hit, string) {
+	if key == "" && len(ranked) > 0 {
+		return ranked, Strong // a list by identity, not a guess from words
+	}
+	// Compilations can carry a dozen unmerged recordings of one song, all
+	// with the same name, credit and note. They may still be different takes,
+	// so list the best one in place and the rest last, never drop them.
+	var rows, repeats []Hit
+	seen := make(map[string]bool)
+	for _, h := range ranked {
+		if kind != "" && kind != "all" && h.Entry.Kind != kind {
+			continue
+		}
+		if h.Entry.Kind == Song {
+			name := strings.Join([]string{foldTitle(h.Entry.Title), strings.Join(h.Entry.ArtistMBIDs, ","), textfold.Words(h.Entry.Version)}, "|")
+			if seen[name] {
+				repeats = append(repeats, h)
+				continue
+			}
+			seen[name] = true
+		}
+		rows = append(rows, h)
+	}
+	if len(rows) == 0 {
+		return nil, None
+	}
+	rows = append(rows, repeats...)
+	field := rows[0].rank(key).field
+	// "아이유" can find IU, whose songs are credited only as IU.
+	if leader := ranked[0]; leader.Entry.Kind == Artist && rows[0].by(leader) {
+		field = max(field, leader.rank(key).field)
+	}
+	if field < 2 {
+		return rows, Weak
+	}
+	return rows, Strong
 }
