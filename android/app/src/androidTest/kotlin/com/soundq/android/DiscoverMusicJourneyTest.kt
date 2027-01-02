@@ -84,6 +84,20 @@ class DiscoverMusicJourneyTest {
     private val sheet get() = SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, "Choose source for Pop Off Pop Off")
     private fun names(tag: String) = compose.onAllNodes(hasAnyAncestor(hasTestTag(tag)) and hasClickAction()).fetchSemanticsNodes()
         .mapNotNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull() }
+    /** How much of it is this colour. */
+    private fun painted(tag: String, color: Int): Float {
+        val art = compose.onAllNodesWithTag(tag, useUnmergedTree = true)
+        if (art.fetchSemanticsNodes().isEmpty()) return 0f
+        val image = art[0].captureToImage()
+        val pixels = IntArray(image.width * image.height).also { image.readPixels(it) }
+        return pixels.count { it == color } / pixels.size.toFloat()
+    }
+    private fun paintedOnScreen(color: Int): Float {
+        val image = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return 0f
+        val pixels = IntArray(image.width * image.height)
+        image.copy(android.graphics.Bitmap.Config.ARGB_8888, false).getPixels(pixels, 0, image.width, 0, 0, image.width, image.height)
+        return pixels.count { it == color } / pixels.size.toFloat()
+    }
     private fun capture(name: String) { compose.waitForIdle(); captureListeningStage("discover-$name") }
 
     /** A1 */
@@ -126,9 +140,27 @@ class DiscoverMusicJourneyTest {
         waitFor(named("Play 1 song from WhyKiiiKiii"))
         capture("release-saved")
 
+        val drawn = covers.asked.count { WHY_EDITION in it }
         compose.onAllNodesWithText("Library").filterToOne(hasClickAction()).performClick()
         waitFor(hasText("Pop Off Pop Off"))
         assertFalse(shown(hasText("MV", substring = true)))
+        // The saved song's cover is the archive's, which redirects. It follows the song out of Discover.
+        val cover = covers.tint(WHY_EDITION)
+        val row = hasText("Pop Off Pop Off") and hasClickAction() and hasAnyDescendant(hasContentDescription("More for Pop Off Pop Off"))
+        waitFor(row)
+        until("the Library row shows the cover", 20_000) { painted("media-artwork", cover) > .3f }
+        capture("library-cover")
+        val listed = covers.asked.count { WHY_EDITION in it }
+        compose.onNode(row).performClick()
+        until("the Library copy plays", 20_000) { vm.playback.value.let { it.source == PlaybackSource.Queue && it.title == "Pop Off Pop Off" } }
+        until("the small player shows the cover", 20_000) { painted("compact-artwork", cover) > .3f }
+        compose.onNodeWithTag("compact-artwork", useUnmergedTree = true).performClick()
+        see("Now playing")
+        until("the player shows the cover", 20_000) { paintedOnScreen(cover) > .15f }
+        capture("player-cover")
+        val asked = covers.asked.count { WHY_EDITION in it }
+        assertTrue("Once for the row, once for the player, and never on every change: $drawn $listed $asked", listed <= drawn + 2 && asked <= listed + 2)
+        compose.onNode(hasContentDescription("Close Now playing")).performClick()
     }
 
     /** A2 */

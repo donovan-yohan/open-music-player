@@ -6,7 +6,6 @@ import android.graphics.Color
 import android.graphics.Paint
 import androidx.test.platform.app.InstrumentationRegistry
 import com.soundq.android.data.discovery.CaaArtworkRead
-import com.soundq.android.product.discovery.CoverArt
 import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
@@ -209,6 +208,9 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
             .put("duration_ms", length ?: row?.optLong("durationMs") ?: 1000L).put("is_liked", false).put("has_metadata_override", false)
             .put("mb_verified", false).put("recording_mbid", job.recording)
             .put("release_group_mbid", found?.first ?: JSONObject.NULL).put("release_mbid", edition.ifEmpty { null } ?: JSONObject.NULL)
+            // The server keeps the archive's address, which always redirects.
+            .put("cover_art_url", if (edition.isNotEmpty()) "https://coverartarchive.org/release/$edition/front-250"
+                else row?.optString("coverGroupMbid").orEmpty().ifEmpty { null }?.let { "https://coverartarchive.org/release-group/$it/front-250" } ?: JSONObject.NULL)
             .put("disc_number", found?.third?.getInt("disc") ?: JSONObject.NULL).put("track_number", found?.third?.getInt("position") ?: JSONObject.NULL)
     }
     private fun library(query: Map<String, String>): MockResponse {
@@ -231,22 +233,28 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
     }
 }
 
-/** A loopback stand-in for the cover archive, read by the app's own strict reader under the archive's name. */
+/** A loopback stand-in for the cover archive, read by the app's own strict reader under the archive's names. Like the real
+ * one it never answers with a picture itself: it redirects to where the picture is stored. */
 internal class CoverFixture(client: OkHttpClient) : AutoCloseable {
-    private val certificate = HeldCertificate.Builder().addSubjectAlternativeName("coverartarchive.org").build()
+    private val certificate = HeldCertificate.Builder().addSubjectAlternativeName("coverartarchive.org")
+        .addSubjectAlternativeName("archive.org").build()
     private val server = MockWebServer()
+    /** Covers asked for by their own address, not the redirects that follow. */
     val asked = CopyOnWriteArrayList<String>()
     @Volatile var missing = false
-    private val production = CoverArt.reader
+    private val production = CaaArtworkRead.open
 
     init {
         server.useHttps(HandshakeCertificates.Builder().heldCertificate(certificate).build().sslSocketFactory())
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                asked += request.url.encodedPath
                 check(listOf("Authorization", "Cookie", "Referer").all { request.headers[it] == null })
-                if (missing) return MockResponse.Builder().code(404).build()
-                val id = request.url.pathSegments[1]
+                if (request.headers["Host"] == "coverartarchive.org") {
+                    asked += request.url.encodedPath
+                    return if (missing) MockResponse.Builder().code(404).build()
+                        else MockResponse.Builder().code(307).addHeader("Location", "https://archive.org/download/mbid-${request.url.pathSegments[1]}/thumb250.jpg").build()
+                }
+                val id = request.url.pathSegments[1].removePrefix("mbid-")
                 return MockResponse.Builder().addHeader("Content-Type", if (local(id).isFile) "image/jpeg" else "image/png").body(Buffer().write(art(id))).build()
             }
         }
@@ -261,20 +269,23 @@ internal class CoverFixture(client: OkHttpClient) : AutoCloseable {
             override fun createSocket(h: InetAddress, p: Int, l: InetAddress, lp: Int) = error("unexpected overload")
         }
         val public = client.newBuilder().sslSocketFactory(trust.sslSocketFactory(), trust.trustManager).socketFactory(sockets).dns { listOf(bound.address) }.build()
-        CoverArt.reader = { CaaArtworkRead(public, addressAllowed = { it.isLoopbackAddress }) }
+        CaaArtworkRead.open = { CaaArtworkRead(public, addressAllowed = { it.isLoopbackAddress }) }
     }
 
     private fun local(id: String) = File(InstrumentationRegistry.getInstrumentation().targetContext.getExternalFilesDir(null), "covers/$id.jpg")
+    private fun hue(id: String) = (java.security.MessageDigest.getInstance("SHA-256").digest(id.toByteArray())[0].toInt() and 255) * 360f / 256
+    /** The generated cover's own colour, to tell its pixels from every other. */
+    fun tint(id: String): Int = Color.HSVToColor(floatArrayOf(hue(id), .45f, .75f))
     /** A flat generated cover, or a file placed on the device for a local capture. Neither is in the repository. */
     private fun art(id: String): ByteArray {
         local(id).takeIf { it.isFile }?.let { return it.readBytes() }
-        val hue = (java.security.MessageDigest.getInstance("SHA-256").digest(id.toByteArray())[0].toInt() and 255) * 360f / 256
+        val hue = hue(id)
         val bitmap = Bitmap.createBitmap(250, 250, Bitmap.Config.ARGB_8888)
         Canvas(bitmap).apply {
-            drawColor(Color.HSVToColor(floatArrayOf(hue, .45f, .75f)))
+            drawColor(tint(id))
             drawCircle(125f, 125f, 70f, Paint().apply { color = Color.HSVToColor(floatArrayOf((hue + 150) % 360, .6f, .5f)) })
         }
         return ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it); bitmap.recycle() }.toByteArray()
     }
-    override fun close() { CoverArt.reader = production; server.close() }
+    override fun close() { CaaArtworkRead.open = production; server.close() }
 }

@@ -19,7 +19,7 @@ private val lastCover=AtomicReference<Pair<String,Bitmap>?>(null)
 
 private class CoverRead(client:OkHttpClient,private val url:String):AutoCloseable {
     private val archived=CaaArtworkRef.of(url)
-    private val archive=archived?.let {CaaArtworkRead(client)}
+    private val archive=archived?.let {CaaArtworkRead.open(client)}
     private val source=if(archived==null)SourceArtworkRead(client) else null
     fun load(valid:()->Boolean):Bitmap? {
         val data=if(archived!=null)archive?.load(archived,valid) else source?.load(url,valid)
