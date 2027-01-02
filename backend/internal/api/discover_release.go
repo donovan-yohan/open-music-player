@@ -153,22 +153,36 @@ func (h *CatalogHandlers) discoverRelease(_ http.ResponseWriter, r *http.Request
 	return page, nil
 }
 
+// busyTurn lets one waiting read at a time ask again. The pacer admits a
+// request a second for everyone, so several pages repeating at once would keep
+// other listeners from saving a song.
+var busyTurn = make(chan struct{}, 1)
+
 // whileBusy repeats a read that MusicBrainz turned away, for as long as the
 // listener's own request lasts. It sheds load in short bursts that often refuse
 // most requests, and one refusal would otherwise cost the whole page. Any other
 // failure is final.
 func whileBusy[T any](ctx context.Context, read func() (T, error)) (T, error) {
-	for {
-		value, err := read()
-		if !errors.Is(err, musicbrainz.ErrCatalogBusy) {
-			return value, err
-		}
+	value, err := read()
+	for errors.Is(err, musicbrainz.ErrCatalogBusy) {
 		select {
 		case <-ctx.Done():
 			return value, err
-		case <-time.After(busyPause):
+		case busyTurn <- struct{}{}: // first come, first served
+		}
+		func() {
+			defer func() { <-busyTurn }()
+			select {
+			case <-ctx.Done():
+			case <-time.After(busyPause):
+				value, err = read()
+			}
+		}()
+		if ctx.Err() != nil {
+			return value, err
 		}
 	}
+	return value, err
 }
 
 func releaseError(err error) error {
