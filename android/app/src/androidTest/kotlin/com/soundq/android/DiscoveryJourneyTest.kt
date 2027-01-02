@@ -58,6 +58,9 @@ class DiscoveryJourneyTest {
                             else -> error("Unexpected synthetic bearer")
                         }
                     }
+                    // The app rereads its jobs after a renewal. A server accepts the token it just issued.
+                    "/api/v1/downloads" -> if(request.method=="GET"&&bearer=="Bearer $fresh")
+                        return MockResponse.Builder().body("""{"jobs":[]}""").build()
                     "/api/v1/auth/refresh" -> {
                         refreshes.incrementAndGet()
                         return MockResponse.Builder().body("""{"accessToken":"$fresh","refreshToken":"rotated-preview-fixture-refresh","user":{"id":"fixture-account"}}""").build()
