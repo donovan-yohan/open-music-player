@@ -63,6 +63,36 @@ func TestDefaultEdition(t *testing.T) {
 			songs(edition("a-clean", "Official", "2016-04-23", "XW", "Digital Media"), 12, "clean"),
 			songs(edition("explicit", "Official", "2016-04-23", "US", "Digital Media"), 12, "explicit"),
 		}, "explicit"},
+		{"uncensored though it came a day later", []DiscoverEdition{
+			songs(edition("clean", "Official", "2024-06-20", "XW", "Digital Media"), 13, "clean"),
+			songs(edition("explicit", "Official", "2024-06-21", "XW", "Digital Media"), 13, ""),
+		}, "explicit"},
+		{"songs before videos", []DiscoverEdition{
+			songs(edition("a-films", "Official", "2020-12-11", "XW", "Digital Media"), 15, "visual album"),
+			songs(edition("songs", "Official", "2020-12-11", "XW", "Digital Media"), 15, "explicit"),
+		}, "songs"},
+		{"a longer edition before a concert film", []DiscoverEdition{
+			songs(edition("film", "Official", "2011-11-20", "US", "DVD-Video"), 16, ""),
+			songs(edition("film again", "Official", "2012-11-20", "US", "Blu-ray"), 16, ""),
+			songs(edition("songs", "Official", "2011-11-21", "US", "CD", "DVD-Video"), 36, ""),
+		}, "songs"},
+		{"the ordinary mix", []DiscoverEdition{
+			songs(edition("a-atmos", "Official", "2024-05-17", "XW", "Digital Media"), 10, "explicit, Dolby Atmos mix"),
+			songs(edition("b-360", "Official", "2024-05-17", "XW", "Digital Media"), 10, "360 Reality Audio mix"),
+			songs(edition("stereo", "Official", "2024-05-18", "XW", "Digital Media"), 10, ""),
+		}, "stereo"},
+		{"an old stereo label is no other mix", []DiscoverEdition{
+			songs(edition("original", "Official", "1968-04-03", "US", "12\" Vinyl"), 12, `"360 sound" stereo`),
+			songs(edition("reissue", "Official", "1988-07-01", "US", "CD"), 12, ""),
+		}, "original"},
+		{"a video when that is all there is", []DiscoverEdition{
+			songs(edition("film", "Official", "2011-11-21", "US", "DVD-Video"), 20, ""),
+			songs(edition("bootleg", "Bootleg", "2011-01-01", "US", "CD"), 20, ""),
+		}, "film"},
+		{"an edition with nothing on it comes last", []DiscoverEdition{
+			songs(edition("blank", "Official", "2022-02-25", "XW", "Digital Media"), 0, ""),
+			songs(edition("real", "Official", "2022-03", "US", "CD"), 11, ""),
+		}, "real"},
 		{"no media is not an edition to open", []DiscoverEdition{empty, edition("real", "Official", "2021-01-01", "US", "CD")}, "real"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
