@@ -30,7 +30,9 @@ import java.util.concurrent.atomic.AtomicBoolean
     val loader=graph.playerArtwork
     val scopeRevision by graph.session.scopeRevision.collectAsState()
     val source=selectedArtworkSource(observed)
-    val artwork=source?.trackId?.let {graph.track(TrackId(it))?.artwork}
+    // After a restart the paused song is known before the Library is. Its cover arrives with the rows.
+    val library by graph.library.state.collectAsState()
+    val artwork=remember(source?.trackId,library,observed) {source?.trackId?.let {graph.track(TrackId(it))?.artwork}}
     val lease=remember(loader,scopeRevision,observed.accountEpoch,observed.connection,observed.source,
         observed.sessionIdentity,observed.sourceQueueIncarnation,observed.selectionIncarnation,
         observed.arrangement?.identity,observed.selectedOccurrence,observed.localOnly,source?.occurrenceId,source?.trackId,artwork) {
