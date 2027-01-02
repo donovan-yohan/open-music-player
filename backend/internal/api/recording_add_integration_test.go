@@ -70,6 +70,7 @@ if [ -f "$root/$id.protected" ]; then echo null; echo "ERROR: [soundcloud] 1: Th
 if [ -f "$root/$id.bot" ]; then echo null; echo "ERROR: [youtube] $id: Sign in to confirm you’re not a bot. Use --cookies" >&2; exit 1; fi
 if [ -n "$single" ] && [ -f "$root/$id.stuck" ]; then exec sleep 30; fi
 if [ -n "$single" ]; then cat "$root/$id.json"; exit 0; fi
+while [ -f "$root/$id.held" ]; do sleep 0.05; done
 if [ -f "$root/$id.flaky" ]; then rm "$root/$id.flaky"; exit 1; fi
 echo "$id" >> "$root/transfers"
 base="${out%.*}"
@@ -296,7 +297,12 @@ func (f *addFixture) index(title string) string {
 
 func (f *addFixture) request(user uuid.UUID, body any, status int) recordingAddResponse {
 	f.t.Helper()
-	w := f.send(user, "catalog/recordings/"+popOff+"/add", body)
+	return f.addSong(user, popOff, body, status)
+}
+
+func (f *addFixture) addSong(user uuid.UUID, mbid string, body any, status int) recordingAddResponse {
+	f.t.Helper()
+	w := f.send(user, "catalog/recordings/"+mbid+"/add", body)
 	if w.Code != status {
 		f.t.Fatalf("add = %d, want %d: %s", w.Code, status, w.Body)
 	}
@@ -309,25 +315,32 @@ func (f *addFixture) request(user uuid.UUID, body any, status int) recordingAddR
 
 func (f *addFixture) wait(user uuid.UUID, job string) int64 {
 	f.t.Helper()
-	deadline := time.Now().Add(60 * time.Second)
-	for time.Now().Before(deadline) {
-		var got GetJobResponse
-		if err := json.Unmarshal(f.send(user, "downloads/"+job, nil).Body.Bytes(), &got); err != nil {
-			f.t.Fatal(err)
+	got := f.outcome(user, job)
+	if got.Status != download.StatusComplete || got.TrackID == nil {
+		f.t.Fatalf("job = %+v", got)
+	}
+	return *got.TrackID
+}
+
+func (f *addFixture) status(user uuid.UUID, job string) GetJobResponse {
+	f.t.Helper()
+	var got GetJobResponse
+	if err := json.Unmarshal(f.send(user, "downloads/"+job, nil).Body.Bytes(), &got); err != nil {
+		f.t.Fatal(err)
+	}
+	return got
+}
+
+// outcome waits until the job has finished, either way.
+func (f *addFixture) outcome(user uuid.UUID, job string) GetJobResponse {
+	f.t.Helper()
+	for deadline := time.Now().Add(60 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if got := f.status(user, job); got.Status == download.StatusComplete || got.Status == download.StatusFailed {
+			return got
 		}
-		switch got.Status {
-		case download.StatusComplete:
-			if got.TrackID == nil {
-				f.t.Fatal("a finished job names no track")
-			}
-			return *got.TrackID
-		case download.StatusFailed:
-			f.t.Fatalf("job failed: %s", got.Error)
-		}
-		time.Sleep(50 * time.Millisecond)
 	}
 	f.t.Fatal("job did not finish")
-	return 0
+	return GetJobResponse{}
 }
 
 func (f *addFixture) library(user uuid.UUID) []map[string]any {

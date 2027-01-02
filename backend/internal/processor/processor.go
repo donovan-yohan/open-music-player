@@ -1240,8 +1240,8 @@ func automaticMBMatchUpdate(output *matcher.MatchOutput) *db.MBMatchUpdate {
 	return update
 }
 
-// addToLibrary adds the track to the user's library, named first if they added
-// it as a catalog song, so it never appears under the upload's title.
+// addToLibrary adds the track to the user's library, in one step with its name if
+// they added it as a catalog song, so it never appears under the upload's title.
 func (p *Processor) addToLibrary(ctx context.Context, job *download.DownloadJob, trackID int64) error {
 	if p.libraryRepo == nil {
 		return nil
@@ -1251,9 +1251,7 @@ func (p *Processor) addToLibrary(ctx context.Context, job *download.DownloadJob,
 		return fmt.Errorf("invalid user ID: %w", err)
 	}
 	if job.Recording != nil {
-		if err := p.libraryRepo.SetTrackRecording(ctx, userUUID, trackID, *job.Recording); err != nil {
-			return err
-		}
+		return p.libraryRepo.SaveRecording(ctx, userUUID, job.ID, trackID, *job.Recording)
 	}
 	_, err = p.libraryRepo.AddTrackToLibrary(ctx, userUUID, trackID)
 	if err != nil {

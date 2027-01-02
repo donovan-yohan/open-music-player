@@ -2,6 +2,7 @@ package download
 
 import (
 	"context"
+	"errors"
 	"log"
 	"time"
 )
@@ -149,6 +150,15 @@ func (s *Service) RetryJob(ctx context.Context, jobID string) error {
 		}
 	}
 	return s.queue.IncrementRetry(ctx, jobID)
+}
+
+// EndJob shows a job as failed for good. A worker that still holds it learns from
+// the durable row that it must not save anything.
+func (s *Service) EndJob(ctx context.Context, jobID string, cause error) error {
+	if err := s.queue.UpdateStatus(ctx, jobID, StatusFailed, 0, cause.Error()); err != nil && !errors.Is(err, ErrJobNotFound) {
+		return err
+	}
+	return nil
 }
 
 // GetQueueLength returns the number of pending jobs

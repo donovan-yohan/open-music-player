@@ -37,7 +37,7 @@ func TestDiscoverShowsAnAccountItsOwnPick(t *testing.T) {
 		f.mustExec(`INSERT INTO user_library(user_id,track_id) VALUES($1,$2)`, user, track)
 	}
 	pick := download.Recording{MBID: song.MBID, Title: song.Title, Artist: song.Artist, Album: album.Title, ReleaseGroupMBID: album.MBID, Chosen: download.ChosenListener}
-	if err := db.NewLibraryRepository(f.db).SetTrackRecording(context.Background(), f.account, track, pick); err != nil {
+	if err := db.NewLibraryRepository(f.db).SaveRecording(context.Background(), f.account, "", track, pick); err != nil {
 		t.Fatal(err)
 	}
 

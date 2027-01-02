@@ -35,6 +35,7 @@ type sourceSelectionDownloadLink struct {
 	jobUserID  uuid.UUID
 	decisionID uuid.UUID
 	complete   bool
+	replaced   bool // ended for a catalog song while the queue still held the job
 }
 
 func (l *SourceSelectionDownloadLifecycle) Sync(ctx context.Context, job *download.DownloadJob) error {
@@ -45,12 +46,15 @@ func (l *SourceSelectionDownloadLifecycle) Sync(ctx context.Context, job *downlo
 	if link.complete {
 		return download.ErrJobNotRetryable
 	}
+	if link.replaced {
+		return download.ErrReplaced
+	}
 	result, err := l.db.ExecContext(ctx, `
 		UPDATE download_jobs
 		SET status = $3, progress = $4, error = NULL,
 			updated_at = clock_timestamp(),
 			started_at = CASE WHEN $5 = 'downloading' AND started_at IS NULL THEN clock_timestamp() ELSE started_at END
-		WHERE id = $1 AND user_id = $2 AND status <> 'complete'
+		WHERE id = $1 AND user_id = $2 AND status <> 'complete' AND (status <> 'failed' OR recording IS NULL)
 			AND EXISTS (SELECT 1 FROM source_selection_decisions WHERE id = $6 AND user_id = $2 AND download_job_id = $1)
 	`, link.jobID, link.jobUserID, job.Status, job.Progress, job.Status, link.decisionID)
 	if err != nil {
@@ -125,11 +129,14 @@ func (l *SourceSelectionDownloadLifecycle) Requeue(ctx context.Context, job *dow
 	if link.complete {
 		return download.ErrJobNotRetryable
 	}
+	if link.replaced {
+		return download.ErrReplaced
+	}
 	result, err := l.db.ExecContext(ctx, `
 		UPDATE download_jobs
 		SET status = 'queued', progress = 0, error = NULL, retry_count = $3,
 			updated_at = clock_timestamp(), completed_at = NULL
-		WHERE id = $1 AND user_id = $2 AND status <> 'complete'
+		WHERE id = $1 AND user_id = $2 AND status <> 'complete' AND (status <> 'failed' OR recording IS NULL)
 			AND EXISTS (SELECT 1 FROM source_selection_decisions WHERE id = $4 AND user_id = $2 AND download_job_id = $1)
 	`, link.jobID, link.jobUserID, retryCount, link.decisionID)
 	if err != nil {
@@ -401,12 +408,13 @@ func (l *SourceSelectionDownloadLifecycle) linkForJob(ctx context.Context, job *
 	var durableUserID uuid.UUID
 	var decisionID, decisionUserID uuid.NullUUID
 	var status string
+	var replaced bool
 	err = l.db.QueryRowContext(ctx, `
-		SELECT j.user_id, d.id, d.user_id, j.status
+		SELECT j.user_id, d.id, d.user_id, j.status, j.status = 'failed' AND j.recording IS NOT NULL
 		FROM download_jobs AS j
 		LEFT JOIN source_selection_decisions AS d ON d.download_job_id = j.id
 		WHERE j.id = $1
-	`, jobID).Scan(&durableUserID, &decisionID, &decisionUserID, &status)
+	`, jobID).Scan(&durableUserID, &decisionID, &decisionUserID, &status, &replaced)
 	if errors.Is(err, sql.ErrNoRows) {
 		return sourceSelectionDownloadLink{}, false, nil
 	}
@@ -422,7 +430,7 @@ func (l *SourceSelectionDownloadLifecycle) linkForJob(ctx context.Context, job *
 	if !decisionUserID.Valid || decisionUserID.UUID != durableUserID {
 		return sourceSelectionDownloadLink{}, false, fmt.Errorf("%w: source-selection decision owner mismatch", ErrSourceSelectionDecisionNotFound)
 	}
-	return sourceSelectionDownloadLink{jobID: jobID, jobUserID: durableUserID, decisionID: decisionID.UUID, complete: status == "complete"}, true, nil
+	return sourceSelectionDownloadLink{jobID: jobID, jobUserID: durableUserID, decisionID: decisionID.UUID, complete: status == "complete", replaced: replaced}, true, nil
 }
 
 func candidateFromPersistedSelection(snapshot json.RawMessage) (download.SourceCandidate, error) {

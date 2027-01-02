@@ -52,10 +52,12 @@ type recordingUploadFinder interface {
 type recordingDownloads interface {
 	FindRecordingDownload(ctx context.Context, userID uuid.UUID, mbid, sourceURL string) (db.RecordingDownload, error)
 	CreateRecordingDownload(ctx context.Context, userID uuid.UUID, candidate download.SourceCandidate, reason string) (db.RecordingDownload, error)
+	EndRecordingDownload(ctx context.Context, userID uuid.UUID, jobID, reason string) error
 }
 
 type recordingEnqueuer interface {
 	EnsureSourceCandidateWithID(ctx context.Context, jobID, userID string, candidate download.SourceCandidate, mbRecordingID *string) (*download.DownloadJob, error)
+	EndJob(ctx context.Context, jobID string, cause error) error
 }
 
 // RecordingAddHandlers lets a listener find and add audio for a known song. The
@@ -233,11 +235,13 @@ func (h *RecordingAddHandlers) Add(w http.ResponseWriter, r *http.Request) {
 		writeErrorResponse(w, http.StatusServiceUnavailable, "DOWNLOAD_UNAVAILABLE", "download processing is unavailable")
 		return
 	}
-	ctx := r.Context()
-	// Answer a repeat before asking anyone else. It must work while they are down.
-	state, err := h.Downloads.FindRecordingDownload(ctx, user, id.String(), picked.SourceURL)
-	if err == nil && state == (db.RecordingDownload{}) {
-		state, err = h.create(ctx, user, id, picked, editionRaw, indexRef)
+	state, job, err := h.start(r.Context(), user, id, picked, editionRaw, indexRef)
+	if err == nil && state.TrackID == 0 && job.Status == download.StatusFailed {
+		// The worker's last write reached the queue and not the row. Settle the row
+		// and start again.
+		if err = h.Downloads.EndRecordingDownload(r.Context(), user, job.ID, job.Error); err == nil {
+			state, job, err = h.start(r.Context(), user, id, picked, editionRaw, indexRef)
+		}
 	}
 	if err != nil {
 		writeRecordingAddError(w, r, err)
@@ -247,18 +251,33 @@ func (h *RecordingAddHandlers) Add(w http.ResponseWriter, r *http.Request) {
 		writeRecordingAddJSON(w, http.StatusOK, recordingAddResponse{TrackID: state.TrackID, RecordingMBID: id.String()})
 		return
 	}
-	// The row is durable, so a failure here leaves a job that a repeat or a restart
-	// picks up. Ensure is atomic: it never queues one job twice.
 	saved := state.Download
-	job, err := h.Queue.EnsureSourceCandidateWithID(ctx, saved.Job.ID, user.String(), saved.Candidate, nil)
-	if err != nil {
-		writeRecordingAddError(w, r, err)
-		return
-	}
 	writeRecordingAddJSON(w, http.StatusCreated, recordingAddResponse{
 		JobID: job.ID, Status: job.Status, RecordingMBID: id.String(),
 		Chosen: saved.Candidate.Recording.Chosen, Missing: saved.Candidate.Recording.Missing(),
 	})
+}
+
+// start finds the song in the Library, or its download, or creates one.
+func (h *RecordingAddHandlers) start(ctx context.Context, user, id uuid.UUID, picked download.SourceCandidate, editionRaw, indexRef string) (db.RecordingDownload, *download.DownloadJob, error) {
+	// Answer a repeat before asking anyone else. It must work while they are down.
+	state, err := h.Downloads.FindRecordingDownload(ctx, user, id.String(), picked.SourceURL)
+	if err == nil && !state.Found() {
+		state, err = h.create(ctx, user, id, picked, editionRaw, indexRef)
+	}
+	if err != nil || state.TrackID != 0 {
+		return state, nil, err
+	}
+	for _, old := range state.Replaced {
+		if err := h.Queue.EndJob(ctx, old, download.ErrReplaced); err != nil {
+			// The row has ended, so the worker will refuse the job and say why.
+			logger.Default().WithComponent("recording_add").Error(ctx, "End a replaced download failed", nil, err)
+		}
+	}
+	// The row is durable, so a failure here leaves a job that a repeat or a restart
+	// picks up. Ensure is atomic: it never queues one job twice.
+	job, err := h.Queue.EnsureSourceCandidateWithID(ctx, state.Download.Job.ID, user.String(), state.Download.Candidate, nil)
+	return state, job, err
 }
 
 func (h *RecordingAddHandlers) create(ctx context.Context, user, id uuid.UUID, picked download.SourceCandidate, editionRaw, indexRef string) (db.RecordingDownload, error) {
@@ -475,7 +494,23 @@ func writeRecordingAddJSON(w http.ResponseWriter, status int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
+type uploadUsedResponse struct {
+	Code    string        `json:"code"`
+	Message string        `json:"message"`
+	UsedBy  usedRecording `json:"usedBy"`
+}
+
+type usedRecording struct {
+	RecordingMBID string `json:"recordingMbid"`
+	Title         string `json:"title"`
+}
+
 func writeRecordingAddError(w http.ResponseWriter, r *http.Request, err error) {
+	var used *download.UploadUsedError
+	if errors.As(err, &used) {
+		writeRecordingAddJSON(w, http.StatusConflict, uploadUsedResponse{"UPLOAD_ALREADY_USED", used.Error(), usedRecording{used.RecordingMBID, used.Title}})
+		return
+	}
 	for _, known := range []struct {
 		err    error
 		status int

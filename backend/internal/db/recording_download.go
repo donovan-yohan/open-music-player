@@ -104,10 +104,76 @@ func markOwned(ctx context.Context, q queryer, user uuid.UUID, entries []catalog
 	return nil
 }
 
-// SetTrackRecording remembers, for one account, which catalog song it added a
-// shared track as. The shared row is untouched. What the listener typed themselves
-// stays, unless they typed it for another song.
-func (r *LibraryRepository) SetTrackRecording(ctx context.Context, userID uuid.UUID, trackID int64, recording download.Recording) error {
+// lockRecordings makes one account's adds and arrivals of catalog songs take
+// turns until tx ends.
+func lockRecordings(ctx context.Context, tx *sql.Tx, userID uuid.UUID) error {
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "recording-add:"+userID.String()); err != nil {
+		return fmt.Errorf("lock the account's recordings: %w", err)
+	}
+	return nil
+}
+
+// checkUploadUnused returns download.UploadUsedError if the account's Library has
+// an upload as a song other than mbid. The upload is trackID, or any track that
+// came from sourceURL.
+func checkUploadUnused(ctx context.Context, tx *sql.Tx, userID uuid.UUID, mbid string, trackID int64, sourceURL string) error {
+	var used download.UploadUsedError
+	err := tx.QueryRowContext(ctx, `
+		SELECT song.mbid, COALESCE(o.title, t.title)
+		FROM user_library l
+		JOIN tracks t ON t.id = l.track_id AND t.private_owner_id IS NULL
+		LEFT JOIN track_metadata_overrides o ON o.user_id = l.user_id AND o.track_id = l.track_id
+		CROSS JOIN LATERAL (SELECT COALESCE(o.recording->>'mbid', CASE WHEN t.mb_verified THEN t.mb_recording_id::text END) AS mbid) song
+		WHERE l.user_id = $1 AND song.mbid <> $2
+		  AND (t.id = $3 OR $4 <> '' AND (t.source_url = $4 OR
+			t.id IN (SELECT track_id FROM download_jobs WHERE user_id = $1 AND url = $4 AND track_id IS NOT NULL)))
+		ORDER BY t.id LIMIT 1`, userID, mbid, trackID, sourceURL).Scan(&used.RecordingMBID, &used.Title)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("check what an upload is saved as: %w", err)
+	}
+	return &used
+}
+
+// SaveRecording puts a finished download in one account's Library as the song it
+// was asked for. The shared track is untouched. It refuses if a newer choice
+// replaced the job, or if the Library has the upload as another song by now.
+func (r *LibraryRepository) SaveRecording(ctx context.Context, userID uuid.UUID, jobID string, trackID int64, recording download.Recording) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := lockRecordings(ctx, tx, userID); err != nil {
+		return err
+	}
+	if id, err := uuid.Parse(jobID); err == nil {
+		var replaced bool
+		err := tx.QueryRowContext(ctx, `SELECT status = 'failed' FROM download_jobs WHERE id = $1 AND user_id = $2`, id, userID).Scan(&replaced)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("read recording download: %w", err)
+		}
+		if replaced {
+			return download.ErrReplaced
+		}
+	}
+	if err := checkUploadUnused(ctx, tx, userID, recording.MBID, trackID, ""); err != nil {
+		return err
+	}
+	if err := setTrackRecording(ctx, tx, userID, trackID, recording); err != nil {
+		return err
+	}
+	if _, err := addTrackToLibrary(ctx, tx, userID, trackID); err != nil && !errors.Is(err, ErrTrackAlreadyInLibrary) {
+		return err
+	}
+	return tx.Commit()
+}
+
+// setTrackRecording keeps what the listener typed themselves, unless they typed
+// it for another song.
+func setTrackRecording(ctx context.Context, tx *sql.Tx, userID uuid.UUID, trackID int64, recording download.Recording) error {
 	data, err := recordingJSON(&recording)
 	if err != nil {
 		return err
@@ -117,7 +183,7 @@ func (r *LibraryRepository) SetTrackRecording(ctx context.Context, userID uuid.U
 			o.recording->>'mbid' = EXCLUDED.recording->>'mbid' AND o.%[1]s IS DISTINCT FROM o.recording->>'%[1]s')
 			THEN o.%[1]s ELSE EXCLUDED.%[1]s END`, field)
 	}
-	result, err := r.db.ExecContext(ctx, `
+	result, err := tx.ExecContext(ctx, `
 		INSERT INTO track_metadata_overrides AS o (user_id, track_id, title, artist, album, recording)
 		SELECT $1, id, $3, NULLIF($4, ''), NULLIF($5, ''), $6::jsonb FROM tracks WHERE id = $2 AND private_owner_id IS NULL
 		ON CONFLICT (user_id, track_id) DO UPDATE SET title = `+kept("title")+`, artist = `+kept("artist")+`,
@@ -137,7 +203,11 @@ func (r *LibraryRepository) SetTrackRecording(ctx context.Context, userID uuid.U
 type RecordingDownload struct {
 	TrackID  int64
 	Download *SourceSelectionDownload
+	// Replaced are older jobs for the song that this new one ended.
+	Replaced []string
 }
+
+func (d RecordingDownload) Found() bool { return d.TrackID != 0 || d.Download != nil }
 
 // FindRecordingDownload reads that state. An empty sourceURL accepts a download
 // from any source; otherwise only the same source is the same request.
@@ -199,7 +269,8 @@ func activeRecordingDownload(ctx context.Context, q trackQueryRower, userID uuid
 
 // CreateRecordingDownload commits one source for a catalog song with its decision
 // and job. It checks the account's state again under a lock, so concurrent
-// identical requests share one job.
+// identical requests share one job. A listener's choice ends their unfinished
+// downloads of the song from other uploads; an automatic one never does.
 func (s *SourceSelectionIngestion) CreateRecordingDownload(ctx context.Context, userID uuid.UUID, candidate download.SourceCandidate, reason string) (RecordingDownload, error) {
 	recording := candidate.Recording
 	if recording == nil || recording.MBID == "" || recording.Title == "" {
@@ -210,15 +281,24 @@ func (s *SourceSelectionIngestion) CreateRecordingDownload(ctx context.Context, 
 		return RecordingDownload{}, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "recording-add:"+userID.String()+":"+recording.MBID); err != nil {
-		return RecordingDownload{}, fmt.Errorf("lock recording download: %w", err)
+	if err := lockRecordings(ctx, tx, userID); err != nil {
+		return RecordingDownload{}, err
 	}
 	sourceURL := candidate.SourceURL
 	if recording.Chosen == download.ChosenAutomatic {
 		sourceURL = ""
 	}
-	if state, err := findRecordingDownload(ctx, tx, userID, recording.MBID, sourceURL); err != nil || state != (RecordingDownload{}) {
+	if state, err := findRecordingDownload(ctx, tx, userID, recording.MBID, sourceURL); err != nil || state.Found() {
 		return state, err
+	}
+	if err := checkUploadUnused(ctx, tx, userID, recording.MBID, 0, candidate.SourceURL); err != nil {
+		return RecordingDownload{}, err
+	}
+	var replaced []string
+	if recording.Chosen == download.ChosenListener {
+		if replaced, err = endRecordingDownloads(ctx, tx, userID, `recording->>'mbid' = $3`, recording.MBID, download.ErrReplaced.Error()); err != nil {
+			return RecordingDownload{}, err
+		}
 	}
 	decision, err := createTrustedDecision(ctx, tx, userID, SourceSelectionOriginDirectURL, trustedCandidate(candidate, SourceSelectionOriginDirectURL), reason)
 	if err != nil {
@@ -228,5 +308,32 @@ func (s *SourceSelectionIngestion) CreateRecordingDownload(ctx context.Context, 
 	if err != nil {
 		return RecordingDownload{}, err
 	}
-	return RecordingDownload{Download: created}, tx.Commit()
+	return RecordingDownload{Download: created, Replaced: replaced}, tx.Commit()
+}
+
+// EndRecordingDownload settles a job the queue already calls failed. The worker
+// writes the queue first, so the row can miss a failure and keep answering for
+// the song.
+func (s *SourceSelectionIngestion) EndRecordingDownload(ctx context.Context, userID uuid.UUID, jobID, reason string) error {
+	_, err := endRecordingDownloads(ctx, s.db, userID, `id = $3::uuid AND recording IS NOT NULL`, jobID, reason)
+	return err
+}
+
+func endRecordingDownloads(ctx context.Context, q queryer, userID uuid.UUID, which, value, reason string) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `
+		UPDATE download_jobs SET status = 'failed', error = $2, updated_at = clock_timestamp(), completed_at = clock_timestamp()
+		WHERE user_id = $1 AND status NOT IN ('complete', 'failed') AND `+which+` RETURNING id`, userID, reason, value)
+	if err != nil {
+		return nil, fmt.Errorf("end recording downloads: %w", err)
+	}
+	defer rows.Close()
+	var ended []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("end recording downloads: %w", err)
+		}
+		ended = append(ended, id)
+	}
+	return ended, rows.Err()
 }

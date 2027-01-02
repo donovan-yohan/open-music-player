@@ -51,7 +51,9 @@ A listener who knows the song but has no copy can let SoundQ pick an upload or c
 
 * Without `url` the server matches. No match is `409 NO_SOURCE_FOUND`; no provider answering is `503 SOURCES_UNAVAILABLE`. With `url` it uses that upload even if the length or title differs. The link rules are those of `POST /downloads`, and a protected upload is `400 PROTECTED_LINK`. A download that turns out to be protected fails at once, without retries.
 * Success is `201` with a `jobId` for the usual download routes. Asking again returns the same job. If the account already has the song, the answer is `200` with its `trackId`. To change the upload, remove the song and add it again.
-* The title, artist, album, cover, disc and track number come from MusicBrainz, never from the client or the upload. `editionMbid` must hold the recording, or the answer is `400 EDITION_MISMATCH`. Without it the server takes the edition the album opens with.
+* Until the song is saved, the listener's newest choice wins. It ends their older downloads of that song, which then read as failed with the reason. An automatic add never replaces a choice; it returns the download already under way.
+* One upload is one song in a Library. If the account saved it as another song, the answer is `409 UPLOAD_ALREADY_USED` with that song in `usedBy`, and nothing is queued. If two such adds race, the later download fails and names the song that has it.
+* The title, artist, album, cover, disc and track number come from MusicBrainz, never from the client or the upload. `editionMbid` must hold the recording, or the answer is `400 EDITION_MISMATCH`. Without it the server takes the edition the album opens with. If `indexRef` names an album that MusicBrainz's answer does not list, the song keeps that album and its cover, and `missing` names the track number.
 * When MusicBrainz is busy, `indexRef` identifies the song from the [metadata index](metadata-index.md). The index has no editions or track numbers, so those stay empty and `missing` names them. With neither, the answer is `503 MUSIC_UNAVAILABLE`.
 
 The facts are saved with the download job, so a retry or a restart keeps them. What the upload called itself stays in `metadata_provenance.raw_provider`.
@@ -62,7 +64,9 @@ One upload is one stored track, shared by every account that saves it. A listene
 
 Only the server's own match can verify a track, and only when the transferred audio is within three seconds of the recording. It names a new track. It never renames one that already exists.
 
-`GET /library` adds `recording_mbid`, `release_group_mbid`, `release_mbid`, `disc_number` and `track_number` for a song added this way. `mb_recording_id` and `mb_verified` still describe the shared track. Resetting an edited title returns to the song's title, not the upload's.
+`GET /library` adds `recording_mbid`, `release_group_mbid`, `release_mbid`, `disc_number` and `track_number` for a song added this way. `mb_recording_id` and `mb_verified` still describe the shared track. Resetting an edited title returns to the song's title, not the upload's. Words the listener had already typed for an upload stay when they add it as a song.
+
+Removing a song does not forget which song the upload was. If the same account later adds that upload as a plain link, it still shows the song's name.
 
 ## Private services
 
