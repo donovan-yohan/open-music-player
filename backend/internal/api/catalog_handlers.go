@@ -37,6 +37,7 @@ type CatalogOptions struct {
 	Objects                catalog.AudioStore
 	AnalyzeKeptSong        func(int64, catalog.Audio)
 	Lookup                 func(context.Context, catalog.Record) ([]catalog.Source, bool)
+	LiveMusic              func(ctx context.Context, kind, text, artist string) ([]catalog.Record, error)
 	Offers                 func(context.Context, string, string) ([]ReleaseOffer, bool, error)
 	Location               *time.Location
 	SimilarArtistAlgorithm string
@@ -79,6 +80,10 @@ func advertiseSource(w http.ResponseWriter, name string) {
 func (r *Router) registerCatalog() {
 	h := r.catalog
 	register := func(pattern string, budget time.Duration, action catalogAction) {
+		fail := catalogError
+		if pattern == discoverMusicPattern {
+			fail = musicError
+		}
 		authorized := r.withAuth(func(w http.ResponseWriter, req *http.Request) {
 			user := auth.GetUserFromContext(req.Context())
 			if user == nil || user.UserID == uuid.Nil {
@@ -92,11 +97,11 @@ func (r *Router) registerCatalog() {
 				advertiseSource(w, "rss")
 			}
 			if h == nil || h.Repository == nil {
-				catalogError(w, catalog.ErrUnavailable)
+				fail(w, catalog.ErrUnavailable)
 				return
 			}
 			if req.Method == http.MethodHead || req.URL.RawPath != "" || req.URL.ForceQuery || len(req.URL.RawQuery) > 4096 || (strings.Contains(pattern, "{mb_id}") && !catalog.ValidID(req.PathValue("mb_id"))) {
-				catalogError(w, catalog.ErrInvalid)
+				fail(w, catalog.ErrInvalid)
 				return
 			}
 			result, err := action(w, req, user.UserID)
@@ -104,7 +109,7 @@ func (r *Router) registerCatalog() {
 				if discoveryPage && errors.Is(err, catalog.ErrUnpublished) && h.MetadataIndex != nil {
 					advertiseSource(w, "recordings")
 				}
-				catalogError(w, err)
+				fail(w, err)
 				return
 			}
 			if result != nil {
@@ -131,6 +136,7 @@ func (r *Router) registerCatalog() {
 	register("POST /api/v1/me/discovery/taste/imports/match", 15*time.Second, imports.matchTaste)
 	register("GET /api/v1/me/discovery/picks", 15*time.Second, h.tastePicks)
 	register("GET /api/v1/me/discovery/starters", radioRequestTimeout, r.libraryStarters)
+	register(discoverMusicPattern, musicBudget, h.discoverMusic)
 	register("GET /api/v1/catalog/search", 3*time.Second, h.search)
 	register("GET /api/v1/catalog/source-search", 3*time.Second, h.sourceSearch)
 	register("GET /api/v1/catalog/releases", 3*time.Second, h.releases)
@@ -202,6 +208,10 @@ func pageQuery(r *http.Request, releases bool) (catalog.Search, error) {
 	if err != nil {
 		return catalog.Search{}, err
 	}
+	return pageSearch(q, releases)
+}
+
+func pageSearch(q url.Values, releases bool) (catalog.Search, error) {
 	s := catalog.Search{Kind: q.Get("kind"), Text: strings.TrimSpace(q.Get("q")), ArtistMBID: q.Get("artistMbid"), AlbumMBID: q.Get("albumMbid"), Releases: releases, Limit: 20}
 	for k, v := range map[string]*int{"limit": &s.Limit, "offset": &s.Offset} {
 		if q.Has(k) {

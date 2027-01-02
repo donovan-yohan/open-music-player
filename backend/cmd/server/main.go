@@ -1197,6 +1197,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		TasteOnline:            discovery.NewTasteService(database, mbClient),
 		SimilarArtistAlgorithm: listenbrainz.PinnedAlgorithm,
 		Lookup:                 lookupRecording,
+		LiveMusic:              mbClient.SearchMusic,
 		Pool:                   radioPool,
 		AnalyzeKeptSong:        jobProcessor.AnalyzeKeptSong,
 		Offers:                 releaseOffers,
