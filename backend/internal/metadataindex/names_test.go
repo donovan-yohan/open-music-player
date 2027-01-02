@@ -48,7 +48,7 @@ func TestGuessesAreBounded(t *testing.T) {
 		strings.Repeat("a", 160), strings.TrimSpace(strings.Repeat("abcd ", 32)),
 	} {
 		words := strings.Fields(text)
-		lanes := append(misspelt(words), misspeltName(words[0])...)
+		lanes := append(misspelled(words), misspelledName(words[0])...)
 		terms, rows := 0, 0
 		for _, l := range lanes {
 			terms += strings.Count(l.match, " OR ") + 1

@@ -24,9 +24,9 @@ func musicRows() []catalog.Record {
 	lanterns, namesake := id("artist", 1), id("artist", 2)
 	return []catalog.Record{
 		row("artist", 1, "The Lanterns", "", 30), row("artist", 2, "The Lanterns", "", 1), row("artist", 3, "Low Tide", "", 4),
-		row("album", 1, "Harbour Road", "The Lanterns", 40, lanterns), row("album", 2, "Harbour Rose", "Somebody", 2, id("artist", 9)),
+		row("album", 1, "Lantern Road", "The Lanterns", 40, lanterns), row("album", 2, "Lantern Rose", "Somebody", 2, id("artist", 9)),
 		row("song", 1, "Low Tide", "The Lanterns", 80, lanterns), row("song", 2, "Undertow", "The Lanterns & Guest", 50, id("artist", 8), lanterns),
-		row("song", 3, "Low Tide", "The Lanterns", 5, namesake), row("song", 4, "Harbour Road", "The Lanterns", 9, lanterns),
+		row("song", 3, "Low Tide", "The Lanterns", 5, namesake), row("song", 4, "Lantern Road", "The Lanterns", 9, lanterns),
 		row("song", 5, "!!!", "Marks", 3, id("artist", 7)),
 		row("song", 6, "Why no Lantersn here", "Somebody", 1, id("artist", 9)),
 	}
@@ -43,14 +43,14 @@ func TestMusicAcrossKinds(t *testing.T) {
 		{"song", "the lanterns", "strong", []string{id("song", 1), id("song", 4)}},
 		{"album", "lanterns", "strong", []string{id("album", 1)}},
 		{"artist", "lanterns", "strong", []string{id("artist", 1), id("artist", 2)}},
-		{"all", "harbour road lanterns", "strong", []string{id("album", 1), id("song", 4)}},
-		{"all", "harbour ro", "strong", []string{id("album", 1)}},     // the start of a title
+		{"all", "lantern road lanterns", "strong", []string{id("album", 1), id("song", 4)}},
+		{"all", "lantern ro", "strong", []string{id("album", 1)}},     // the start of a title
 		{"all", "lanterns und", "strong", []string{id("song", 2)}},    // a credit and the start of a title
 		{"all", "lant", "strong", []string{id("artist", 1)}},          // inside a name
 		{"song", "the lant", "strong", []string{id("song", 1)}},       // songs of a half-typed name
 		{"all", "lanetrns", "weak", []string{id("artist", 1)}},        // one slip
 		{"all", "lantersn", "weak", []string{id("artist", 1)}},        // also when one odd title has the slip
-		{"song", "harbour raod", "weak", []string{id("song", 4)}},     // in a title
+		{"song", "lantern raod", "weak", []string{id("song", 4)}},     // in a title
 		{"all", "tide lanterns low", "weak", []string{id("song", 1)}}, // scattered words
 		{"all", "!!!", "strong", []string{id("song", 5)}},             // no words at all
 		{"all", `low" OR "swundertow`, "none", nil},                   // data, not syntax
@@ -152,7 +152,7 @@ func TestMusicGuessesAMisspeltArtist(t *testing.T) {
 		row("artist", 1, "Billie Marlow", "", 56), row("artist", 2, "The Tides", "", 6), called(row("artist", 3, "灯ひかる", "", 40), "Akari Hikaru"),
 		row("artist", 4, "Twain Oak", "", 9), row("artist", 5, "Twine Oak", "", 9), row("artist", 6, "Billie", "", 900), row("artist", 7, "Ode", "", 30), row("artist", 8, "Tidus", "", 90),
 		row("song", 1, "Bad Habit", "Billie Marlow", 40, marlow), row("album", 1, "Gull", "Billie Marlow", 30, marlow), row("song", 2, "Kelp", "Billie Marlow", 20, marlow),
-		row("song", 3, "Harbour", "The Tides", 90, tides), row("song", 4, "First Light", "灯ひかる", 21, hikaru), row("song", 5, "Undertow", "Tidus", 2, id("artist", 8)),
+		row("song", 3, "Lantern", "The Tides", 90, tides), row("song", 4, "First Light", "灯ひかる", 21, hikaru), row("song", 5, "Undertow", "Tidus", 2, id("artist", 8)),
 		row("song", 6, "Rope", "Twain Oak", 30, twin), row("song", 7, "Mast", "Twine Oak", 29, twain), row("song", 8, "Ode", "Ode", 30, id("artist", 7)),
 		row("song", 9, "Wake (Marlw remix)", "Somebody & Billie", 2, id("artist", 9)), row("album", 9, "Bilie Marlo", "Somebody", 1, id("artist", 9)),
 		row("song", 10, "Kelp", "Billie", 500, id("artist", 6)),
@@ -163,7 +163,7 @@ func TestMusicGuessesAMisspeltArtist(t *testing.T) {
 		kind, text, match string
 		want              []string
 	}{
-		{"all", "billie marlo", "strong", nil}, // unfinished, not misspelt
+		{"all", "billie marlo", "strong", nil}, // unfinished, not misspelled
 		{"all", "billie marloww", "weak", []string{id("artist", 1), id("song", 1), id("album", 1), id("song", 2)}},               // one letter too many
 		{"all", "bilie marlow", "weak", []string{id("artist", 1), id("song", 1), id("album", 1), id("song", 2), id("album", 9)}}, // too few
 		{"all", "billie narlow", "weak", []string{id("artist", 1), id("song", 1), id("album", 1), id("song", 2)}},                // another one
@@ -208,7 +208,7 @@ func TestMusicByArtist(t *testing.T) {
 		{"album", lanterns, "", []string{id("album", 1)}},
 		{"song", id("artist", 2), "", []string{id("song", 3)}},
 		{"song", lanterns, "low", []string{id("song", 1)}},
-		{"song", lanterns, "harbour ro", []string{id("song", 4)}},
+		{"song", lanterns, "lantern ro", []string{id("song", 4)}},
 		{"song", lanterns, "lanterns", nil}, // a credit is not a title
 		{"song", id("artist", 6), "", nil},
 	} {

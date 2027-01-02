@@ -60,7 +60,7 @@ func musicIDs(page musicPage) (ids []string) {
 
 func TestDiscoverMusicLooksLocallyFirst(t *testing.T) {
 	act := catalog.Record{Identity: catalog.Identity{Kind: catalog.Artist, MBID: uuid.NewString(), Title: "Fixture Artist"}, Weight: 9}
-	album := catalog.Record{Identity: catalog.Identity{Kind: catalog.Album, MBID: uuid.NewString(), Title: "Harbour", Artist: act.Title, ArtistMBIDs: []string{act.MBID}}, Weight: 5}
+	album := catalog.Record{Identity: catalog.Identity{Kind: catalog.Album, MBID: uuid.NewString(), Title: "Lantern", Artist: act.Title, ArtistMBIDs: []string{act.MBID}}, Weight: 5}
 	song := catalogSong(act.MBID, "Copper Sky")
 	song.Album, song.AlbumMBID, song.ReleaseDate, song.Weight = album.Title, album.MBID, "2026-08-10", 6
 	live := &fakeLive{}
@@ -80,7 +80,7 @@ func TestDiscoverMusicLooksLocallyFirst(t *testing.T) {
 	f.owned(song)
 	w := f.send(f.account, "discover/music?q=copper+sky", nil)
 	want := `{"source":"index","asOf":"2026-01-01T08:00:00Z","match":"strong","liveAvailable":true,"partial":false,"hasMore":false,"results":[{"kind":"song","mbid":"` + song.MBID +
-		`","title":"Copper Sky","artist":"Fixture Artist","artistMbids":["` + act.MBID + `"],"album":"Harbour","albumMbid":"` + album.MBID +
+		`","title":"Copper Sky","artist":"Fixture Artist","artistMbids":["` + act.MBID + `"],"album":"Lantern","albumMbid":"` + album.MBID +
 		`","durationMs":36000,"releaseDate":"2026-08-10","version":"","coverGroupMbid":"` + album.MBID + `","trackId":` + jsonNumber(mine) + `,"indexRef":"`
 	if body := w.Body.String(); !strings.HasPrefix(body, want) || !strings.HasSuffix(strings.TrimSpace(body), `"}]}`) {
 		t.Fatalf("unexpected body:\n%s\nwant\n%s…", body, want)
@@ -96,7 +96,7 @@ func TestDiscoverMusicLooksLocallyFirst(t *testing.T) {
 		t.Fatalf("all kinds: %+v", page.Results)
 	}
 	for query, id := range map[string]string{
-		"kind=song&q=fixture+artist": song.MBID, "kind=album&q=harbour": album.MBID, "kind=artist&q=fixture": act.MBID,
+		"kind=song&q=fixture+artist": song.MBID, "kind=album&q=lantern": album.MBID, "kind=artist&q=fixture": act.MBID,
 		"kind=song&artistMbid=" + act.MBID: song.MBID, "kind=album&artistMbid=" + act.MBID: album.MBID, "kind=song&q=copper&artistMbid=" + act.MBID: song.MBID,
 	} {
 		if page := f.music(f.account, query, 200); !slices.Equal(musicIDs(page), []string{id}) || page.Source != "index" || page.Match != "strong" {

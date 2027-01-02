@@ -103,9 +103,9 @@ func (s *Selections) guess(ctx context.Context, key string, titles bool, than in
 
 	// The whole search is a name. An artist's best song says how well known
 	// they are. By their number of credits, session players beat famous bands.
-	lanes := misspelt(words)
+	lanes := misspelled(words)
 	if len(words) == 1 {
-		lanes = misspeltName(words[0])
+		lanes = misspelledName(words[0])
 	}
 	artists, err := s.index.lanes(ctx, s.ids, lanes...)
 	if err != nil {
@@ -139,7 +139,7 @@ func (s *Selections) guess(ctx context.Context, key string, titles bool, than in
 	// A name and a title, in either order.
 	last := slices.Clone(words[1:])
 	slices.Reverse(last)
-	artists, err = s.index.lanes(ctx, s.ids, slices.Concat(misspelt(last), misspeltName(words[0]), misspeltName(last[0]))...)
+	artists, err = s.index.lanes(ctx, s.ids, slices.Concat(misspelled(last), misspelledName(words[0]), misspelledName(last[0]))...)
 	if err != nil {
 		return nil, err
 	}
@@ -301,10 +301,10 @@ func edits(word string) []string {
 	return slices.Compact(out)
 }
 
-// misspelt finds artists by the first words of a search, with one of them
+// misspelled finds artists by the first words of a search, with one of them
 // changed. The next word narrows a changed first one, so that one read serves
 // every longer name.
-func misspelt(words []string) []lane {
+func misspelled(words []string) []lane {
 	if len(words) < 2 {
 		return nil
 	}
@@ -326,9 +326,9 @@ func misspelt(words []string) []lane {
 	return lanes
 }
 
-// misspeltName finds an artist by a single word. Many names have that word
+// misspelledName finds an artist by a single word. Many names have that word
 // among others, so it takes more rows to find the one that is only that.
-func misspeltName(word string) []lane {
+func misspelledName(word string) []lane {
 	if !guessable(word) {
 		return nil
 	}

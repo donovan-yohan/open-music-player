@@ -21,7 +21,7 @@ const endless = `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n) S
 func TestSlowSearchesDontHoldUpReleasePages(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "music.sqlite")
 	rows := ct.Exported(ct.ReleaseGroup(1, "EP", ct.Edition(1, "2026-02-13", "XW", ct.Disc(1, "CD", ct.Track(1, 1, nil)))))
-	album := catalog.Record{Identity: catalog.Identity{Kind: catalog.Album, MBID: ct.GroupID(1), Title: "Harbour", Artist: "Act"}}
+	album := catalog.Record{Identity: catalog.Identity{Kind: catalog.Album, MBID: ct.GroupID(1), Title: "Lantern", Artist: "Act"}}
 	if _, err := BuildWithTracklists(t.Context(), path, bytes.NewReader(ct.Feed(0, 8, album)), bytes.NewReader(ct.Tracklists(8, rows...))); err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func TestSlowSearchesDontHoldUpReleasePages(t *testing.T) {
 		}
 	}
 	search := func(ctx context.Context) error {
-		page, err := idx.Music(ctx, catalog.Search{Text: "harbour", Limit: 20})
+		page, err := idx.Music(ctx, catalog.Search{Text: "lantern", Limit: 20})
 		if err == nil && len(page.Results) != 1 {
 			err = fmt.Errorf("found %+v", page)
 		}
@@ -92,7 +92,7 @@ func TestSlowSearchesDontHoldUpReleasePages(t *testing.T) {
 	if err := search(impatient); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal("a search out of turn:", err)
 	}
-	if _, err := idx.Search(impatient, catalog.Album, "harbour", 20, 0); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := idx.Search(impatient, catalog.Album, "lantern", 20, 0); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal("a search of one kind out of turn:", err)
 	}
 	go func() { ended <- search(ctx) }()

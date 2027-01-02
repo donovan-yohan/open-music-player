@@ -17,7 +17,7 @@ import (
 // picked it, wherever Discover shows it, and nowhere else.
 func TestDiscoverShowsAnAccountItsOwnPick(t *testing.T) {
 	act := uuid.NewString()
-	album := catalog.Record{Identity: catalog.Identity{Kind: catalog.Album, MBID: uuid.NewString(), Title: "Harbour", Artist: "Fixture Artist", ArtistMBIDs: []string{act}}, Weight: 5}
+	album := catalog.Record{Identity: catalog.Identity{Kind: catalog.Album, MBID: uuid.NewString(), Title: "Lantern", Artist: "Fixture Artist", ArtistMBIDs: []string{act}}, Weight: 5}
 	song := catalogSong(act, "Copper Sky")
 	song.Album, song.AlbumMBID, song.Weight = album.Title, album.MBID, 6
 	edition := musicbrainz.DiscoverEdition{ReleaseMBID: uuid.NewString(), ReleaseGroupMBID: album.MBID, Title: album.Title, Artist: song.Artist,

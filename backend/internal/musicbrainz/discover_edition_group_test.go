@@ -20,10 +20,10 @@ func TestEditionsDescribeTheirGroup(t *testing.T) {
 			t.Errorf("unexpected request %s", r.URL)
 		}
 		return fixtureResponse(200, `{"release-count":4,"release-offset":0,"releases":[
- {"id":"`+musicSong+`","title":"Harbour (Deluxe)","media":[{"format":"CD","track-count":6},{"format":"CD","track-count":2}],"release-group":{"id":"`+discoverBrowseGroup+`","title":"Harbour","primary-type":"EP","first-release-date":"2026-08-10",`+discoverBrowseCredit+`}},
- {"id":"`+musicOther+`","title":"Harbour","media":[],"release-group":{"id":"`+discoverBrowseGroup+`","title":"Harbour","primary-type":null}},
- {"id":"`+discoverBrowseArtist+`","title":"Harbour","media":[{"format":"CD","track-count":6},{"format":"DVD"}],"release-group":{"id":"`+discoverBrowseGroup+`"}},
- {"id":"`+discoverBrowseGroup+`","title":"Harbour","media":[{"format":"CD","track-count":-1}],"release-group":{"id":"`+discoverBrowseGroup+`"}}]}`), nil
+ {"id":"`+musicSong+`","title":"Lantern (Deluxe)","media":[{"format":"CD","track-count":6},{"format":"CD","track-count":2}],"release-group":{"id":"`+discoverBrowseGroup+`","title":"Lantern","primary-type":"EP","first-release-date":"2026-08-10",`+discoverBrowseCredit+`}},
+ {"id":"`+musicOther+`","title":"Lantern","media":[],"release-group":{"id":"`+discoverBrowseGroup+`","title":"Lantern","primary-type":null}},
+ {"id":"`+discoverBrowseArtist+`","title":"Lantern","media":[{"format":"CD","track-count":6},{"format":"DVD"}],"release-group":{"id":"`+discoverBrowseGroup+`"}},
+ {"id":"`+discoverBrowseGroup+`","title":"Lantern","media":[{"format":"CD","track-count":-1}],"release-group":{"id":"`+discoverBrowseGroup+`"}}]}`), nil
 	}))
 	var page *DiscoverBrowsePage[DiscoverEdition]
 	var err error
@@ -34,7 +34,7 @@ func TestEditionsDescribeTheirGroup(t *testing.T) {
 		t.Fatalf("%+v, %v after %d requests", page, err, calls)
 	}
 	group := page.Results[0].Group
-	if group.Title != "Harbour" || group.ReleaseType != "EP" || group.FirstReleaseDate != "2026-08-10" || group.Artist != "Credited Alias & Selected artist" || len(group.ArtistCredits) != 2 {
+	if group.Title != "Lantern" || group.ReleaseType != "EP" || group.FirstReleaseDate != "2026-08-10" || group.Artist != "Credited Alias & Selected artist" || len(group.ArtistCredits) != 2 {
 		t.Fatalf("group: %+v", group)
 	}
 	if unknown := page.Results[1].Group; unknown.ReleaseType != "" || unknown.Artist != "" {

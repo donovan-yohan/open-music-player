@@ -23,9 +23,9 @@ func TestSearchMusicProjectsOneCachedPage(t *testing.T) {
 	}
 	bodies := map[string]string{
 		"/ws/2/recording": `{"count":2,"offset":0,"recordings":[{"id":"` + musicSong + `","title":"Low Tide","disambiguation":"live","length":141285,"video":null,"first-release-date":"2026-08-10",` + discoverBrowseCredit + `,"releases":[` +
-			release("Party Mix", "Official", "2020", musicOther, `["Compilation"]`) + `,` + release("Leak", "Bootleg", "2019", musicOther, `[]`) + `,` + release("Harbour", "Official", "2026-08-10", discoverBrowseGroup, `[]`) + `]},` +
+			release("Party Mix", "Official", "2020", musicOther, `["Compilation"]`) + `,` + release("Leak", "Bootleg", "2019", musicOther, `[]`) + `,` + release("Lantern", "Official", "2026-08-10", discoverBrowseGroup, `[]`) + `]},` +
 			`{"id":"` + musicOther + `","title":"Low Tide","video":true,` + discoverBrowseCredit + `}]}`,
-		"/ws/2/release-group": `{"count":1,"offset":0,"release-groups":[{"id":"` + discoverBrowseGroup + `","title":"Harbour","primary-type":"EP","count":4,"first-release-date":"2026",` + discoverBrowseCredit + `}]}`,
+		"/ws/2/release-group": `{"count":1,"offset":0,"release-groups":[{"id":"` + discoverBrowseGroup + `","title":"Lantern","primary-type":"EP","count":4,"first-release-date":"2026",` + discoverBrowseCredit + `}]}`,
 		"/ws/2/artist":        `{"count":1,"offset":0,"artists":[{"id":"` + discoverBrowseArtist + `","name":"Lanterns","score":97,"disambiguation":"band","aliases":[{"name":"등불"}]}]}`,
 	}
 	var queries []string
@@ -44,9 +44,9 @@ func TestSearchMusicProjectsOneCachedPage(t *testing.T) {
 	}{
 		{"song", `low & "tide`, "", `(recording:"low" OR artist:"low") AND (recording:"\"tide" OR artist:"\"tide")`, catalog.Record{Weight: 3, Identity: catalog.Identity{
 			Kind: "song", MBID: musicSong, Title: "Low Tide", Artist: "Credited Alias & Selected artist", ArtistMBIDs: credits,
-			Album: "Harbour", AlbumMBID: discoverBrowseGroup, Version: "live", DurationMS: 141285, ReleaseDate: "2026-08-10"}}},
-		{"album", "harbour OR x", discoverBrowseArtist, `releasegroup:"harbour OR x" AND arid:` + discoverBrowseArtist, catalog.Record{Weight: 4, ReleaseType: "EP", Identity: catalog.Identity{
-			Kind: "album", MBID: discoverBrowseGroup, Title: "Harbour", Artist: "Credited Alias & Selected artist", ArtistMBIDs: credits, ReleaseDate: "2026"}}},
+			Album: "Lantern", AlbumMBID: discoverBrowseGroup, Version: "live", DurationMS: 141285, ReleaseDate: "2026-08-10"}}},
+		{"album", "lantern OR x", discoverBrowseArtist, `releasegroup:"lantern OR x" AND arid:` + discoverBrowseArtist, catalog.Record{Weight: 4, ReleaseType: "EP", Identity: catalog.Identity{
+			Kind: "album", MBID: discoverBrowseGroup, Title: "Lantern", Artist: "Credited Alias & Selected artist", ArtistMBIDs: credits, ReleaseDate: "2026"}}},
 		{"artist", "!!!", "", `(artist:"!!!" OR alias:"!!!")`, catalog.Record{Weight: 97, Aliases: []string{"등불"}, Identity: catalog.Identity{
 			Kind: "artist", MBID: discoverBrowseArtist, Title: "Lanterns", Version: "band"}}},
 	} {
