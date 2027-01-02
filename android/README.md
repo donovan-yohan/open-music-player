@@ -96,7 +96,7 @@ See `docs/PUBLICATION.md` for distributed assets, licenses and provenance scope.
 nightly Android artifacts are native. For a [private release](../docs/ANDROID_PR_ARTIFACTS.md#release-a-private-android-build),
 bump `android/version.txt` and use `scripts/dogfood-android build` with the
 operator’s pinned release key. This builds **SoundQ**, not the CI debug APK.
-`install` and `all` require a separately authorized device, a compatible signer
+`install` requires a separately authorized device and digest, a compatible signer
 and a higher code for changed bytes. Never uninstall or clear data on refusal.
 
 Flutter web/desktop/shared source and required `Client (Flutter)` checks remain.

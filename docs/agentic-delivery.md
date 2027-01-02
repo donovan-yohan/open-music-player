@@ -88,7 +88,7 @@ exercise the same behavior:
 - `scripts/dev isolated`
 - `scripts/smoke isolated`
 - `scripts/smoke playback-isolated`
-- `scripts/dogfood-android build|install|all`
+- `scripts/dogfood-android build|verify|install`
 - `scripts/release-audit --pr <number> --issue <number>`
 
 Heavy mobile build checks can stay targeted, but the handoff must say whether
@@ -110,9 +110,9 @@ When uncommitted worktree changes are included, the JSON records
 `worktree_dirty` and `worktree_status`; use `--committed-only` or rerun after
 commit for merge-ready exact-head evidence.
 
-The runner is advisory for expensive gates: it lists Android dogfood by default
-instead of running it. Pass `--include-device` only when an authorized physical
-device is reachable and the central claim depends on Android/audio behavior.
+The runner lists Android dogfood as a manual gate. `--include-device` does not
+install an application. Run the digest-pinned installer separately, only for an
+authorized target and artifact.
 The plan and JSON evidence also carry the adversarial review checklist so PR
 handoffs keep doctrine-vs-harness, review-bypass, and unresolved-comment checks
 visible next to the risk tier.
@@ -160,10 +160,10 @@ Record:
 - backend URL and health check used by the device;
 - relevant log tail path under `/tmp`, not pasted raw into the PR.
 
-`scripts/dogfood-android build` signs the private Compose release. `install`/`all`
-require a separately authorized exact target/artifact, explicit `ANDROID_SERIAL`,
-`OMP_ANDROID_USER`, `OMP_ALLOW_ANDROID_INSTALL=1` and compatible signer. They
-verify installed bytes and never uninstall or clear data. See `android/README.md` and
+`scripts/dogfood-android build` signs the private Compose release. `install`
+requires a separately authorized target and APK digest, explicit `ANDROID_SERIAL`,
+`OMP_ANDROID_USER`, `OMP_ALLOW_ANDROID_INSTALL=1` and compatible signer. It
+verifies installed bytes and never uninstalls or clears data. See `android/README.md` and
 `docs/ANDROID_PR_ARTIFACTS.md`. Flutter Android is deprecated. Shared Flutter
 changes retain their required tests and need supported web/desktop runtime
 proof; installing native Android cannot certify Flutter behavior.

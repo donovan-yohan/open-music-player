@@ -108,11 +108,13 @@ OMP_ALLOW_ANDROID_INSTALL=1 scripts/dogfood-android install
 If the package is truly absent, a separately approved first install also needs
 `OMP_ALLOW_ANDROID_FRESH=1`. An existing related app blocks a first install.
 The only exception is a `.test` package registered as instrumentation with no
-launcher. Leave those test packages alone. The combined `all` command builds and installs the
-just-verified bytes under the same device authorization. Neither command chooses
-a device by default. A matching APK is a no-op. Different bytes must have a
-higher code and compatible signing identity. Only `adb install -r` is used;
-the installer pulls the resulting APK and checks its digest before recording
+launcher. Leave those test packages alone. Building never installs. `install`
+requires the separately approved digest and does not choose a device by default.
+A matching APK is a no-op. Different bytes must have a higher code and compatible
+signing identity. Use a signing history only for the code-1 preview transition,
+not for release-to-release updates. `adb install -R` forbids replacement on a
+first install; `-r` updates a verified predecessor in place. The installer
+pulls the resulting APK and checks its digest before recording
 `evidence.md`. If interrupted, inspect the installed APK before retrying. Stop on
 an unexpected user, package, signing or version mismatch. Never uninstall, clear
 data or downgrade. To revert a regression, release the corrected source with a

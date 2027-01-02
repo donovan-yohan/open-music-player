@@ -165,9 +165,7 @@ def build(apk):
                         '--v3-signing-enabled', 'true', '--v4-signing-enabled', 'false', *rotation,
                         '--ks', store, '--ks-key-alias', alias, '--ks-pass', 'stdin', '--out', signed, source], check=True)
         verify(signed)
-        confirmed = sha(signed)
         os.link(signed, apk)  # Atomic, no replacement of another build.
-        return confirmed
 
 
 def device(*args, check=True):
@@ -242,6 +240,8 @@ def install(apk, expected):
             if sha(before) == expected:
                 status = 'Already installed'
             else:
+                require(previous is None or old_signer == previous,
+                        'Only a preview upgrade may introduce signing history.')
                 require(code > old_code, 'Bump android/version.txt: refusing downgrade or reuse of a version code.')
                 status = 'Updated in place'
         evidence.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -249,7 +249,9 @@ def install(apk, expected):
         if status != 'Already installed':
             require(installed_path(user) == path, 'Package changed during admission.')
             try:
-                result = device('install', '-r', '--user', user, str(candidate))
+                # Android defaults to replacement. A late install must not turn
+                # an approved first install into an unverified update.
+                result = device('install', '-r' if path else '-R', '--user', user, str(candidate))
             except subprocess.CalledProcessError as error:
                 # Keep the platform reason but not paths, device IDs or other device output.
                 reason = re.search(r'\bINSTALL_(?:PARSE_)?FAILED_[A-Z_]+\b', (error.stderr or '') + (error.stdout or ''))
@@ -274,13 +276,14 @@ def main(action):
     if action == 'check-unsigned':
         check_product(ROOT / 'android/app/build/outputs/apk/release/app-release-unsigned.apk')
         return
+    require(action in ('build', 'verify', 'install'), 'Unsupported release action.')
     apk = private_inputs()
-    if action in ('build', 'all'):
-        built = build(apk)
-    if action == 'verify':
+    if action == 'build':
+        build(apk)
+    elif action == 'verify':
         verify(apk)
-    if action in ('install', 'all'):
-        install(apk, setting('OMP_RELEASE_SHA256') if action == 'install' else built)
+    else:
+        install(apk, setting('OMP_RELEASE_SHA256'))
 
 
 if __name__ == '__main__':

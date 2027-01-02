@@ -50,7 +50,8 @@ class NativePublicationTest(unittest.TestCase):
         commands = [gate.command for gate in gates]
         for command in (("scripts/test", "android-product"), ("scripts/lint", "android-product"), ("scripts/build", "android-product")):
             self.assertIn(command, commands)
-        self.assertNotIn(("scripts/dogfood-android", "all"), commands)
+        self.assertFalse(any(cmd[0] == "scripts/dogfood-android" for cmd in commands))
+        self.assertIn(("scripts/dogfood-android", "install"), [gate.command for gate in manual])
         self.assertTrue(any("Compose runtime" in gate.name for gate in manual))
         self.assertEqual({"client", "android-product"}, CYCLE["components_for"](["client/native/transport/CMakeLists.txt"]))
         self.assertEqual({"native"}, CYCLE["components_for"](["native/android/app/build.gradle.kts"]))
@@ -276,6 +277,38 @@ class NativePublicationTest(unittest.TestCase):
             actual = subprocess.check_output([ROOT / 'scripts/dogfood-android', 'build'], env=env, text=True)
             self.assertEqual(['-B', str(ROOT / 'android/scripts/release.py'), 'build'], actual.splitlines())
 
+    def test_release_actions_do_not_approve_their_own_output(self):
+        import subprocess
+        main = runpy.run_path(str(ROOT / 'android/scripts/release.py'))['main']
+        calls = []
+        with patch.dict(os.environ, {}, clear=True), patch.dict(main.__globals__,
+                private_inputs=lambda: 'candidate.apk',
+                build=lambda apk: calls.append(('build', apk)) or 'just-built',
+                verify=lambda apk: calls.append(('verify', apk)),
+                install=lambda apk, sha: calls.append(('install', apk, sha))):
+            for action in ('build', 'verify'):
+                main(action)
+            self.assertEqual([('build', 'candidate.apk'), ('verify', 'candidate.apk')], calls)
+            calls.clear()
+            with self.assertRaisesRegex(SystemExit, 'OMP_RELEASE_SHA256'):
+                main('install')
+            with self.assertRaisesRegex(SystemExit, 'Unsupported'):
+                main('all')
+            self.assertEqual([], calls)
+            os.environ['OMP_RELEASE_SHA256'] = '1' * 64
+            main('install')
+            self.assertEqual([('install', 'candidate.apk', '1' * 64)], calls)
+        # The wrapper must also reject the old combined command before invoking Python.
+        with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as temp:
+            shim = Path(temp) / 'python3'
+            shim.write_text('#!/bin/sh\nexit 77\n')
+            shim.chmod(0o755)
+            result = subprocess.run([ROOT / 'scripts/dogfood-android', 'all'], capture_output=True,
+                                    env=dict(PATH=temp + ':' + os.environ['PATH'],
+                                             ANDROID_SERIAL='synthetic-only', OMP_ALLOW_ANDROID_INSTALL='1'))
+            self.assertEqual(2, result.returncode)
+            self.assertIn(b'usage:', result.stderr)
+
     def test_private_install_requires_exact_signer_or_authorized_rotation_and_version(self):
         # Drive the real installation decision without granting access to any device.
         from xml.etree import ElementTree
@@ -302,6 +335,8 @@ class NativePublicationTest(unittest.TestCase):
                 ('readback mismatch', 'old', 1, 'Installed bytes differ'),
                 ('same bytes', 'stable', 1000000, None),
                 ('rotation', 'old', 1, None),
+                ('introduce preview trust', 'stable', 999999, 'signing history'),
+                ('plain over preview', 'old', 1, 'Signer mismatch'),
                 ('upgrade', 'stable', 999999, None),
                 ('fresh', None, 0, None),
                 ('fresh not approved', None, 0, 'first install'),
@@ -358,14 +393,17 @@ class NativePublicationTest(unittest.TestCase):
                         if args[:2] == ('pull', '/fixture/base.apk'):
                             Path(args[2]).write_bytes(device_bytes[0])
                             return ''
-                        if args[:4] == ('install', '-r', '--user', '0'):
+                        if args[0] == 'install':
+                            self.assertEqual(('-R' if cert is None else '-r', '--user', '0'), args[1:4])
                             self.assertEqual(5, len(args))
                             installs.append(Path(args[4]).read_bytes())
                             if scenario != 'readback mismatch': device_bytes[0] = installs[-1]
                             return 'Success'
                         self.fail(f'unexpected device operation {args}')
                     xml = ElementTree.Element('manifest', {release['ANDROID'] + 'versionCode': str(code)})
-                    previous = 'old' if cert or scenario == 'fresh with legacy trust' else None
+                    previous = 'old' if scenario in ('rotation', 'fresh with legacy trust', 'introduce preview trust',
+                                                       'retired signer on a later version', 'same bytes',
+                                                       'package changed', 'readback mismatch') else None
                     with patch('builtins.print'), patch.dict(os.environ, env, clear=True), patch.dict(install.__globals__,
                             device=device, certificate=lambda _: cert, manifest=lambda _: xml,
                             verify=lambda _: (1000000, 'stable', previous)):

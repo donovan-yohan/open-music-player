@@ -15,7 +15,7 @@ require_target() {
 }
 
 case "$TARGET" in
-  install|all) require_target ;;
+  install) require_target ;;
   build|verify) ;;
   logs)
     require_target
@@ -24,7 +24,7 @@ case "$TARGET" in
     adb -s "$ANDROID_SERIAL" logcat -d -t "${OMP_DOGFOOD_LOG_LINES:-1000}" > "$OMP_DOGFOOD_EVIDENCE_DIR/logcat.txt"
     exit ;;
   *)
-    printf '%s\n' 'usage: scripts/dogfood-android [build|verify|install|logs|all]' \
+    printf '%s\n' 'usage: scripts/dogfood-android [build|verify|install|logs]' \
       'See docs/ANDROID_PR_ARTIFACTS.md for private signing and target inputs.' \
       'ADB_SERVER_SOCKET selects the ADB server. Never uninstalls or clears data.' >&2
     exit 2 ;;
