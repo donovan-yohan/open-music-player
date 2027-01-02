@@ -200,7 +200,6 @@ back, put back either one in any order.
 
 Both files must fit on the disk during a switch, and again at the next update.
 
-
 1. Transfer the regular file without modifying a live generation. On the
    receiving machine, use the trusted build receipt's `sha256` and the
    receiving release's binary. Compare the complete returned receipt.

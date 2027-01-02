@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/openmusicplayer/backend/internal/catalog"
+	"github.com/openmusicplayer/backend/internal/db"
 	"github.com/openmusicplayer/backend/internal/musicbrainz"
 )
 
@@ -35,7 +36,7 @@ func TestLiveMusicAsksAgainUntilSomethingArrives(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var asked []string
-				h := NewCatalogHandlers(CatalogOptions{LiveMusic: func(_ context.Context, kind, _, _ string) ([]catalog.Record, error) {
+				h := NewCatalogHandlers(CatalogOptions{Repository: db.NewCatalogRepository(nil), LiveMusic: func(_ context.Context, kind, _, _ string) ([]catalog.Record, error) {
 					asked = append(asked, kind)
 					return nil, tt.replies[min(len(asked), len(tt.replies))-1]
 				}})
