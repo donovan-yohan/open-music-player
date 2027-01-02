@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/openmusicplayer/backend/internal/romaji"
@@ -152,10 +153,12 @@ func titleCredit(title, artist, q string) int {
 
 // Incidental words such as 'the' in a credit must not select a live take
 // or DJ mix. A venue or date that the user adds is also a version signal.
-func editionIntent(q, title, artist, version string) int {
+// Nor does a word of the title itself: notes often repeat the song's other
+// name, as in "Hallelujah - Hebrew version". Names holds the aliases typed.
+func editionIntent(q, title, artist, names, version string) int {
 	words := strings.Fields(version)
 	for _, word := range strings.Fields(q) {
-		if slices.Contains(words, word) && !strings.Contains(" "+title+" "+artist+" ", " "+word+" ") {
+		if slices.Contains(words, word) && !strings.Contains(" "+title+" "+artist+" "+names+" ", " "+word+" ") {
 			return 1
 		}
 	}
@@ -182,6 +185,10 @@ func editionIntent(q, title, artist, version string) int {
 	return 0
 }
 
+func latin(s string) bool {
+	return !strings.ContainsFunc(s, func(r rune) bool { return unicode.IsLetter(r) && !unicode.Is(unicode.Latin, r) })
+}
+
 // Names made only of punctuation ("!!!") have no words to compare.
 func foldTitle(s string) string {
 	if words := textfold.Words(s); words != "" {
@@ -196,6 +203,9 @@ func (h Hit) rank(q string) relevance {
 	if h.Entry.Kind == Artist && !strings.HasPrefix(q, "the ") {
 		title = strings.TrimPrefix(title, "the ") // “beatles”
 	}
+	if initials := strings.ReplaceAll(title, " ", ""); len(title) > 1 && len(title) == 2*len(initials)-1 && initials == q {
+		title = q // “Y.M.C.A.”
+	}
 	r := relevance{weight: h.Record.Weight, length: utf8.RuneCountInString(title), id: h.Entry.MBID}
 	if h.Entry.TrackID != 0 {
 		r.owned = 1
@@ -203,6 +213,8 @@ func (h Hit) rank(q string) relevance {
 	r.field = titleCredit(title, artist, q)
 	if r.field == 0 {
 		switch {
+		case title == "the "+q:
+			r.field = 7 // “sound of silence”
 		case strings.HasPrefix(title, q):
 			r.field = 5
 		case strings.Contains(" "+title, " "+q):
@@ -213,12 +225,21 @@ func (h Hit) rank(q string) relevance {
 			r.field = 1
 		}
 	}
+	names := ""
 	for _, name := range h.Record.Aliases {
 		if r.field == 8 {
 			break
 		}
 		alias := textfold.Words(name)
-		if alias == q {
+		if strings.HasPrefix(alias, q) || titleCredit(alias, artist, q) > 0 {
+			names += " " + alias
+		}
+		if alias == q && h.Entry.Kind != Artist && latin(title) != latin(q) {
+			// Nobody types 紅蓮華 on a Latin keyboard, so reach decides
+			// between it and a cover spelled “Gurenge”. In one script an
+			// alias is often just a variant: “Angel” isn't “Angels”.
+			r.field = 8
+		} else if alias == q {
 			r.field = max(r.field, 7)
 		} else if strings.HasPrefix(alias, q) {
 			r.field = max(r.field, 4)
@@ -249,7 +270,7 @@ func (h Hit) rank(q string) relevance {
 	case Song:
 		r.song = 1
 		if h.Entry.Version != "" {
-			r.edition = editionIntent(q, title, artist, textfold.Words(h.Entry.Version))
+			r.edition = editionIntent(q, title, artist, names, textfold.Words(h.Entry.Version))
 		}
 	}
 	return r
@@ -293,7 +314,7 @@ func Rank(hits []Hit, key string) {
 		own := max(r.weight, reach[h.Entry.MBID])
 		for _, work := range hits {
 			w := scores[work.id()]
-			if w.artist == 0 && work.Entry.Kind != Artist && w.field >= r.field && w.edition >= 0 && w.weight > 2*own && !work.by(h) {
+			if w.artist == 0 && work.Entry.Kind != Artist && min(w.field, 7) >= min(r.field, 7) && w.edition >= 0 && w.weight > 2*own && !work.by(h) {
 				r.artist = 0
 				scores[h.id()] = r
 				break

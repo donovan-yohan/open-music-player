@@ -226,6 +226,26 @@ func TestRankForListeners(t *testing.T) {
 		{"a word in an artist's note", "pop off", []Hit{
 			named(Song, "words", "Off With Pop", "Somebody", 9, "x"), named(Artist, "other", "ALT", "", 3).note("one-off pop collaboration"),
 		}},
+		{"a note that repeats the song's other name", "low tide", []Hit{
+			hit, named(Song, "translated", "שפל", "חוף", 29, "h").alias("Low Tide").note("Low Tide - Hebrew version"),
+		}},
+		{"a note that shares words with an alias", "the sound of tides", []Hit{
+			named(Song, "known", "The Sound of Tides", "The Lanterns", 50, "band"),
+			named(Song, "soundtrack", "忍音", "下村", 5, "s").alias("The Sound of Tides").note("Game, Original Sound Version"),
+		}},
+		{"a title in another script", "hikari no umi", []Hit{
+			named(Song, "original", "光の海", "灯", 20, "j").alias("Hikari no Umi"), named(Song, "guitar", "Hikari no Umi", "Someone", 4, "z"),
+		}},
+		{"an alias that is only a variant", "gull", []Hit{
+			named(Song, "exact", "Gull", "The Lanterns", 125, "band"), named(Song, "plural", "Gulls", "Somebody", 255, "x").alias("Gull"),
+		}},
+		{"without the song's article", "sound of tides", []Hit{
+			named(Song, "exact", "Sound of Tides", "Third", 6, "c"), named(Artist, "duo", "Sound of Tides", "", 3),
+			named(Song, "known", "The Sound of Tides", "Second", 50, "b"), named(Song, "theirs", "Fake", "Sound of Tides", 1, "duo"),
+		}},
+		{"initials", "abcd", []Hit{
+			named(Song, "known", "A.B.C.D.", "Second", 296, "b"), named(Artist, "act", "ABCD", "", 7), named(Song, "cover", "ABCD", "Third", 4, "c"),
+		}},
 		{"punctuation only", "!!!", []Hit{named(Artist, "marks", "!!!", "", 11), named(Song, "words", "Hello", "!!!", 90, "x")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
