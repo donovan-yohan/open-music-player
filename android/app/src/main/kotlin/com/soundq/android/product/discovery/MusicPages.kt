@@ -41,7 +41,6 @@ private const val ARTIST_TYPING_PAUSE_MS = 350L
 
 /** One of an artist's two lists, or a search inside it. Accepted rows survive leaving the page and coming back. */
 internal class MusicList(val kind: DiscoveryResultType, val query: String = "") {
-    val scroll = LazyListState()
     var music by mutableStateOf<MusicResults?>(null)
         private set
     var problem by mutableStateOf<String?>(null)
@@ -73,42 +72,44 @@ internal class MusicList(val kind: DiscoveryResultType, val query: String = "") 
     }
 }
 
-internal class MusicArtist(override val artist: ArtistMbid, val name: String, val note: String) : EntityDestination(DiscoverCopy.ARTIST), ArtistDestination {
+internal class MusicArtist(override val artist: ArtistMbid, val name: String, val note: String, val overview: ListPlace = ListPlace(),
+    val foundList: ListPlace = ListPlace()) : EntityDestination(DiscoverCopy.ARTIST), ArtistDestination {
     val releases = MusicList(DiscoveryResultType.Album)
     val songs = MusicList(DiscoveryResultType.Song)
-    private val overview = LazyListState()
+    override val lists get() = listOf(overview, foundList)
     var editor by mutableStateOf(TextFieldValue())
         private set
     var found by mutableStateOf<Pair<MusicList, MusicList>?>(null)
         private set
-    private val foundScroll = LazyListState()
-    val scroll get() = if (found == null) overview else foundScroll
+    val list get() = if (found == null) overview else foundList
     override val searching get() = found != null
     override fun endSearch() { edit(TextFieldValue()) }
-    fun edit(value: TextFieldValue) {
+    /** [moved] is false when a page comes back with the words it had. */
+    fun edit(value: TextFieldValue, moved: Boolean = true) {
         val before = editor.text.trim()
         editor = value
         val words = value.text.trim()
         if (words == before) return
-        foundScroll.requestScrollToItem(0)
+        if (moved) foundList.top()
         found = if (words.isEmpty() || words.codePointCount(0, words.length) > MusicReads.MAX_QUERY) null
             else MusicList(DiscoveryResultType.Song, words) to MusicList(DiscoveryResultType.Album, words)
     }
 }
-internal class MusicShelf(val owner: MusicArtist, val kind: DiscoveryResultType) : EntityDestination(DiscoverCopy.RELEASES) {
-    val scroll = LazyListState()
+internal class MusicShelf(val owner: MusicArtist, val kind: DiscoveryResultType, val list: ListPlace = ListPlace()) : EntityDestination(DiscoverCopy.RELEASES) {
+    override val lists get() = listOf(list)
     var filter by mutableStateOf(DiscoverCopy.FILTERS.first())
 }
 internal class MusicRelease(group: ReleaseGroupMbid, val title: String, val artist: String, val date: String, val type: ReleaseType?,
-    val covers: List<CaaArtworkRef>, val credits: List<DiscoverArtistCredit>) : EntityDestination(DiscoverCopy.RELEASE) {
+    val covers: List<CaaArtworkRef>, val credits: List<DiscoverArtistCredit>, wanted: ReleaseMbid? = null, val list: ListPlace = ListPlace()) :
+    EntityDestination(DiscoverCopy.RELEASE) {
+    override val lists get() = listOf(list)
     /** The row's ID until the server answers, and then the one it answered with. */
     var group by mutableStateOf(group)
         private set
-    val scroll = LazyListState()
     var page by mutableStateOf<ReleasePage?>(null)
         private set
     /** The edition asked for. Null is the server's default. */
-    var wanted by mutableStateOf<ReleaseMbid?>(null)
+    var wanted by mutableStateOf(wanted)
         private set
     var problem by mutableStateOf<String?>(null)
         private set
@@ -144,9 +145,10 @@ internal fun CatalogEntry.destination(): EntityDestination? = when (kind) {
 }
 
 /** Artist and release pages, kept as one stack so Back returns to the same rows and place. */
-@Composable internal fun MusicPages(model: ProductViewModel, scope: com.soundq.android.data.AccountScope, entry: Any, initial: () -> EntityDestination,
+@Composable internal fun MusicPages(model: ProductViewModel, scope: com.soundq.android.data.AccountScope, entry: MusicPageEntry,
     root: RadarArtworkRoute, onImports: () -> Unit, addToPlaylist: (Track, () -> Boolean) -> Unit, onExit: () -> Unit, older: () -> Unit, origin: () -> Boolean) {
-    val nav = rememberEntityBrowseNavigation(entry, initial) { model.graph.session.previewOwnerCurrent(scope) && origin() }
+    val current by rememberUpdatedState(origin)
+    val nav = remember(entry, scope) { entry.shownBy { model.graph.session.previewOwnerCurrent(scope) && current() }; entry.nav }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val shown = origin()
     DisposableEffect(nav, lifecycle, shown, root) {
@@ -157,7 +159,7 @@ internal fun CatalogEntry.destination(): EntityDestination? = when (kind) {
     }
     val visit = nav.visit
     val destination = nav.destination
-    val actions = rememberMusicSongActions(model, scope, nav to destination, root, shown && visit != null)
+    val actions = rememberMusicSongActions(model, scope, nav to destination, root, shown && visit != null, destination.sheet)
     val host = remember(actions, visit) { MusicRowHost(model.graph.mediaClient, actions, visit, onImports) { visit?.current() == true } }
     val focus = LocalFocusManager.current
     fun back() { focus.clearFocus(); actions.clear(); nav.back(onExit) }
@@ -227,7 +229,8 @@ private fun LazyListScope.problem(list: MusicList, words: String, retry: String)
     SoundQSearchStrip(page.editor, { host.actions.clear(); page.edit(it) }, DiscoverCopy.ARTIST_FIELD, DiscoverCopy.artistField(page.name),
         DiscoverCopy.artistField(page.name), DiscoverCopy.CLEAR_SEARCH, null, { host.actions.clear(); page.edit(TextFieldValue()); focus.clearFocus() },
         clearWhenEmpty = false)
-    val scroll = page.scroll
+    val scroll = page.list.state
+    page.list.Settle(loaded = if (found == null) !page.releases.waiting && !page.songs.waiting else !found.first.waiting && !found.second.waiting)
     LazyColumn(Modifier.fillMaxSize().testTag("music-artist"), state = scroll) {
         if (found == null) {
             val releases = page.releases.music
@@ -290,11 +293,13 @@ private fun filterOf(type: ReleaseType?) = when (type) {
     if (filters.size > 1) SoundQTabs(filters, filters.indexOf(page.filter).coerceAtLeast(0), Modifier.fillMaxWidth(), SoundQTabsTreatment.MainPageCells) {
         page.filter = filters[it]
     }
-    LoadOnApproach(page.scroll, music, visit != null && music?.next != null && !list.waiting && list.problem == null, list::load)
-    LazyColumn(Modifier.fillMaxSize().testTag("music-shelf"), state = page.scroll) {
+    val scroll = page.list.state
+    page.list.Settle(loaded = music != null, more = music?.next != null && list.problem == null)
+    LoadOnApproach(scroll, music, visit != null && music?.next != null && !list.waiting && list.problem == null, list::load)
+    LazyColumn(Modifier.fillMaxSize().testTag("music-shelf"), state = scroll) {
         if (music != null) {
             if (release) releases(music.results.filter { page.filter == DiscoverCopy.FILTERS[0] || filterOf(music.type(it)) == page.filter }, music, artist.name, host, push)
-            else songs(music.results, host, page.scroll)
+            else songs(music.results, host, scroll)
         }
         if (list.waiting) musicSkeletons(if (music == null) 8 else 2, "shelf")
         problem(list, if (release) DiscoverCopy.RELEASES_FAILED else DiscoverCopy.SONGS_FAILED, if (release) DiscoverCopy.RELEASES_RETRY else DiscoverCopy.SONGS_RETRY)
@@ -349,7 +354,9 @@ private fun editionLabels(editions: List<ReleaseEdition>): Map<ReleaseMbid, Pair
     PageBar("", back) {
         if (owned.isNotEmpty()) PlayButton(DiscoverCopy.play(owned.size, playable.size), DiscoverCopy.playSpoken(owned.size, playable.size, page.title), ::play)
     }
-    LazyColumn(Modifier.fillMaxSize().testTag("music-release"), state = page.scroll) {
+    val scroll = page.list.state
+    page.list.Settle(loaded = !page.waiting)
+    LazyColumn(Modifier.fillMaxSize().testTag("music-release"), state = scroll) {
         item("intro") { ReleaseIntro(page, found, tracks, covers, host, openArtist) }
         if (found != null && found.editions.size > 1) item("edition") {
             EditionRow(editionFacts(found.edition)) { if (visit?.current() == true) choosing = true }
@@ -364,7 +371,7 @@ private fun editionLabels(editions: List<ReleaseEdition>): Map<ReleaseMbid, Pair
             else -> items(tracks.size, key = { "track:$it" }) { index ->
                 val (track, song) = tracks[index]
                 if (found!!.edition.discs > 1 && (index == 0 || tracks[index - 1].first.disc != track.disc)) SoundQSectionHeading(DiscoverCopy.disc(track.disc))
-                TrackRow(track, song, host) { page.scroll.shows("track:$index") }
+                TrackRow(track, song, host) { scroll.shows("track:$index") }
             }
         }
     }

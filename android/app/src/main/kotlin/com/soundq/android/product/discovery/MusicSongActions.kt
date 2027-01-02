@@ -45,6 +45,8 @@ internal class SourceRequest(val row: MusicSong, val intent: SourceIntent, val p
     /** An upload that already failed for this song, and what to say on its row. */
     val marked: Pair<ImportSource, String>? = null, val automatic: ImportSource? = null) {
     val song get() = row.facts
+    /** What the sheet has found and what is typed in it. It lasts as long as the sheet is open, whoever draws it. */
+    val search by lazy { SourceSearch(this) }
 }
 
 internal class SongRow(val trackId: TrackId?, val lengthMs: Long?, val adding: SoundQRowImport, val preparing: Boolean, val note: String?,
@@ -58,7 +60,7 @@ internal enum class Audition { Started, NoAudio, Failed, Retired }
  * an Add the server was already asked for.
  */
 internal class MusicSongActions(private val model: ProductViewModel, val scope: AccountScope, private val work: CoroutineScope,
-    private val root: RadarArtworkRoute) {
+    private val root: RadarArtworkRoute, private val sheet: SheetSlot = SheetSlot()) {
     private class Pending(val key: Any) { var job: Job? = null }
     private var preparing by mutableStateOf<Pending?>(null)
     private var failed by mutableStateOf<Map<Any, String>>(emptyMap())
@@ -72,7 +74,7 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
         private set
     var menu by mutableStateOf<Pair<MusicSong, SongPlace>?>(null)
         private set
-    var choosing by mutableStateOf<SourceRequest?>(null)
+    var choosing by sheet::request
         private set
     private val adds get() = model.graph.musicAdds
 
@@ -90,6 +92,8 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
         pause(); menu = null; choosing = null; failed = emptyMap()
         if (active) surface = RadarArtworkRoute(root = root)
     }
+    /** Another screen takes over. An open Choose source belongs to its page, not to this. */
+    fun leave() { pause(); menu = null }
     fun closeMenu() { menu = null }
     fun closeSource(request: SourceRequest) { if (choosing === request) choosing = null }
 
@@ -301,11 +305,11 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
 }
 
 @Composable internal fun rememberMusicSongActions(model: ProductViewModel, scope: AccountScope, owner: Any, root: RadarArtworkRoute,
-    shown: Boolean): MusicSongActions {
+    shown: Boolean, sheet: SheetSlot? = null): MusicSongActions {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val work = rememberCoroutineScope()
     val view = LocalView.current
-    val actions = remember(model, scope, owner, root) { MusicSongActions(model, scope, work, root) }
+    val actions = remember(model, scope, owner, root, sheet) { MusicSongActions(model, scope, work, root, sheet ?: SheetSlot()) }
     actions.keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     DisposableEffect(actions, view) {
         actions.announce = { text -> @Suppress("DEPRECATION") view.announceForAccessibility(text) }
@@ -317,6 +321,6 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
         lifecycle.addObserver(observer); sync()
         onDispose { actions.setActive(false); lifecycle.removeObserver(observer) }
     }
-    DisposableEffect(actions) { onDispose { actions.clear(); actions.setActive(false) } }
+    DisposableEffect(actions) { onDispose { actions.leave() } }
     return actions
 }

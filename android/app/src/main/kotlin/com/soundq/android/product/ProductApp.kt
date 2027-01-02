@@ -130,6 +130,7 @@ import com.soundq.android.product.preferences.*
     val catalogActions=if(destination=="Catalog" && importView==null && auth is AuthState.SignedIn) remember(model,accountVersion){model.catalogActions()} else null
     DisposableEffect(catalogActions){onDispose {catalogActions?.close()}}
     var discoveryVisit by remember {mutableStateOf(0L)}
+    val discoverPlace=rememberSaveable(saver=com.soundq.android.product.discovery.DiscoverPlace.saver(model)) {model.discoverPlace}
     // A panel can open and close before the Discover composition observes it.
     var radarArtworkRoot by remember {mutableStateOf(RadarArtworkRoute())}
     fun retireRadarArtwork() {
@@ -248,6 +249,8 @@ import com.soundq.android.product.preferences.*
     fun openAccount() {openSettings(SettingsRoute.decode(settingsRoutes)+accountEntry(auth))}
     fun navigate(next:String) {
         if(auth !is AuthState.SignedIn&&next !in setOf("Library","Downloads")){openAccount();return}
+        // Tapping Discover while it shows goes to its first page. From anywhere else it is as it was left.
+        if(next=="Discover"&&destination=="Discover"&&importView==null&&settingsRoutes.isEmpty()&&detailsRoute==null)discoverPlace.top()
         recoveryRetirement.retire() // Pagination also retires on navigation to the same destination.
         settingsReturn=null
         acquisitionReturn=emptyList()
@@ -419,7 +422,7 @@ import com.soundq.android.product.preferences.*
                         com.soundq.android.product.discovery.DiscoverScreen(model,discoveryView,discoveryIntake,{openImports()},{openSettings()},{navigate("Acquisition")},
                             onTaste = { openSettings(listOf(SettingsRoute.ListeningImports)) }, radarArtworkRoot=radarArtworkRoot,
                             addToPlaylist=::addOwnedToPlaylist,
-                            radarVisible={destination=="Discover"&&importView==null&&panel==null&&picker==null&&detailsRoute==null&&settingsRoutes.isEmpty()&&!gallery})
+                            radarVisible={destination=="Discover"&&importView==null&&panel==null&&picker==null&&detailsRoute==null&&settingsRoutes.isEmpty()&&!gallery},place=discoverPlace)
                         com.soundq.android.product.imports.SourceImportOptions(model,discoveryIntake)
                     } else if(destination in listOf("Home","History")) Box(Modifier.weight(1f).fillMaxWidth()) {
                         HomeDestinationScreen(model,route,{navigate("Library")},{openSettings()},revealOwner,onHistory={navigate("History")})

@@ -1,5 +1,10 @@
 package com.soundq.android
 
+import android.app.Activity
+import android.app.Application
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.os.Bundle
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
@@ -846,6 +851,154 @@ class DiscoverMusicJourneyTest {
         waitFor(hasContentDescription("In Library: Pop Off Pop Off"), 20)
         waitFor(hasContentDescription("In Library: SWEET SOUR"), 20)
         capture("imports-after-retry")
+    }
+
+    private val wordsField get() = hasContentDescription("Search uploads or paste a link") and hasSetTextAction()
+    private val sixthTrack get() = hasContentDescription("Track 6, Blue Hour", substring = true) and hasClickAction()
+    private fun pages() = server.sent.count { it.path.startsWith("/discover/") }
+    private fun turn(way: Int) {
+        compose.activityRule.scenario.onActivity { it.requestedOrientation = way }
+        val wanted = if (way == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
+        until("the phone is turned") { runCatching { compose.activity.resources.configuration.orientation == wanted }.getOrDefault(false) }
+        compose.waitForIdle()
+        // Android's own turning animation is over when nothing has changed for a moment.
+        InstrumentationRegistry.getInstrumentation().uiAutomation.waitForIdle(500, 10_000)
+    }
+    /** Search, one artist's songs some way down, and an album opened from there, with its sheet open and words typed in it. */
+    private fun goDeep(): Pair<String, String> {
+        search("KiiiKiii")
+        waitFor(named("KiiiKiii, Artist, South Korean girl group"))
+        val lastResult = names("discover-list").last { it.endsWith("2026") || it.contains("KiiiKiii, ") }
+        tap(named("KiiiKiii, Artist, South Korean girl group"))
+        waitFor(named("WhyKiiiKiii, EP, 2026"))
+        find("music-artist", hasText("View all songs") and hasClickAction()).performClick()
+        val far = "Pop Off Pop Off"
+        find("music-shelf", named("More for Pop Off Pop Off, KiiiKiii")).performClick()
+        tapText("Open album")
+        waitFor(popOffTrack)
+        chooseAgain()
+        compose.onNode(wordsField).performTextReplacement("pop off live stage")
+        until("the typed words are searched") { server.uploadReads().lastOrNull()?.query?.get("q") == "pop off live stage" }
+        waitFor(upload(server.uploads().getJSONObject(0)))
+        return lastResult to far
+    }
+    private fun sheetStands() {
+        waitFor(sheet, 20)
+        compose.onNode(wordsField).assertTextContains("pop off live stage")
+        waitFor(upload(server.uploads().getJSONObject(0)))
+    }
+    private fun backOut(far: String) {
+        compose.onNodeWithContentDescription("Close").performClick()
+        until("the sheet closes") { !shown(sheet) }
+        waitFor(popOffTrack)
+        compose.onNodeWithContentDescription("Back").performClick()
+        // Further down this artist's songs, where the album was opened.
+        waitFor(hasTestTag("music-shelf"))
+        waitFor(hasContentDescription("$far, ", substring = true) and hasClickAction() and hasAnyAncestor(hasTestTag("music-shelf")))
+    }
+
+    /** Turning the phone, another tab and Imports are not a reason to lose the page, the place on it or what was typed. */
+    @Test fun aTurnedPhoneAndOtherTabsKeepEverythingWhereItWas() {
+        val (_, far) = goDeep()
+        val read = pages(); val searched = server.uploadReads().size
+        turn(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)
+        sheetStands()
+        capture("turned-sheet")
+        turn(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+        sheetStands()
+        assertEquals("Nothing is asked for again", read to searched, pages() to server.uploadReads().size)
+
+        // Turned while the server has the pick and has not answered. The sheet says nothing until it does.
+        val path = "/catalog/recordings/$POP_OFF/add"
+        val answer = CountDownLatch(1).also { server.held[path] = it }
+        server.finishImports = false
+        tap(upload(server.uploads().getJSONObject(0)))
+        compose.onNodeWithContentDescription("Use this source, adds to Library").performClick()
+        until("the pick is sent") { server.adds().size == 1 }
+        turn(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)
+        sheetStands()
+        assertFalse(shown(hasContentDescription("Use this source, adds to Library") and isEnabled()))
+        turn(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+        sheetStands()
+        server.held.remove(path); answer.countDown()
+        until("the answer closes the sheet") { !shown(sheet) }
+        assertEquals("It is asked once", 1, server.adds().size)
+        waitFor(hasContentDescription("Adding to Library: Pop Off Pop Off", substring = true))
+
+        compose.onNodeWithTag("music-release").performScrollToNode(sixthTrack)
+        turn(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)
+        waitFor(hasText("WhyKiiiKiii") and isHeading() or sixthTrack)
+        compose.onNodeWithTag("music-release").performScrollToNode(sixthTrack)
+        val low = compose.onNode(sixthTrack).getUnclippedBoundsInRoot()
+        for (elsewhere in listOf("Library", "Home")) {
+            tab(elsewhere); tab("Discover")
+            waitFor(sixthTrack)
+            assertEquals("The same place on the same page", low, compose.onNode(sixthTrack).getUnclippedBoundsInRoot())
+        }
+        capture("turned-album")
+        turn(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+        waitFor(sixthTrack)
+        assertEquals(read, pages())
+
+        // Back goes where it always did, to the same rows at the same place.
+        compose.onNodeWithContentDescription("Back").performClick()
+        waitFor(hasContentDescription("$far, ", substring = true) and hasClickAction() and hasAnyAncestor(hasTestTag("music-shelf")))
+        compose.onNodeWithContentDescription("Back").performClick()
+        waitFor(hasContentDescription("Search KiiiKiii’s music") and hasSetTextAction())
+        compose.onNodeWithContentDescription("Back").performClick()
+        waitFor(hasContentDescription("Search music") and hasSetTextAction())
+        field("Search music").assertTextContains("KiiiKiii")
+        tapText("Songs")
+        until("the tab is open") { shown(hasText("Songs") and isSelectable() and isSelected()) }
+        tab("Library"); tab("Discover")
+        compose.onNode(hasText("Songs") and isSelectable()).assertIsSelected()
+        field("Search music").assertTextContains("KiiiKiii")
+
+        // Another account starts at the beginning.
+        tapText("All")
+        tap(named("KiiiKiii, Artist, South Korean girl group"))
+        waitFor(hasContentDescription("Search KiiiKiii’s music") and hasSetTextAction())
+        val vm = model
+        compose.runOnIdle { vm.logout() }
+        until("signed out") { app.graph.session.capture() == null }
+        tab("Library")
+        compose.signInThroughSettings("discover-other@example.test", "fixture-only-password") { app.graph.session.capture() != null }
+        tab("Discover")
+        waitFor(hasContentDescription("Search music") and hasSetTextAction())
+        assertFalse(shown(hasText("KiiiKiii")))
+    }
+
+    /** Android closes an app it needs the memory of. Only what it saved comes back: no view model, no pages and no results. */
+    @Test fun anAppTheSystemClosedComesBackToTheSamePlace() {
+        val (_, far) = goDeep()
+        val read = pages()
+        val gone = object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
+            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityResumed(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
+            override fun onActivityPostSaveInstanceState(activity: Activity, state: Bundle) {
+                (activity as MainActivity).viewModelStore.clear()
+                app.graph.discovery.retire()
+                app.graph.musicAdds.retire()
+            }
+        }
+        app.registerActivityLifecycleCallbacks(gone)
+        try { compose.activityRule.scenario.recreate() } finally { app.unregisterActivityLifecycleCallbacks(gone) }
+        sheetStands()
+        capture("restored-sheet")
+        until("the album is read again") { server.sent.drop(0).count { it.path == "/discover/releases/$WHY_KIIIKIII" } == 2 }
+        backOut(far)
+        capture("restored-shelf")
+        compose.onNodeWithContentDescription("Back").performClick()
+        waitFor(hasContentDescription("Search KiiiKiii’s music") and hasSetTextAction())
+        compose.onNodeWithContentDescription("Back").performClick()
+        waitFor(named("KiiiKiii, Artist, South Korean girl group"))
+        field("Search music").assertTextContains("KiiiKiii")
+        assertTrue(pages() > read)
     }
 
     /** A matched upload without audio is marked, and a different one plays without another tap on the song. */

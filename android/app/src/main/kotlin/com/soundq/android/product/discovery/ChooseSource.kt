@@ -6,7 +6,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
@@ -26,29 +25,37 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.soundq.android.data.SafeFailure
+import com.soundq.android.data.TrackId
 import com.soundq.android.data.discovery.*
 import com.soundq.android.data.imports.ImportSource
 import com.soundq.android.playback.PlaybackSource
 import com.soundq.android.product.ProductViewModel
 import com.soundq.designsystem.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private const val TYPING_PAUSE_MS = 500L
 private const val MAX_WORDS = 300
 
-private enum class LinkProblem { Unsupported, Protected, Empty, Failed }
+internal enum class LinkProblem { Unsupported, Protected, Empty, Failed }
 /** One question to the providers: words or a link, and only one provider when it is asked again after failing. */
-private class UploadSearch(val text: String?, val provider: SourceProvider? = null, val typed: Boolean = false)
+internal class UploadSearch(val text: String?, val provider: SourceProvider? = null, val typed: Boolean = false)
 
 /** What came of using [upload], on its row. [bad] when it did not work. */
-private class Answer(val upload: Upload, val note: String, val bad: Boolean = true)
+internal class Answer(val upload: Upload, val note: String, val bad: Boolean = true)
 
 private fun isLink(text: String) = text.trim().let { it.startsWith("https://", true) || it.startsWith("http://", true) }
 
+/** An upload on its way to the Library, until the server has answered. [copy] is what this account had of the song. */
+internal class SentPick(val upload: Upload, val copy: TrackId?, val answer: Deferred<AddOutcome>)
+
 /** What the sheet has found so far. Rows keep their order; a provider asked again adds its rows at the end. */
-private class SourceSearch(request: SourceRequest) {
+internal class SourceSearch(request: SourceRequest) {
+    var sent by mutableStateOf<SentPick?>(null)
+    var list = ListPlace()
+        private set
     var editor by mutableStateOf(TextFieldValue(request.first?.query?.ifBlank { null } ?: listOf(request.song.artist, request.song.title)
         .filter(String::isNotBlank).joinToString(" ")))
     var edited = false
@@ -63,6 +70,12 @@ private class SourceSearch(request: SourceRequest) {
     var refused by mutableStateOf<Answer?>(null)
     var last: UploadSearch = UploadSearch(null)
 
+    /** After a restart only the words are left, and they are looked for again. */
+    fun resume(words: String?, link: Boolean, from: SourceProvider?, place: ListPlace) {
+        if (link) paste()
+        if (words != null && words != editor.text) { edited = true; editor = TextFieldValue(words); ask(words.trim(), typed = false) }
+        filter = from; list = place
+    }
     fun edit(value: TextFieldValue) {
         val changed = value.text != editor.text
         editor = if (value.text.length <= MAX_WORDS) value else return
@@ -115,7 +128,7 @@ private fun Upload.facts(): UploadFacts {
     val actions = page.actions
     val scope = actions.scope
     val song = request.song
-    val state = remember(request) { SourceSearch(request) }
+    val state = request.search
     val visit = catalogVisit(request) { actions.choosing === request && model.graph.session.previewOwnerCurrent(scope) }
     val host = remember(page, visit) { MusicRowHost(page.client, actions, visit, page.onImports) { visit?.current() == true } }
     val playback by model.playback.collectAsStateWithLifecycle()
@@ -124,7 +137,8 @@ private fun Upload.facts(): UploadFacts {
     val focus = LocalFocusManager.current
     val field = remember { FocusRequester() }
     var hearing by remember(request) { mutableStateOf<Upload?>(null) }
-    var using by remember(request) { mutableStateOf(false) }
+    var starting by remember(request) { mutableStateOf(false) }
+    val using = starting || state.sent != null
     val large = LocalDensity.current.fontScale >= 1.3f
     fun close() { visit?.retire(); actions.closeSource(request) }
 
@@ -170,39 +184,48 @@ private fun Upload.facts(): UploadFacts {
     fun use() {
         val upload = state.selected ?: return
         if (visit?.current() != true || using) return
-        using = true
         hearing = null
         state.refused = null
+        if (request.intent == SourceIntent.Add) {
+            // What this account has now, not when the sheet opened: a download may have finished behind it.
+            val copy = actions.track(request.row)
+            state.sent = SentPick(upload, copy, model.graph.musicAdds.add(scope, song, upload, copy))
+            return
+        }
+        starting = true
         work.launch {
             try {
-                if (request.intent == SourceIntent.Play) {
-                    when (actions.hear(song, upload) { visit.current() && using }) {
-                        // Playing is not saving. Add later uses this upload without asking.
-                        Audition.Started -> { actions.keep(request, upload); close() }
-                        Audition.Retired -> Unit
-                        else -> refuse(upload, DiscoverCopy.COULD_NOT_PLAY)
-                    }
-                } else {
-                    // What this account has now, not when the sheet opened: a download may have finished behind it.
-                    val copy = actions.track(request.row)
-                    when (val outcome = model.graph.musicAdds.add(scope, song, upload, copy).await()) {
-                        AddOutcome.Accepted -> { actions.announce(DiscoverCopy.adding(song.title)); close() }
-                        // A newer pick or another account has taken over, and this sheet with it.
-                        AddOutcome.Ignored -> Unit
-                        // The sheet stays, so another upload can be chosen.
-                        AddOutcome.AlreadyYours -> refuse(upload, DiscoverCopy.ALREADY_YOURS, bad = false)
-                        is AddOutcome.AlreadySaved -> refuse(upload, DiscoverCopy.alreadySaved(outcome.title))
-                        else -> refuse(upload, if (copy != null) DiscoverCopy.couldNotReplace(song.title) else DiscoverCopy.COULD_NOT_ADD)
-                    }
+                when (actions.hear(song, upload) { visit.current() && starting }) {
+                    // Playing is not saving. Add later uses this upload without asking.
+                    Audition.Started -> { actions.keep(request, upload); close() }
+                    Audition.Retired -> Unit
+                    else -> refuse(upload, DiscoverCopy.COULD_NOT_PLAY)
                 }
-            } finally { using = false }
+            } finally { starting = false }
+        }
+    }
+    // The request is the account's, so its answer finds the sheet even if the phone was turned meanwhile.
+    val sent = state.sent
+    LaunchedEffect(visit, sent) {
+        if (visit == null || sent == null) return@LaunchedEffect
+        val outcome = sent.answer.await()
+        state.sent = null
+        when (outcome) {
+            AddOutcome.Accepted -> { actions.announce(DiscoverCopy.adding(song.title)); close() }
+            // A newer pick or another account has taken over, and this sheet with it.
+            AddOutcome.Ignored -> Unit
+            // The sheet stays, so another upload can be chosen.
+            AddOutcome.AlreadyYours -> refuse(sent.upload, DiscoverCopy.ALREADY_YOURS, bad = false)
+            is AddOutcome.AlreadySaved -> refuse(sent.upload, DiscoverCopy.alreadySaved(outcome.title))
+            else -> refuse(sent.upload, if (sent.copy != null) DiscoverCopy.couldNotReplace(song.title) else DiscoverCopy.COULD_NOT_ADD)
         }
     }
 
     val found = state.page
     val rows = found?.uploads.orEmpty().filter { state.filter == null || it.provider == state.filter }
     val selected = state.selected?.takeIf { chosen -> rows.any { it === chosen } }
-    val list = rememberLazyListState()
+    val list = state.list.state
+    state.list.Settle(loaded = state.pending?.let { it.provider != null } ?: true)
     @Composable fun Top() {
         PinnedSong(song, host, length = true)
         SoundQSearchStrip(state.editor, state::edit, if (state.linking) DiscoverCopy.LINK_FIELD else DiscoverCopy.SOURCE_FIELD,

@@ -95,6 +95,7 @@ class ProductViewModel internal constructor(app:Application,
         viewModelScope.launch(Dispatchers.IO) {graph.queueSettings.setKeepQueued(capture,value,valid)}
     }
     fun reloadQueueSettings(valid:()->Boolean) {viewModelScope.launch(Dispatchers.IO) {if(valid())graph.queueSettings.load()}}
+    internal val discoverPlace=com.soundq.android.product.discovery.DiscoverPlace()
     val home=graph.home
     fun acquire(work:(() -> Unit)?) {graph.acquisition.schedule(viewModelScope,work)}
     val imports=graph.imports.state

@@ -8,7 +8,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -44,12 +43,11 @@ private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else format
 internal const val CATALOG_TYPING_PAUSE_MS = 50L
 internal const val NEWER_TYPING_PAUSE_MS = 1_000L
 
-/** [older] is what an older server opens instead, when it turns out to have no music pages. */
-private class MusicPageEntry(val current:()->Boolean,val older:()->Unit,val open:()->EntityDestination)
-
 @Composable internal fun DiscoverScreen(model:ProductViewModel,view:DiscoveryView?,intake:com.soundq.android.data.imports.ImportView?,onImports:()->Unit,onAccount:()->Unit,onAcquisition:()->Unit,onTaste:()->Unit,radarArtworkRoot:RadarArtworkRoute,radarVisible:()->Boolean,
-    addToPlaylist:(com.soundq.android.data.Track,()->Boolean)->Unit={_,_->}) {
+    place:DiscoverPlace=remember {DiscoverPlace()},addToPlaylist:(com.soundq.android.data.Track,()->Boolean)->Unit={_,_->}) {
     val repository=model.graph.discovery
+    remember(place,view) {view?.let {place.enter(model,it)}}
+    DisposableEffect(place,view) {onDispose {place.rest()}}
     DisposableEffect(view,intake){onDispose {view?.let(repository::close);intake?.let(model.graph.imports::close)}}
     val state by repository.state.collectAsStateWithLifecycle()
     val radar by repository.radar.collectAsStateWithLifecycle()
@@ -62,10 +60,10 @@ private class MusicPageEntry(val current:()->Boolean,val older:()->Unit,val open
     val queryFocus=remember {FocusRequester()}
     var options by remember(view) {mutableStateOf(false)}
     var queryFocused by remember(view) {mutableStateOf(false)}
-    var radarCollection by rememberSaveable(view) {mutableStateOf(false)}
+    var radarCollection by place::newReleases
     val advertised by model.graph.api.podcastsConfigured.collectAsStateWithLifecycle()
     var podcastEnabled by remember(view, advertised) { mutableStateOf(advertised) }
-    var podcastsOnly by remember(view) { mutableStateOf(false) }
+    var podcastsOnly by place::podcastsOnly
     var keyboardWasVisible by remember(view) {mutableStateOf(false)}
     val keyboardVisible=WindowInsets.ime.getBottom(LocalDensity.current)>0
     LaunchedEffect(view,keyboardVisible,queryFocused) {
@@ -78,14 +76,15 @@ private class MusicPageEntry(val current:()->Boolean,val older:()->Unit,val open
     var selection by remember(view) { mutableStateOf<CatalogSelection?>(null) }
     val indexRows = if (view != null) rememberCatalogRows(model, view.scope) else null
     // Keep the same accepted query and native list state while details are open.
-    val scrolls=remember(view) {mutableMapOf<Pair<Any?,DiscoveryResultType>,LazyListState>()}
     val pageIdentity=state.results?.identity
-    val searchScroll=remember(view,pageIdentity,state.resultType) {scrolls.getOrPut(pageIdentity to state.resultType){LazyListState()}}
+    val searchList=remember(view,pageIdentity,state.resultType) {place.results(pageIdentity,state.resultType)}
+    val searchScroll=searchList.state
     // Artist and release pages over the same accepted search.
-    var musicPage by remember(view) {mutableStateOf<MusicPageEntry?>(null)}
-    val radarScroll=remember(view,radar.page) {LazyListState()}
-    val fullRadarScroll=remember(view,radar.page) {radarFullListState()}
-    val podcastScroll = remember(view, state.draft) { LazyListState() }
+    var musicPage by place::entry
+    val landingList=remember(view,radar.page) {place.list("landing" to radar.page)}
+    val radarScroll=landingList.state
+    val fullRadarScroll=remember(view,radar.page) {place.list("new" to radar.page,::radarFullListState)}.state
+    val podcastScroll=remember(view,state.draft) {place.list("podcasts" to state.draft)}.state
     val scroll=if(podcastsOnly)podcastScroll else if(showRadarCollection)fullRadarScroll else if(state.draft.text.isBlank())radarScroll else searchScroll
     // A normal route visit, not query edits or playback ticks, asks the server's daily policy.
     // The observer retires synchronously through STOP/RESUME even without recomposition.
@@ -93,7 +92,7 @@ private class MusicPageEntry(val current:()->Boolean,val older:()->Unit,val open
     val radarShown=radarVisible()
     val rows=rememberDiscoveryRowActions(model,view,radarArtworkRoot,radarShown&&catalogDetails==null&&musicPage==null)
     rows.notesOnRows=state.musicFirst
-    val songs=if(view!=null)rememberMusicSongActions(model,view.scope,view,radarArtworkRoot,radarShown&&catalogDetails==null&&musicPage==null&&selection==null) else null
+    val songs=if(view!=null)rememberMusicSongActions(model,view.scope,view,radarArtworkRoot,radarShown&&catalogDetails==null&&musicPage==null&&selection==null,place.sheet) else null
     songs?.olderState={target->(target.key as? RadarSong)?.let {rows.importing(it,rowImport(importRows[recordingImportRow(it.recording)],importJobs))} ?: SoundQRowImport.Idle}
     /** Everything a tap may have left pending belongs to the page being left. */
     fun renewRows() {rows.renew();songs?.clear()}
@@ -176,6 +175,8 @@ private class MusicPageEntry(val current:()->Boolean,val older:()->Unit,val open
     }
     val arrived=state.music?.let {it.newerFrom?.let {from->it.results.size-from}} ?: 0
     LaunchedEffect(songs,pageIdentity,state.newer) {if(state.newer==NewerMusic.Found&&arrived>0)songs?.announce?.invoke(DiscoverCopy.arrived(arrived))}
+    LaunchedEffect(view) {if(view!=null&&place.takeUploads())model.catalogSearch(repository.openUploads(view))}
+    searchList.Settle(loaded=state.music!=null||state.results!=null,more=state.music?.next!=null||state.searchActive)
     val editingSearch = queryFocused && keyboardVisible && !showRadarCollection
     val personal = if (view != null && radarShown && radarActive &&
         !showRadarCollection && !podcastsOnly && catalogDetails == null && entityDetails == null) {
@@ -183,11 +184,15 @@ private class MusicPageEntry(val current:()->Boolean,val older:()->Unit,val open
             radarVisible() && !radarCollection && !podcastsOnly && entityDetails == null && catalogDetails == null
         }
     } else null
+    // The shelves are read again on every visit.
+    if(state.draft.text.isBlank())landingList.Settle(loaded=(personal==null||personal.result!=null||personal.failed)&&radar.phase!=RadarPhase.Loading)
     val page = musicPage
     if (view != null && page != null) {
-        LaunchedEffect(page, state.draft, radar.releases) { if (!page.current() && musicPage === page) musicPage = null }
-        MusicPages(model, view.scope, page, page.open, radarArtworkRoot, onImports, addToPlaylist, { if (musicPage === page) musicPage = null },
-            older = { if (musicPage === page) { musicPage = null; repository.missingMusic(view); page.older() } }) { musicPage === page && page.current() && radarVisible() }
+        LaunchedEffect(page, state.draft) { if (page.draft !== repository.state.value.draft && musicPage === page) musicPage = null }
+        MusicPages(model, view.scope, page, radarArtworkRoot, onImports, addToPlaylist, { if (musicPage === page) musicPage = null },
+            older = { if (musicPage === page) { musicPage = null; repository.missingMusic(view); page.older() } }) {
+                musicPage === page && page.draft === repository.state.value.draft && repository.current(view) && radarVisible()
+            }
         return
     }
     val picked = selection
@@ -245,7 +250,7 @@ private class MusicPageEntry(val current:()->Boolean,val older:()->Unit,val open
                 val older = { selection = CatalogSelection(entry, page.offersEnabled, check) }
                 // New releases lead straight to the release. Search results here come from a server without its page.
                 if (state.draft.text.isBlank() && entry.kind != DiscoveryResultType.Song && repository.musicAvailable)
-                    musicPage = MusicPageEntry(check, older) { requireNotNull(entry.destination()) }
+                    musicPage = MusicPageEntry(repository.state.value.draft, listOf(requireNotNull(entry.destination())), older)
                 else older()
             }
         }
@@ -375,7 +380,7 @@ private class MusicPageEntry(val current:()->Boolean,val older:()->Unit,val open
                 val check = repository.indexedGuard(view, row)
                 if (check() && radarVisible()) {
                     renewRows(); focus.clearFocus()
-                    musicPage = MusicPageEntry(check, {}) { requireNotNull(row.destination()) }
+                    musicPage = MusicPageEntry(repository.state.value.draft, listOf(requireNotNull(row.destination())))
                 }
             }, ::openUploads, if (podcastEnabled) ({ filterPodcasts(true) }) else null, { search() }, moreMusic,
                 { model.catalogSearch(repository.newerMusic(view, repository.state.value, asked = true)) }), { row ->
@@ -606,7 +611,7 @@ private class MusicPageEntry(val current:()->Boolean,val older:()->Unit,val open
             val route = view ?: return
             val open = { older.catalogTarget?.let { catalogDetails = DiscoveryDetails(route.scope, older, it) { repository.current(route) } }; Unit }
             renewRows(); focus.clearFocus()
-            if (repository.musicAvailable) musicPage = MusicPageEntry({ repository.current(route) }, open, page) else open()
+            if (repository.musicAvailable) musicPage = MusicPageEntry(repository.state.value.draft, listOf(page()), open) else open()
         }
         MusicSongSheets(model, musicHost, { group, song ->
             openPage(DiscoveryEntity(DiscoveryResultType.Album, group.value, song.album.ifBlank { song.title }, "", song.artist)) {

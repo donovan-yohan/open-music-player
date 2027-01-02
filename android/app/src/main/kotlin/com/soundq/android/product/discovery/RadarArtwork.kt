@@ -158,7 +158,7 @@ internal class RadarArtworkPool(
 internal val radarArtworkPool=RadarArtworkPool()
 
 @OptIn(ExperimentalFoundationApi::class)
-internal fun radarFullListState()=LazyListState(cacheWindow=LazyLayoutCacheWindow(aheadFraction=1f,behindFraction=0f))
+internal fun radarFullListState(index:Int=0,offset:Int=0)=LazyListState(LazyLayoutCacheWindow(aheadFraction=1f,behindFraction=0f),index,offset)
 
 /** An artwork route capture cannot regain authority when the same layout or root becomes visible again. */
 internal class RadarArtworkRoute(private val layout:RadarArtworkRoute?=null,private val root:RadarArtworkRoute?=null) {
