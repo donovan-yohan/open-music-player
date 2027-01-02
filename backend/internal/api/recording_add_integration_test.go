@@ -96,6 +96,7 @@ func newAddFixture(t *testing.T) *addFixture {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", f.dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	f.db.SetMaxOpenConns(12) // let concurrent requests really overlap
 	f.forgetRedis()
 	music := musicbrainz.NewClientWithTransport(nil, addTransport(func(r *http.Request) (*http.Response, error) {
 		name := map[string]string{"/ws/2/recording/" + popOff: "recording-pop-off-pop-off.json", "/ws/2/release/" + digitalIssue: "release-whykiiikiii.json"}[r.URL.Path]
@@ -360,6 +361,9 @@ func TestAddRecordingKeepsCatalogFacts(t *testing.T) {
 	}
 	wantFields(t, f.song(f.account), savedPopOff)
 	wantFields(t, f.song(f.account), map[string]any{"cover_art_url": editionCover})
+	if owned, err := f.repo.Owned(t.Context(), f.account, []string{popOff, wrong.String()}); err != nil || len(owned) != 1 || owned[popOff] != track {
+		t.Fatalf("owned = %v %v, want only the song the listener named", owned, err)
+	}
 
 	// "Reset to original" returns to the song, not to the upload's title.
 	edit := func(body string) map[string]any {
@@ -376,8 +380,47 @@ func TestAddRecordingKeepsCatalogFacts(t *testing.T) {
 	}
 	wantFields(t, edit(`{"title":"My Title","artist":null,"album":null}`), map[string]any{"has_metadata_override": true, "title": "My Title", "artist": nil})
 	wantFields(t, f.song(f.account), map[string]any{"title": "My Title", "artist": "KiiiKiii", "album": "WhyKiiiKiii", "has_metadata_override": true, "track_number": 3})
+	wantFields(t, edit(`{"title":null,"artist":"My Artist","album":null}`), map[string]any{"has_metadata_override": true, "title": nil, "artist": "My Artist"})
+	wantFields(t, f.song(f.account), map[string]any{"title": "Pop Off Pop Off", "artist": "My Artist", "album": "WhyKiiiKiii"})
 	wantFields(t, edit(`{"title":null,"artist":null,"album":null}`), map[string]any{"has_metadata_override": false, "title": nil})
 	wantFields(t, f.song(f.account), savedPopOff)
+}
+
+// Requests that pass the first check together must still share one job.
+func TestConcurrentAddsShareOneJob(t *testing.T) {
+	f := newAddFixture(t)
+	f.db.SetMaxIdleConns(12)
+	for round := range 8 {
+		mbid := uuid.NewString()
+		start, jobs := make(chan struct{}), make([]string, 8)
+		var ready, done sync.WaitGroup
+		for i := range jobs {
+			ready.Add(1)
+			done.Go(func() {
+				candidate, err := chosenUpload("https://www.youtube.com/watch?v=PickedByMe1")
+				candidate.Recording = &download.Recording{MBID: mbid, Title: "Song", Chosen: download.ChosenListener}
+				candidate.Title = "Song"
+				ready.Done()
+				<-start
+				if err == nil {
+					var state db.RecordingDownload
+					if state, err = f.add.Downloads.CreateRecordingDownload(t.Context(), f.account, candidate, "test"); err == nil {
+						jobs[i] = state.Download.Job.ID
+					}
+				}
+				if err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		ready.Wait()
+		close(start)
+		done.Wait()
+		var rows int
+		if err := f.db.QueryRow(`SELECT count(*) FROM download_jobs WHERE recording->>'mbid' = $1`, mbid).Scan(&rows); err != nil || rows != 1 {
+			t.Fatalf("round %d: %d jobs for one request (%v): %v", round, rows, err, jobs)
+		}
+	}
 }
 
 // radioIdentity is the recording radio takes an owned track to be.
@@ -412,7 +455,8 @@ func (f *addFixture) radioIdentity(user uuid.UUID, track int64) string {
 // A pick is the listener's own statement. It names nothing for anyone else.
 func TestChosenSourceStaysWithItsAccount(t *testing.T) {
 	f := newAddFixture(t)
-	first, second, third := f.upload("PickedByA11", 147, nil), f.upload("PickedByB11", 200, nil), f.upload("PickedByA22", 120, nil)
+	// The first is exactly as long as the song: length alone must not prove a pick.
+	first, second, third := f.upload("PickedByA11", 141.3, map[string]any{"artist": nil, "uploader": nil}), f.upload("PickedByB11", 200, nil), f.upload("PickedByA22", 120, nil)
 	f.run()
 	pick := func(user uuid.UUID, link string) int64 {
 		t.Helper()
@@ -435,7 +479,7 @@ func TestChosenSourceStaysWithItsAccount(t *testing.T) {
 	}
 	theirs := f.song(f.other)
 	wantFields(t, theirs, map[string]any{
-		"title": "[4K] FANCAM 260815 random channel reupload", "artist": "Wrong Artist", "mb_verified": false, "has_metadata_override": false,
+		"title": "[4K] FANCAM 260815 random channel reupload", "artist": nil, "album": nil, "mb_verified": false, "has_metadata_override": false,
 		"artwork_kind": "provider_thumbnail", "recording_mbid": nil, "mb_recording_id": nil, "track_number": nil,
 	})
 	wantFields(t, f.song(f.account), savedPopOff)
