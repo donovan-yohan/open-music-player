@@ -193,7 +193,7 @@ paths:
                       - type: object
                         required: [trackCount, coverArtUrl]
                         properties:
-                          trackCount: { type: integer, minimum: 0, description: 'Rows in tracks, including hidden and data tracks.' }
+                          trackCount: { type: integer, minimum: 0, description: 'Audio tracks on all discs, without hidden or data tracks.' }
                           coverArtUrl: { type: string, format: uri }
                   editions: { type: array, maxItems: 25, items: { $ref: '#/components/schemas/ReleaseEdition' } }
                   editionsTruncated: { type: boolean, description: The group has more editions than are listed. }

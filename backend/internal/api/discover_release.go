@@ -39,7 +39,7 @@ type releaseEdition struct {
 
 type openEdition struct {
 	releaseEdition
-	TrackCount  int    `json:"trackCount"` // of the rows in tracks
+	TrackCount  int    `json:"trackCount"` // songs, counted as the edition list counts them
 	CoverArtURL string `json:"coverArtUrl"`
 }
 
@@ -113,7 +113,7 @@ func (h *CatalogHandlers) discoverRelease(_ http.ResponseWriter, r *http.Request
 	page := releasePage{
 		ReleaseGroupMBID: group.String(), Title: cmp.Or(about.Title, open.Title), Artist: about.Artist, ArtistCredits: about.ArtistCredits,
 		ReleaseType: about.ReleaseType, ReleaseDate: cmp.Or(about.FirstReleaseDate, open.Date),
-		Edition:           openEdition{releaseEdition: newReleaseEdition(open.DiscoverEdition), TrackCount: open.TrackCount, CoverArtURL: open.CoverArtURL},
+		Edition:           openEdition{releaseEdition: newReleaseEdition(open.DiscoverEdition), CoverArtURL: open.CoverArtURL},
 		Editions:          make([]releaseEdition, len(listed.Results)),
 		EditionsTruncated: truncated,
 		Tracks:            make([]releaseTrack, len(open.Tracks)),
@@ -128,6 +128,9 @@ func (h *CatalogHandlers) discoverRelease(_ http.ResponseWriter, r *http.Request
 	for i, t := range open.Tracks {
 		page.Tracks[i] = releaseTrack{Disc: t.DiscPosition, Position: t.TrackPosition, Number: t.Number, Kind: t.Kind, Title: t.Title,
 			Artist: t.Artist, RecordingMBID: t.RecordingMBID, DurationMS: t.Duration}
+		if t.Kind == "track" { // a pregap or data track isn't in the printed count
+			page.Edition.TrackCount++
+		}
 		if t.RecordingMBID != "" {
 			recordings = append(recordings, t.RecordingMBID)
 		}

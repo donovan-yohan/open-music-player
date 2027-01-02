@@ -85,7 +85,7 @@ func TestDiscoverReleasePage(t *testing.T) {
 	w := f.send(f.account, "discover/releases/"+group, nil)
 	edition0 := `{"releaseMbid":"` + original.ReleaseMBID + `","date":"2026-08-10","country":"XW","formats":["Digital Media"],"disambiguation":"","discCount":1`
 	want := `{"releaseGroupMbid":"` + group + `","title":"Harbour","artist":"Act","artistCredits":[{"mbid":"` + artist + `","name":"Act"}],"releaseType":"EP","releaseDate":"2026-08-10",` +
-		`"edition":` + edition0 + `,"trackCount":4,"coverArtUrl":"https://fixture.invalid/front"},"editions":[{"releaseMbid":"` + later.ReleaseMBID + `","date":"2026-09-22","country":"KR","formats":["CD"],"disambiguation":"","discCount":1,"trackCount":8},` +
+		`"edition":` + edition0 + `,"trackCount":2,"coverArtUrl":"https://fixture.invalid/front"},"editions":[{"releaseMbid":"` + later.ReleaseMBID + `","date":"2026-09-22","country":"KR","formats":["CD"],"disambiguation":"","discCount":1,"trackCount":8},` +
 		edition0 + `},{"releaseMbid":"` + busy.ReleaseMBID + `","date":"2027-01-01","country":"JP","formats":[],"disambiguation":"","discCount":1}],"editionsTruncated":false,"tracks":[` +
 		`{"disc":1,"position":0,"number":"A","kind":"pregap","title":"Hidden","artist":"Act","recordingMbid":"` + second.MBID + `","durationMs":141285},` +
 		`{"disc":1,"position":1,"number":"A","kind":"track","title":"Low Tide","artist":"Act","recordingMbid":"` + first.MBID + `","durationMs":141285,"trackId":` + jsonNumber(mine) + `},` +
