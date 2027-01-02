@@ -27,7 +27,7 @@ internal class MusicSong(val key: Any, val facts: SongFacts, val trackId: TrackI
     val spoken get() = spoken(facts.title, facts.artist, facts.version)
 }
 
-internal fun CatalogEntry.song(): MusicSong {
+internal fun CatalogEntry.song(cover: ReleaseGroupMbid? = this.cover): MusicSong {
     val covers = listOfNotNull(cover?.let { CaaArtworkRef.Group(it) })
     val artists = artists.map { DiscoverArtistCredit(it, artist) }
     return MusicSong(this, SongFacts(recording, title, artist, album, version, durationMs?.takeIf { it > 0 }, covers, indexRef), trackId, this, artists, group)

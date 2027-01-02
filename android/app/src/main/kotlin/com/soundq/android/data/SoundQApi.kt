@@ -67,6 +67,8 @@ class SoundQApi internal constructor(
     val intakeReceipts: com.soundq.android.data.acquisition.IntakeReceipts,
     private val libraryOwnershipReadback: (AccountScope) -> Unit,
     private val originalImports: () -> OriginalImportRepository?,
+    /** A whole read of the Library did not hold this track. */
+    private val libraryAbsence: (AccountScope, TrackId) -> Unit = { _, _ -> },
 ) {
     constructor(session: AccountSession, client: OkHttpClient = OkHttpClient(),
         intakeReceipts: com.soundq.android.data.acquisition.IntakeReceipts = com.soundq.android.data.acquisition.IntakeReceipts(),
@@ -669,23 +671,33 @@ class SoundQApi internal constructor(
         com.soundq.android.data.catalog.CatalogMembershipJson.ack(body,recording,scope.accountId,track)
     }
     fun trackDetailsSnapshot(scope:AccountScope,id:TrackId,valid:()->Boolean):com.soundq.android.data.trackdetails.TrackDetails? {
+        val found=libraryRows(scope,setOf(id),valid)[id]
+        if(found==null) {
+            if(valid()&&session.remoteCurrent(scope))libraryAbsence(scope,id)
+            return null
+        }
+        // A parsed account Library row is ownership evidence, unlike a job/POST ACK.
+        // Publish before optional playlist confirmation; never infer source/recording equivalence.
+        if(!valid())throw SafeFailure(SafeFailure.Reason.Retired)
+        session.checkRemote(scope)
+        libraryOwnershipReadback(scope)
+        return found
+    }
+    /**
+     * Reads the Library for these tracks and tells nobody. Whatever reacts to a Library change must read through here:
+     * reading through [trackDetailsSnapshot] would announce another change, and never end.
+     */
+    internal fun libraryRows(scope:AccountScope,ids:Set<TrackId>,valid:()->Boolean):Map<TrackId,com.soundq.android.data.trackdetails.TrackDetails> {
+        if(ids.isEmpty())return emptyMap()
         var offset=0
         val seen=mutableSetOf<TrackId>()
-        var found:com.soundq.android.data.trackdetails.TrackDetails?=null
+        val found=mutableMapOf<TrackId,com.soundq.android.data.trackdetails.TrackDetails>()
         repeat(1000) {
             val body=authorized(scope,"/library?limit=100&offset=$offset&sort=added_at&order=desc&fields=id,title,artist,album,duration_ms,is_liked,cover_art_url,artwork_url,mb_verified,has_metadata_override,mb_recording_id,mb_suggestions,codec,bitrate_kbps,sample_rate_hz,channels,source_url",valid=valid,expectedStatus=200)
             val (rows,total)=com.soundq.android.data.trackdetails.TrackDetailsJson.page(body,offset)
-            rows.forEach {row->if(!seen.add(row.track.id))throw SafeFailure(SafeFailure.Reason.InvalidResponse);if(row.track.id==id)found=row}
-            if(found!=null) {
-                // A parsed account Library row is ownership evidence, unlike a job/POST ACK.
-                // Publish before optional playlist confirmation; never infer source/recording equivalence.
-                if(!valid())throw SafeFailure(SafeFailure.Reason.Retired)
-                session.checkRemote(scope)
-                libraryOwnershipReadback(scope)
-                return found
-            }
+            rows.forEach {row->if(!seen.add(row.track.id))throw SafeFailure(SafeFailure.Reason.InvalidResponse);if(row.track.id in ids)found[row.track.id]=row}
             offset+=rows.size
-            if(offset>=total)return found
+            if(found.size==ids.size||offset>=total)return found
             if(rows.isEmpty())throw SafeFailure(SafeFailure.Reason.InvalidResponse)
         }
         throw SafeFailure(SafeFailure.Reason.InvalidResponse)

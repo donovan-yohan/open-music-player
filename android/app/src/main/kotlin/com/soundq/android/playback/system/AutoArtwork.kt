@@ -20,6 +20,7 @@ internal class AutoArtwork(private val session:AccountSession,private val author
         const val MAX_SIDE=320
         private const val MAX_COVERS=2_000
         private const val MAX_READS=3
+        private const val MAX_RECENT=8
     }
     private class Cover(val scope:AccountScope,val url:String)
     private val covers=object:LinkedHashMap<String,Cover>(64,0.75f,true) {
@@ -27,6 +28,10 @@ internal class AutoArtwork(private val session:AccountSession,private val author
     }
     private val names=HashMap<String,String>()
     private val reads=Semaphore(MAX_READS)
+    /** Small finished covers. The phone's own media controls open the playing song's cover again on every change. */
+    private val recent=object:LinkedHashMap<String,ByteArray>(MAX_RECENT,0.75f,true) {
+        override fun removeEldestEntry(eldest:MutableMap.MutableEntry<String,ByteArray>)=size>MAX_RECENT
+    }
     fun uri(scope:AccountScope,url:String?):Uri? {
         if(url==null || !SoundQApi.safeMediaUrl(url) || !session.remoteCurrent(scope))return null
         // One name per cover, so a queue rebuilt with the same songs keeps the same metadata.
@@ -42,7 +47,13 @@ internal class AutoArtwork(private val session:AccountSession,private val author
     /** Blocking. Null for an unknown, retired or unreadable cover. */
     fun jpeg(name:String):ByteArray? {
         val cover=synchronized(covers) {covers[name]} ?: return null
-        if(!session.remoteCurrent(cover.scope)) {synchronized(covers) {covers.remove(name)};return null}
+        if(!session.remoteCurrent(cover.scope)) {synchronized(covers) {covers.remove(name);recent.remove(name)};return null}
+        // Everyone asking for one cover at once shares one read.
+        return synchronized(cover) {synchronized(covers) {recent[name]} ?: read(cover)?.also {bytes->synchronized(covers) {
+            recent.keys.removeAll {covers[it]?.scope?.let(session::remoteCurrent)!=true};recent[name]=bytes
+        }}}
+    }
+    private fun read(cover:Cover):ByteArray? {
         if(!reads.tryAcquire(15,TimeUnit.SECONDS))return null
         try {
             val image=load(cover.scope,Uri.parse(cover.url))

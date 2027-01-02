@@ -63,11 +63,12 @@ for node in ast.walk(ast.parse(text)):
 class LibraryCollection''')
             value = value.replace('class SoundQApi(val session:AccountSession) {', '''class SoundQApi(val session:AccountSession) {
  var libraryOwnershipReadback:(AccountScope)->Unit={}
+ var libraryAbsence:(AccountScope,TrackId)->Unit={_,_->}
  var libraryBody=LibraryPayload(listOf(com.soundq.android.data.trackdetails.TrackDetails(Track(TrackId(1),"owned","artist"))))
  private fun authorized(scope:AccountScope,path:String,valid:()->Boolean,expectedStatus:Int):LibraryPayload {
   session.checkRemote(scope);check(valid());check(path.startsWith("/library?limit=100&offset=0&"));return libraryBody
  }
-''' + block(api, '    fun trackDetailsSnapshot('))
+''' + block(api, '    fun trackDetailsSnapshot(') + '\n' + block(api, '    internal fun libraryRows('))
         emit(node.args[0].value, value)
 emit('TrackDetails.kt', '''package com.soundq.android.data.trackdetails
 import com.soundq.android.data.*

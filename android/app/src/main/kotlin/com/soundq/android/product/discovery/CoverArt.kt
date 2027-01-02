@@ -5,7 +5,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Dp
-import com.soundq.android.data.discovery.CaaArtworkRead
 import com.soundq.android.data.discovery.CaaArtworkRef
 import com.soundq.android.product.artwork.ArtworkPaint
 import com.soundq.android.product.artwork.decodeArtwork
@@ -18,10 +17,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** Covers for search, artist and release pages. Lists here are longer than New releases, so more is kept. */
 internal object CoverArt {
     const val PAGE_SIDE = 250
-    /** Fixture seam for the archive's transport. Production keeps the strict public reader. */
-    @Volatile internal var reader: (OkHttpClient) -> CaaArtworkRead = { CaaArtworkRead(it) }
-    val rows = RadarArtworkPool(reader = { reader(it) }, maxEntries = 64, maxBytes = 10 * 1024 * 1024)
-    val pages = RadarArtworkPool(decode = { decodeArtwork(it, PAGE_SIDE) }, reader = { reader(it) }, maxEntries = 8,
+    val rows = RadarArtworkPool(maxEntries = 64, maxBytes = 10 * 1024 * 1024)
+    val pages = RadarArtworkPool(decode = { decodeArtwork(it, PAGE_SIDE) }, maxEntries = 8,
         maxBytes = 8 * PAGE_SIDE * PAGE_SIDE * 4, side = PAGE_SIDE)
 }
 

@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** Memory-only public pixels; each subscriber retains its own terminal source authority. */
 internal class RadarArtworkPool(
     private val decode:(ByteArray)->Bitmap?={decodeArtwork(it,192)},
-    private val reader:(OkHttpClient)->CaaArtworkRead={CaaArtworkRead(it)},
+    private val reader:(OkHttpClient)->CaaArtworkRead={CaaArtworkRead.open(it)},
     private val maxEntries:Int=MAX_CACHE_ENTRIES,private val maxBytes:Int=MAX_CACHE_BYTES,private val side:Int=192,
 ) {
     companion object {const val MAX_ABSENT=512;const val MAX_LEASES=64;const val MAX_JOBS=32;const val MAX_CACHE_ENTRIES=16;const val MAX_CACHE_BYTES=2*1024*1024}

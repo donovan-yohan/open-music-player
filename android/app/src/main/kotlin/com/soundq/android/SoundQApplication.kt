@@ -64,7 +64,8 @@ class AppGraph internal constructor(context: Context, val endpoint: ApiEndpoint,
     val localUnlock=com.soundq.android.localunlock.LocalUnlock(File(directory,"local-unlock.v1.json"),session)
     val temporaryAudio by lazy {com.soundq.android.data.cache.TemporaryAudioCache(File(directory,"temporary-audio"),session)}
     val api:SoundQApi=SoundQApi(session,apiClient,com.soundq.android.data.acquisition.IntakeReceipts(File(directory,"intake-receipts.v1.json")),
-        libraryOwnershipReadback={scope->discovery.libraryChanged(scope);musicAdds.recheck(scope)},originalImports={originalImports})
+        libraryOwnershipReadback={scope->discovery.libraryChanged(scope);musicAdds.recheck(scope)},originalImports={originalImports},
+        libraryAbsence={scope,track->musicAdds.removed(scope,track)})
     val timeline=com.soundq.android.data.timeline.TimelineRepository(session,File(directory,"timeline"),api::analysisWaveform)
     val arrangementSave=com.soundq.android.data.timeline.ArrangementSave(api,timeline)
     val library=LibraryRepository(session,api::library,api::like,LibrarySortStore(File(directory,"library-sort")))

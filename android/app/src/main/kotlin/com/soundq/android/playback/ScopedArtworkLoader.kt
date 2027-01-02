@@ -9,6 +9,7 @@ import com.soundq.android.AppGraph
 import com.soundq.android.data.*
 import com.soundq.android.data.discovery.CaaArtworkRead
 import com.soundq.android.data.discovery.CaaArtworkRef
+import com.soundq.android.product.artwork.LibraryArtwork
 import okhttp3.Request
 import java.util.concurrent.Executors
 
@@ -18,6 +19,8 @@ internal class ScopedArtworkLoader(private val graph:AppGraph):BitmapLoader,Auto
     private val executor=MoreExecutors.listeningDecorator(Executors.newSingleThreadExecutor())
     override fun supportsMimeType(mimeType:String)=mimeType.startsWith("image/")
     override fun decodeBitmap(data:ByteArray):ListenableFuture<Bitmap> = executor.submit<Bitmap> {decode(data)}
+    // Covers the archive said it does not have. They are not asked for again in this app session.
+    private val absent=linkedSetOf<CaaArtworkRef>()
     override fun loadBitmap(uri:Uri):ListenableFuture<Bitmap> {
         val scope=graph.session.capture() ?: return Futures.immediateFailedFuture(SafeFailure(SafeFailure.Reason.Retired))
         return executor.submit<Bitmap> {load(scope,graph.autoArtwork.source(uri) ?: uri)}
@@ -28,8 +31,12 @@ internal class ScopedArtworkLoader(private val graph:AppGraph):BitmapLoader,Auto
         if(!SoundQApi.safeMediaUrl(uri.toString()))throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
         val archived=CaaArtworkRef.of(uri.toString())
         if(archived!=null) {
-            val data=CaaArtworkRead(graph.mediaClient).use {it.load(archived) {graph.session.remoteCurrent(scope)}}
-                ?: throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
+            if(synchronized(absent) {archived in absent})throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
+            val data=CaaArtworkRead.open(graph.mediaClient).use {reader->
+                reader.load(archived) {graph.session.remoteCurrent(scope)}.also {
+                    if(it==null&&reader.missing)synchronized(absent) {absent.add(archived);if(absent.size>LibraryArtwork.MAX_ABSENT)absent.remove(absent.first())}
+                }
+            } ?: throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
             return decode(data)
         }
         return try {

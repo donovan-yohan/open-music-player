@@ -68,10 +68,13 @@ internal class MusicAdds(private val api: SoundQApi, private val io: CoroutineSc
     private val batches = mutableMapOf<String, Long>()
     private val matched = mutableMapOf<RecordingMbid, ImportSource>()
     private val sending = mutableMapOf<RecordingMbid, Job>()
+    private var checking = false
+    /** Library news that arrived while a check was open. Any amount of it is one more look. */
+    private var owed: AccountScope? = null
     /** The song and upload last sent to the player as a preview. The player itself says whether it still sounds. */
     val sounding = MutableStateFlow<Pair<RecordingMbid, ImportSource>?>(null)
 
-    @Synchronized fun retire() { owner = null; mutable.value = emptyMap(); batches.clear(); matched.clear(); sending.clear(); sounding.value = null }
+    @Synchronized fun retire() { owner = null; mutable.value = emptyMap(); batches.clear(); matched.clear(); sending.clear(); owed = null; sounding.value = null }
     @Synchronized fun retireObsolete() { if (owner?.let(api.session::previewOwnerCurrent) == false) retire() }
     @Synchronized private fun enter(scope: AccountScope): Boolean {
         retireObsolete()
@@ -79,7 +82,9 @@ internal class MusicAdds(private val api: SoundQApi, private val io: CoroutineSc
         owner = scope
         return true
     }
-    @Synchronized private fun owns(scope: AccountScope) = owner === scope && api.session.previewOwnerCurrent(scope)
+    /** Every page captures the account for itself, so the same sign-in is the same owner. */
+    @Synchronized private fun owns(scope: AccountScope) = owner?.let { it.owner === scope.owner && it.epoch == scope.epoch && it.accountId == scope.accountId } == true &&
+        api.session.previewOwnerCurrent(scope)
     /** An answer changes only the add it belongs to. It is false once that add was replaced. */
     @Synchronized private fun put(scope: AccountScope, recording: RecordingMbid, order: Long, change: (SongAdd) -> SongAdd): Boolean {
         val now = mutable.value[recording]?.takeIf { owns(scope) } ?: return false
@@ -169,6 +174,8 @@ internal class MusicAdds(private val api: SoundQApi, private val io: CoroutineSc
     }
 
     private fun finish(scope: AccountScope, recording: RecordingMbid, order: Long, track: TrackId) {
+        // The job's own answer and the import observer can both report the same finished download.
+        if (synchronized(this) { mutable.value[recording]?.chain?.firstOrNull { it.order == order }?.let { it.phase == AddPhase.Saved && it.track == track } } == true) return
         // The real audio may be longer or shorter than the song MusicBrainz lists.
         val length = runCatching { api.music.accountCopy(scope, track) { owns(scope) }?.durationMs }.getOrNull()
         if (put(scope, recording, order) { it.copy(phase = AddPhase.Saved, track = track, lengthMs = length?.takeIf { ms -> ms > 0 }, before = null) }) saved(scope)
@@ -198,16 +205,26 @@ internal class MusicAdds(private val api: SoundQApi, private val io: CoroutineSc
         }
     }
 
-    /** A song removed from the Library can be added again, with any source. */
-    fun recheck(scope: AccountScope) {
-        val kept = synchronized(this) { mutable.value.takeIf { owns(scope) }.orEmpty().filterValues { it.phase == AddPhase.Saved } }
-        if (kept.isEmpty()) return
-        io.launch {
-            for ((recording, add) in kept) {
-                val present = runCatching { api.music.accountCopy(scope, add.track ?: continue) { owns(scope) } != null }.getOrDefault(true)
-                if (!present) synchronized(this@MusicAdds) { if (owns(scope) && mutable.value[recording] === add) mutable.value -= recording }
-            }
-        }
+    private fun kept(scope: AccountScope) = mutable.value.takeIf { owns(scope) }.orEmpty().filterValues { it.phase == AddPhase.Saved && it.track != null }
+    /** The Library was read whole without this track. Its song can be added again, with any source. Nothing is read here. */
+    @Synchronized fun removed(scope: AccountScope, track: TrackId) { mutable.value -= kept(scope).filterValues { it.track == track }.keys }
+    /**
+     * The Library may have changed, perhaps on another device. One read covers every song saved here, one check runs at a
+     * time, and it announces nothing, because this is itself the answer to an announcement.
+     */
+    @Synchronized fun recheck(scope: AccountScope) {
+        if (kept(scope).isEmpty()) return
+        owed = scope
+        if (checking) return
+        checking = true
+        io.launch { while (true) check(next() ?: break) }
+    }
+    @Synchronized private fun next() = owed.also { owed = null; checking = it != null }
+    private fun check(scope: AccountScope) {
+        val kept = synchronized(this) { kept(scope) }
+        val present = runCatching { api.music.accountCopies(scope, kept.values.mapNotNull { it.track }.distinct()) { owns(scope) } }.getOrNull() ?: return
+        val ids = present.map { it.id }.toSet()
+        synchronized(this) { mutable.value -= kept.filter { (recording, add) -> add.track !in ids && mutable.value[recording] === add }.keys }
     }
 
     /** The songs behind a batch, newest last, when Discover started all of it. */

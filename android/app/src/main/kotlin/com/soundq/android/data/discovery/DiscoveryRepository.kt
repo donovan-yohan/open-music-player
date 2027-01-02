@@ -16,10 +16,23 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.Instant
 
+/** The server this phone last saw answer Discover's music. Its own address, and nothing about the listener. */
+private class MusicServer(private val file:java.io.File?,private val endpoint:String) {
+    private var seen:Boolean?=null
+    @Synchronized fun seen():Boolean=seen ?: (runCatching {file?.readText()}.getOrNull()==endpoint).also {seen=it}
+    @Synchronized fun saw(music:Boolean) {
+        if(seen==music)return
+        seen=music
+        // Losing this costs one question, never a wrong answer.
+        runCatching {if(music)file?.writeText(endpoint) else file?.delete()}
+    }
+}
+
 /** Owns source reads and disposable inspection capabilities, never an intake/player. */
 class DiscoveryRepository(private val session:AccountSession,private val api:SoundQApi,historyDirectory:java.io.File?=null,private val now:()->Instant={Instant.now()},private val radarAdmitted:Boolean=false,private val unifiedSearch:Boolean=false,private val indexedSearch:Boolean=false,private val musicSearch:Boolean=false) {
     // Learned from Go's own 404 for this Discover visit, so an older server is asked only once.
     private var musicMissing=false
+    private val musicServer=MusicServer(historyDirectory?.resolveSibling("discover-music-server.v1"),session.endpoint.identity)
     private val radarMutable=MutableStateFlow(RadarState(if(radarAdmitted)RadarPhase.Idle else RadarPhase.Held))
     val radar:StateFlow<RadarState> = radarMutable
     private val radarInvalidationMutable=MutableStateFlow(0L)
@@ -238,7 +251,21 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
 
     /** False once this server showed it has no music pages of its own. */
     @get:Synchronized internal val musicAvailable get() = musicSearch && !musicMissing
-    @Synchronized internal fun missingMusic(view: DiscoveryView) { if (current(view)) musicMissing = true }
+    @Synchronized internal fun missingMusic(view: DiscoveryView) { if (current(view)) { musicMissing = true; musicServer.saw(false) } }
+
+    /**
+     * Whether songs from this server can be played and added the new way, before any search has shown it. A server seen once
+     * is remembered between launches. Otherwise one empty question settles it, and only Go's own 404 means an older server.
+     */
+    internal fun servesMusic(view: DiscoveryView, calls: DiscoveryCalls, valid: () -> Boolean): Boolean {
+        if (!musicAvailable) return false
+        if (musicServer.seen()) return true
+        val served = try { api.musicReads.served(view.scope, calls, valid) }
+            // No answer says nothing about the server. A tap still finds out, so nothing is remembered.
+            catch (failure: SafeFailure) { if (!valid()) throw failure; return true }
+        if (served) musicServer.saw(true) else missingMusic(view)
+        return served
+    }
 
     /** Opening this tab is what first sends the words to YouTube and SoundCloud. */
     @Synchronized internal fun openUploads(view: DiscoveryView): DiscoverySearchRequest? {
@@ -266,7 +293,7 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
     @Synchronized private fun olderServer(request: DiscoverySearchRequest): DiscoverySearchRequest? {
         if (!ownsSearch(request) || !current(request.view) || request.family != selected() ||
             lanes.values.any { it.results?.music != null }) return null
-        musicMissing = true
+        musicMissing = true; musicServer.saw(false)
         cancelSearches()
         return startSearch(request.view, mutable.value.copy(musicFirst = false, catalogFirst = indexedSearch))
     }
@@ -277,6 +304,7 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
             api.musicReads.search(request.view.scope, query, requireNotNull(request.family.indexed), request.catalogOffset,
                 live = request.live, calls = request.calls, valid = valid)
         } }
+        if (response.isSuccess) musicServer.saw(true)
         // Only a missing route leads to the older path. An outage must never turn uploads into music.
         if (response.exceptionOrNull() is MusicRouteMissing && !request.live && valid()) {
             olderServer(request)?.let { search(it); return }

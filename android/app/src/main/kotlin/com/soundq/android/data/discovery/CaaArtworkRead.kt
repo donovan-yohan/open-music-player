@@ -15,6 +15,8 @@ internal class CaaArtworkRead(
     private val budgetNanos:Long=DEADLINE_NANOS,
 ):AutoCloseable {
     companion object {
+        /** Every consumer opens the archive here. Fixtures replace only its transport; production keeps the strict public reader. */
+        @Volatile internal var open:(OkHttpClient)->CaaArtworkRead={CaaArtworkRead(it)}
         const val MAX_REDIRECTS=4
         const val MAX_REDIRECT_BYTES=65_536L
         const val DEADLINE_NANOS=15_000_000_000L

@@ -24,8 +24,10 @@ import java.util.Locale
 private val snapshotDate = DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.ENGLISH).withZone(ZoneOffset.UTC)
 internal val PersonalPicks.indexNotice get() = indexAsOf?.let { "Local index · ${snapshotDate.format(it)}" }
 
-internal class PersonalRead(val stamp: Long) {
+internal class PersonalRead(var stamp: Long) {
     var result by mutableStateOf<PersonalPicks?>(null)
+    /** These songs are drawn like search results, and the list stays as it is for the whole visit. */
+    var music by mutableStateOf(false)
     var failed by mutableStateOf(false)
     var retry by mutableIntStateOf(0)
 }
@@ -35,6 +37,9 @@ internal class PersonalShelves(val visit: EntityBrowseVisit, private val read: P
     val keep: (CatalogEntry, () -> Boolean) -> Unit) {
     val result get() = read.result
     val failed get() = read.failed
+    val music get() = read.music
+    /** This server turned out to have lost its music routes. The same songs go back to the older rows. */
+    fun older(stamp: Long) { read.stamp = stamp; read.music = false }
     var allSongs by mutableStateOf(false)
     var allReleases by mutableStateOf(false)
     fun refresh() {
@@ -64,18 +69,25 @@ internal class PersonalShelves(val visit: EntityBrowseVisit, private val read: P
     }
     val revision by repository.personalInvalidation.collectAsStateWithLifecycle()
     val visit = catalogVisit(remember(view, root) { Any() }, ::onScreen) ?: return null
-    val read = remember(visit, revision) { PersonalRead(revision) }
+    // Saving a song changes the Library. Songs drawn like search results show that on their own row, so reading the list
+    // again would only move other songs under the listener's finger. The next visit leaves saved songs out.
+    val previous = remember(visit) { arrayOfNulls<PersonalRead>(1) }
+    val read = remember(visit, revision) { previous[0]?.takeIf { it.music } ?: PersonalRead(revision) }.also { previous[0] = it }
+    fun stands(target: PersonalRead) = target.music || repository.personalInvalidation.value == target.stamp
     val latest by rememberUpdatedState(read)
     LaunchedEffect(visit) {
         // A Library read retires the rows, not the daily lookup. Collect sequentially
         // so changes during a request collapse into one read of the latest exclusions.
         snapshotFlow { latest to latest.retry }.collect { (target, _) ->
             repository.state.first { it.draft.text.isBlank() }
-            fun current() = visit.current() && repository.personalInvalidation.value == target.stamp
+            fun current() = visit.current() && stands(target)
             if (!current()) return@collect
             try {
-                val response = visit.read { calls, valid -> graph.api.personal.picks(view.scope, calls, valid) }
-                if (current()) target.result = response
+                val (response, music) = visit.read { calls, valid ->
+                    val picks = graph.api.personal.picks(view.scope, calls, valid)
+                    picks to (picks.status == PicksStatus.Ready && picks.metadataOnly && repository.servesMusic(view, calls, valid))
+                }
+                if (current()) { target.music = music; target.result = response }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (e: Exception) {
                 // An older host has no such feature. Its ordinary Discover experience is unchanged.
@@ -85,7 +97,7 @@ internal class PersonalShelves(val visit: EntityBrowseVisit, private val read: P
     }
     if (draft.text.isNotBlank()) return null
     val landing = catalogVisit(remember(read, draft) { Any() }) {
-        visit.current() && repository.personalInvalidation.value == read.stamp && onLanding()
+        visit.current() && stands(read) && onLanding()
     } ?: return null
     return remember(landing) { PersonalShelves(landing, read) { song, valid ->
         val before = edits.state.value
@@ -97,7 +109,7 @@ internal class PersonalShelves(val visit: EntityBrowseVisit, private val read: P
 
 internal fun LazyListScope.personalShelves(shelves: PersonalShelves, rows: CatalogRowActions,
     active: () -> Boolean, settings: () -> Unit, sources: (CatalogEntry, () -> Boolean) -> Unit,
-    find: (CatalogEntry) -> Unit) {
+    find: (CatalogEntry) -> Unit, music: @Composable (song: CatalogEntry, key: String, current: () -> Boolean) -> Unit) {
     val response = shelves.result
     fun current() = shelves.visit.current() && shelves.result === response
     fun action(label: String, click: () -> Unit) {
@@ -118,7 +130,7 @@ internal fun LazyListScope.personalShelves(shelves: PersonalShelves, rows: Catal
         PicksStatus.Cooldown -> item { CatalogNotice("No recommendations available yet. Check again tomorrow.") }
         PicksStatus.Empty -> item { CatalogNotice("No new matches for your imported music.") }
         PicksStatus.Ready -> {
-            response.indexNotice?.let { notice -> item { CatalogNotice(notice) } }
+            if (!shelves.music) response.indexNotice?.let { notice -> item { CatalogNotice(notice) } }
             val preview = 5
             var explainedAdd = false
             fun shelf(heading: String, list: List<CatalogEntry>, expanded: Boolean, toggle: () -> Unit) {
@@ -134,6 +146,7 @@ internal fun LazyListScope.personalShelves(shelves: PersonalShelves, rows: Catal
                     val owned = { current() && (list.indexOf(song) < preview ||
                         if (list === response.songs) shelves.allSongs else shelves.allReleases) }
                     val enabled = { owned() && active() }
+                    if (shelves.music) { music(song, "taste:$heading:${song.mbid}", enabled); return@items }
                     val edit = if (response.metadataOnly) null else rows.observed.value
                     Row(Modifier.fillMaxWidth().mediaRowBottomRule(), verticalAlignment = Alignment.CenterVertically) {
                         if (response.metadataOnly) {

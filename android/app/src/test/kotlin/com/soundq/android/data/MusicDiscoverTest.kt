@@ -79,6 +79,37 @@ class MusicDiscoverTest {
             }
     }
 
+    /** The landing page's songs can be played and added the new way only where the new routes exist. */
+    @Test fun aServerIsAskedOnceWhetherItHasMusicAndThenRemembered() = HttpsFixture().use { f ->
+        val home = java.nio.file.Files.createTempDirectory("discover-music-server").toFile()
+        try {
+            val api = f.catalogApi()
+            fun launched() = DiscoveryRepository(api.session, api, java.io.File(home, "history"), unifiedSearch = true, indexedSearch = true, musicSearch = true)
+            var reply = refusal("INVALID_REQUEST", 400)
+            val seen = f.serve { reply }
+            fun DiscoveryRepository.asks(view: DiscoveryView = open()!!): Pair<Boolean, Int> { val before = seen.size; return servesMusic(view, DiscoveryCalls()) { true } to seen.size - before }
+
+            assertEquals("An older server, asked once in a visit", false to 1, launched().run { reply = goRouteMiss(); val view = open()!!; asks(view).also { assertEquals(false to 0, asks(view)); assertFalse(musicAvailable) } })
+            assertEquals("It may have been updated since", false to 1, launched().asks())
+            // Busy or refusing is not missing. Without any answer nothing is known, so nothing is kept.
+            reply = MockResponse.Builder().onRequestStart(mockwebserver3.SocketEffect.CloseSocket()).build()
+            assertTrue(launched().asks().first)
+            reply = refusal("INVALID_REQUEST", 400)
+            assertEquals(true to 1, launched().asks())
+            assertNull("The question is empty", seen.last().url.query); assertEquals("/discover/music", seen.last().path)
+            assertEquals("The next launch asks nothing", true to 0, launched().asks())
+
+            // A server that went back shows it on the first search, and the next launch starts over.
+            reply = goRouteMiss()
+            launched().run { val view = open()!!; edit(view, "beacon"); searchBlocking(view, state.value.draft); assertFalse(musicAvailable) }
+            assertEquals(false to 1, launched().asks())
+            // Any answered search is enough to know.
+            reply = json(page(song(1)))
+            launched().run { val view = open()!!; edit(view, "beacon"); searchBlocking(view, state.value.draft) }
+            assertEquals(true to 0, launched().asks())
+        } finally { home.deleteRecursively() }
+    }
+
     @Test fun aLooseMatchAsksForNewerOnceAndAnEmptyAnswerSaysNothingFoundOnlyWhenAsked() = HttpsFixture().use { f ->
         var late = page("", match = "none", source = "musicbrainz", live = false)
         val seen = f.serve { request -> if (request.url.queryParameter("live") == "1") json(late) else json(page(song(1), match = "weak")) }

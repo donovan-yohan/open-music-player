@@ -333,7 +333,7 @@ private fun editionLabels(editions: List<ReleaseEdition>): Map<ReleaseMbid, Pair
         starting = true
         work.launch {
             try {
-                val songs = withContext(Dispatchers.IO) { owned.mapNotNull { id -> model.graph.api.music.accountCopy(scope, id) { visit.current() } } }
+                val songs = withContext(Dispatchers.IO) { model.graph.api.music.accountCopies(scope, owned) { visit.current() } }
                 if (visit.current() && songs.isNotEmpty()) {
                     songs.forEach { model.graph.rememberCatalogTrack(scope, it) }
                     model.controller.playContext(songs, 0, valid = { model.graph.session.remoteCurrent(scope) }, expectedEpoch = scope.epoch)

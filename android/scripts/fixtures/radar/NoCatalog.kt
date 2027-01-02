@@ -27,6 +27,7 @@ internal class MusicResults(val page: MusicPage) {
 }
 internal val SoundQApi.musicReads get() = MissingMusic
 internal object MissingMusic {
+    fun served(scope: AccountScope, calls: DiscoveryCalls, valid: () -> Boolean) = false
     fun search(scope: AccountScope, query: String, kind: DiscoveryResultType, offset: Int, live: Boolean,
         calls: DiscoveryCalls, valid: () -> Boolean): MusicPage {
         check(valid())
