@@ -37,7 +37,9 @@ import com.soundq.android.product.imports.ImportProgressStrip
 import com.soundq.android.product.preferences.*
 
 @Composable fun ProductApp(model:ProductViewModel=viewModel()) {
-    PlayerFailureToasts(model)
+    PlayerFailureToasts(model) {ProductScreens(model)}
+}
+@Composable private fun ProductScreens(model:ProductViewModel) {
     ImportProgressLifecycle(model)
     val auth by model.auth.collectAsStateWithLifecycle()
     val onlineRestore by model.onlineRestore.collectAsStateWithLifecycle()

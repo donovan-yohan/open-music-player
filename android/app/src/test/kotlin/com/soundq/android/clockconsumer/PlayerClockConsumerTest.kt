@@ -63,7 +63,13 @@ class PlayerClockConsumerTest {
             assertEquals(position,r.positionMs)
             assertEquals(loading,r.seekLoading)
             assertFalse(r.texts.contains("Seeking"))
-            assertFalse(r.texts.contains("Seek not confirmed. Try again."))
+            assertFailures(0)
+        }
+        /** A failure is said to the toast owner. The clock draws the same two lines of text either way. */
+        fun assertFailures(said:Int) {
+            assertEquals(said,r.failures.failed)
+            val around=if(songOnly)emptySet() else setOf("Song","Queue")
+            assertEquals(around,r.texts.filterNot {it.contains(" / ")}.toSet())
         }
         fun start() {
             r.choices[1]();render()
@@ -121,12 +127,12 @@ class PlayerClockConsumerTest {
         h.start();h.expected()
         h.assertPending();assertTrue(h.valid!!())
         h.completion!!(false);h.render()
-        assertTrue(h.r.texts.contains("Seek not confirmed. Try again."));assertFalse(h.r.texts.contains("Seeking"));assertTrue(h.r.enabled)
+        h.assertFailures(1);assertFalse(h.r.texts.contains("Seeking"));assertTrue(h.r.enabled)
     }
     @Test fun expectedDestinationTrueReceiptSettles()=Harness().use {h->
         h.start();h.expected();h.assertPending()
         h.completion!!(true);h.render()
-        assertFalse(h.r.texts.contains("Seeking"));assertFalse(h.r.texts.contains("Seek not confirmed. Try again."));assertTrue(h.r.enabled)
+        assertFalse(h.r.texts.contains("Seeking"));h.assertFailures(0);assertTrue(h.r.enabled)
     }
     @Test fun ordinaryCursorTicksCannotMoveThePendingTargetAndFastSuccessAdoptsPublishedPosition()=Harness().use {h->
         h.start();h.advance(2999)
@@ -146,7 +152,7 @@ class PlayerClockConsumerTest {
         h.state.value=h.state.value.copy(positionMs=7000);h.render();h.assertPending(loading=true)
         h.completion!!(false);h.render()
         assertEquals(17000L,h.r.positionMs);assertTrue(h.r.texts.contains("0:17 / 0:40"))
-        assertTrue(h.r.texts.contains("Seek not confirmed. Try again."));assertFalse(h.r.seekLoading);assertTrue(h.r.enabled)
+        h.assertFailures(1);assertFalse(h.r.seekLoading);assertTrue(h.r.enabled)
     }
     @Test fun ownedDestinationKeepsRailWhileItsClockAuthorityIsInFlight()=Harness().use {h->
         h.start()
@@ -162,13 +168,13 @@ class PlayerClockConsumerTest {
         h.advance(3000);h.assertPending(loading=true);assertTrue(h.r.texts.contains("0:32 / 0:40"))
         h.completion!!(true);h.render()
         assertTrue(h.r.texts.contains("0:32 / 0:50"))
-        assertFalse(h.r.texts.contains("Seeking"));assertFalse(h.r.texts.contains("Seek not confirmed. Try again."));assertTrue(h.r.enabled)
+        assertFalse(h.r.texts.contains("Seeking"));h.assertFailures(0);assertTrue(h.r.enabled)
     }
     @Test fun exactAppendAndDestinationStillOwnedWithResultFirst()=Harness().use {h->
         h.start();h.completion!!(true)
         h.append(render=false);h.expected(selection=13)
         assertTrue(h.valid!!());assertTrue(h.r.enabled)
-        assertFalse(h.r.texts.contains("Seeking"));assertFalse(h.r.texts.contains("Seek not confirmed. Try again."))
+        assertFalse(h.r.texts.contains("Seeking"));h.assertFailures(0)
     }
     @Test fun separateAppendThenDestinationAreBothOwned()=Harness().use {h->
         h.start();h.append();assertTrue(h.valid!!())
@@ -204,7 +210,7 @@ class PlayerClockConsumerTest {
             h.state.value=h.state.value.copy(selectedOccurrence="a1",clockOccurrenceRevision=2)
             h.expected(selection=17,occurrenceRevision=3)
             assertFalse(h.valid!!());assertFalse(h.r.texts.contains("Seeking"))
-            h.completion!!(false);h.render();assertFalse(h.r.texts.contains("Seek not confirmed. Try again."))
+            h.completion!!(false);h.render();h.assertFailures(0)
         }
     }
     @Test fun sameScopeAbaCannotBeHiddenBehindTheExactAppend()=Harness().use {h->
@@ -228,7 +234,7 @@ class PlayerClockConsumerTest {
         h.start();h.completion!!(false);h.render()
         assertEquals(15000L,h.r.positionMs);assertTrue(h.r.texts.contains("0:15 / 0:40"))
         h.advance(3000);assertFalse(h.r.texts.contains("Seeking"));assertFalse(h.r.seekLoading)
-        assertTrue(h.r.texts.contains("Seek not confirmed. Try again."));assertTrue(h.r.enabled)
+        h.assertFailures(1);assertTrue(h.r.enabled)
     }
     @Test fun retiredRouteCannotPublishItsTimerOrFinishTheNextReceipt()=Harness().use {h->
         h.start();h.advance(2999)
@@ -243,14 +249,14 @@ class PlayerClockConsumerTest {
     @Test fun unrelatedAppendWithSameOwnerCannotBorrowPendingSeek()=Harness().use {h->
         h.start();h.append("another-request");assertFalse(h.valid!!())
         h.completion!!(false);h.render()
-        assertFalse(h.r.texts.contains("Seeking"));assertFalse(h.r.texts.contains("Seek not confirmed. Try again."))
+        assertFalse(h.r.texts.contains("Seeking"));h.assertFailures(0)
     }
     @Test fun secondQueueRotationRetiresHeldReceiptDespiteSameOccurrence()=Harness().use {h->
         h.start();h.append();assertTrue(h.valid!!())
         h.state.value=h.state.value.copy(sourceQueueIncarnation="same-rows-new-queue",selectionIncarnation=12)
         h.render();assertFalse(h.valid!!())
         h.append();h.completion!!(false);h.render() // Even the original proof cannot revive it.
-        assertFalse(h.r.texts.contains("Seeking"));assertFalse(h.r.texts.contains("Seek not confirmed. Try again."))
+        assertFalse(h.r.texts.contains("Seeking"));h.assertFailures(0)
     }
     @Test fun exactAppendDoesNotExcuseSameIdSelectionAba()=Harness().use {h->
         h.start();h.state.value=h.state.value.copy(selectionIncarnation=12,clockOccurrenceRevision=2);h.append()
@@ -262,11 +268,11 @@ class PlayerClockConsumerTest {
         val (ok,dispatches)=kotlinx.coroutines.runBlocking {com.soundq.android.clockprobe.unobservedClockDeadline()}
         assertEquals(1,dispatches);assertFalse(ok)
         h.assertPending(loading=true)
-        h.completion!!(ok);h.render();assertTrue(h.r.texts.contains("Seek not confirmed. Try again."));assertTrue(h.r.enabled)
+        h.completion!!(ok);h.render();h.assertFailures(1);assertTrue(h.r.enabled)
     }
     @Test fun conflatedUnrelatedTransitionsCannotBorrowDestination()=Harness().use {h->
         h.start();h.state.value=h.state.value.copy(selectedOccurrence="a2",selectionIncarnation=14,clockOccurrenceRevision=3);h.render()
-        assertFalse(h.valid!!());h.completion!!(false);h.render();assertFalse(h.r.texts.contains("Seek not confirmed. Try again."))
+        assertFalse(h.valid!!());h.completion!!(false);h.render();h.assertFailures(0)
     }
     @Test fun staleDraftFinishCannotDispatchAfterSelectionAba()=Harness().use {h->
         h.r.choices[1]();h.render();h.r.change(.8125f);h.render();val finish=h.r.finish
@@ -281,12 +287,12 @@ class PlayerClockConsumerTest {
     }
     @Test fun sameSelectionRevisionKeepsPending()=Harness().use {h->
         h.start();h.state.value=h.state.value.copy(clockAuthority=h.authority.copy(owner=h.authority.owner.copy(revision=3)));h.render()
-        h.assertPending();h.completion!!(false);h.render();assertTrue(h.r.texts.contains("Seek not confirmed. Try again."))
+        h.assertPending();h.completion!!(false);h.render();h.assertFailures(1)
     }
     @Test fun unrelatedSelectionPermanentlyRetiresRequest()=Harness().use {h->
         h.start();h.state.value=h.state.value.copy(selectedOccurrence="a1",selectionIncarnation=11,clockOccurrenceRevision=1);h.render()
         assertFalse(h.valid!!());h.expected();assertFalse(h.valid!!());h.completion!!(false);h.render()
-        assertFalse(h.r.texts.contains("Seeking"));assertFalse(h.r.texts.contains("Seek not confirmed. Try again."))
+        assertFalse(h.r.texts.contains("Seeking"));h.assertFailures(0)
     }
     @Test fun sameIdAbaCannotBecomeExpectedTransition()=Harness().use {h->
         h.start();h.state.value=h.state.value.copy(selectionIncarnation=12,clockOccurrenceRevision=2);h.render()
@@ -294,7 +300,7 @@ class PlayerClockConsumerTest {
     }
     @Test fun destinationAbaRetiresAfterExpectedTransition()=Harness().use {h->
         h.start();h.expected();h.state.value=h.state.value.copy(selectionIncarnation=16,clockOccurrenceRevision=3);h.render()
-        assertFalse(h.valid!!());h.completion!!(false);h.render();assertFalse(h.r.texts.contains("Seek not confirmed. Try again."))
+        assertFalse(h.valid!!());h.completion!!(false);h.render();h.assertFailures(0)
     }
     @Test fun accountReplacementRetires()=retire {it.copy(accountEpoch=2)}
     @Test fun serviceReplacementRetires()=retire {it.copy(arrangementService="other")}
@@ -305,23 +311,23 @@ class PlayerClockConsumerTest {
     private fun retire(change:(PlaybackProjection)->PlaybackProjection)=Harness().use {h->
         h.start();h.state.value=change(h.state.value);h.render();assertFalse(h.valid!!())
         h.state.value=h.state.value.copy(accountEpoch=1,arrangementService="service",sourceQueueIncarnation="queue",sessionIdentity="redacted",source=PlaybackSource.Queue,connection=PlaybackProjection.Connection.Connected)
-        h.expected();assertFalse(h.valid!!());h.completion!!(false);h.render();assertFalse(h.r.texts.contains("Seek not confirmed. Try again."))
+        h.expected();assertFalse(h.valid!!());h.completion!!(false);h.render();h.assertFailures(0)
     }
     @Test fun modeRoundTripBeforeNextFramePermanentlyRetires()=Harness().use {h->
         h.start();val song=h.r.choices[0];val queue=h.r.choices[1]
         song();queue();h.render()
         assertFalse("two mode intents cannot revive the old receipt",h.valid!!())
         h.completion!!(false);h.advance(3000);assertFalse(h.r.seekPending);assertFalse(h.r.seekLoading)
-        assertFalse(h.r.texts.contains("Seek not confirmed. Try again."));assertEquals(1,h.commands)
+        h.assertFailures(0);assertEquals(1,h.commands)
     }
     @Test fun modeRoundTripRetires()=Harness().use {h->
         h.start();h.r.choices[0]();h.render();assertFalse(h.valid!!());h.r.choices[1]();h.render();assertFalse(h.valid!!())
-        h.completion!!(false);h.render();assertFalse(h.r.texts.contains("Seek not confirmed. Try again."));assertEquals(1,h.commands)
+        h.completion!!(false);h.render();h.assertFailures(0);assertEquals(1,h.commands)
     }
     @Test fun disposalAndRemountDoNotReviveCompletion()=Harness().use {h->
         h.start();h.mounted.value=false;h.render();assertFalse(h.valid!!())
         h.mounted.value=true;h.render();assertFalse(h.valid!!());h.completion!!(false);h.advance(3000)
         assertFalse(h.r.seekPending);assertFalse(h.r.seekLoading);assertEquals(5000L,h.r.positionMs)
-        assertFalse(h.r.texts.contains("Seek not confirmed. Try again."))
+        h.assertFailures(0)
     }
 }

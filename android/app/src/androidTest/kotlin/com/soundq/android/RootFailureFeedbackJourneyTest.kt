@@ -3,7 +3,6 @@ package com.soundq.android
 import android.content.ContentValues
 import android.os.Environment
 import android.provider.MediaStore
-import android.view.accessibility.AccessibilityEvent
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.lifecycle.Lifecycle
@@ -19,7 +18,6 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
-import java.util.concurrent.CopyOnWriteArrayList
 
 /** Mounted production root + real service + original acquisition/decoder refusal.
  * Only a generated original is created and retired after concrete drain. No supplied eligibility/error or test player. */
@@ -46,13 +44,8 @@ class RootFailureFeedbackJourneyTest {
         val version=model.graph.session.version()
         val baseline=model.playback.value.failureRevision
         assertNull(model.playback.value.error)
-        val events=CopyOnWriteArrayList<String>()
-        instrumentation.uiAutomation.setOnAccessibilityEventListener {event ->
-            if(event.eventType==AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED && event.className?.toString()=="android.widget.Toast" && event.packageName?.toString()==context.packageName) {
-                val text=event.text.joinToString(" ")
-                events.add(text);android.util.Log.i("SoundQRootFailureFixture","native Toast $text")
-            }
-        }
+        val toasts=ShownToasts()
+        val events=toasts.texts
         val name="soundq-failure-${UUID.randomUUID()}.wav"
         val resolver=context.contentResolver
         val uri=checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,ContentValues().apply {
@@ -119,7 +112,7 @@ class RootFailureFeedbackJourneyTest {
             android.util.Log.i("SoundQRootFailureFixture","baseline=$baseline first=$revision retry=${model.playback.value.failureRevision} events=${events.size} localVersion=$version")
         } catch(error:Throwable) {primary=error;throw error}
         finally {
-            instrumentation.uiAutomation.setOnAccessibilityEventListener(null)
+            toasts.close()
             try {
                 ref?.let {target ->
                     assertTrue(kotlinx.coroutines.runBlocking {model.controller.retirePhoneFile(target,version) {model.graph.session.owns(version)}})

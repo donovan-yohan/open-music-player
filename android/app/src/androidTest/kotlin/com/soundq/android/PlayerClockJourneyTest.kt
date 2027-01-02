@@ -31,6 +31,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.soundq.android.playback.*
 import com.soundq.android.product.FullPlayerClock
 import com.soundq.designsystem.*
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -51,6 +52,9 @@ internal fun SemanticsNodeInteraction.songCut(fraction:Float):Float {
 /** Compiled native consuming contract. Run only on the integration owner's fixture device. */
 class PlayerClockJourneyTest {
     @get:Rule val compose=createAndroidComposeRule<ComponentActivity>()
+    private val toasts=ShownToasts()
+    @After fun stopWatchingToasts()=toasts.close()
+    private fun places()=compose.onRoot(useUnmergedTree=true).fetchSemanticsNode().places()
     private fun captureScrub(name:String) {
         if(InstrumentationRegistry.getArguments().getString("captureScrubPreview")=="true")captureListeningStage(name)
     }
@@ -602,12 +606,16 @@ class PlayerClockJourneyTest {
         var completion:((Boolean)->Unit)?=null
         var commands=0
         compose.setContent {SoundQTheme {androidx.compose.foundation.layout.Column {FullPlayerClock(state.value) {_,_,_,valid,_,done->assertTrue(valid());commands++;completion=done}}}}
+        val before=places()
         compose.onNodeWithTag("player-clock-progress").performSemanticsAction(SemanticsActions.SetProgress){it(.5f)}
         assertQuietPending("0:10 / 0:20")
         compose.runOnIdle {state.value=state.value.copy(clockAuthority=authority.copy(owner=authority.owner.copy(revision=3)))}
         assertQuietPending("0:10 / 0:20")
         compose.runOnIdle {completion!!(false)}
-        compose.onNodeWithText("Seek not confirmed. Try again.").assertIsDisplayed()
+        compose.waitUntil(5_000) {toasts.texts==listOf("Couldn't seek")}
+        assertSettled(.25f)
+        compose.onNodeWithTag("player-clock-time").assertTextEquals("0:05 / 0:20")
+        assertEquals(before,places())
         compose.onNodeWithContentDescription("Whole queue clock").performClick()
         compose.onNodeWithContentDescription("Current song clock").performClick()
         compose.runOnIdle {assertEquals(1,commands)}
@@ -637,7 +645,7 @@ class PlayerClockJourneyTest {
         compose.runOnIdle {state.value=state.value.copy(positionMs=10000);completion!!(true)}
         assertSettled(.25f)
         compose.onNodeWithTag("player-clock-time").assertTextEquals("0:10 / 0:40")
-        compose.onNodeWithText("Seek not confirmed. Try again.").assertDoesNotExist()
+        assertEquals(emptyList<String>(),toasts.settled())
     }
     @Test fun expectedDestinationStaysSeekingUntilFailedReceipt()=destinationReceipt(false)
     @Test fun expectedDestinationStaysSeekingUntilSuccessfulReceipt()=destinationReceipt(true)
@@ -654,6 +662,7 @@ class PlayerClockJourneyTest {
             }
         }}}
         compose.onNodeWithContentDescription("Whole queue clock").performClick()
+        val before=places()
         compose.onNodeWithTag("player-clock-progress").performSemanticsAction(SemanticsActions.SetProgress){it(.8125f)}
         assertQuietPending("0:32 / 0:40")
         compose.runOnIdle {
@@ -664,8 +673,9 @@ class PlayerClockJourneyTest {
         assertQuietPending("0:32 / 0:40")
         compose.runOnIdle {assertTrue(validity!!());assertEquals(1,requests);completion!!(ok)}
         assertSettled(.8125f)
-        if(ok)compose.onNodeWithText("Seek not confirmed. Try again.").assertDoesNotExist()
-        else compose.onNodeWithText("Seek not confirmed. Try again.").assertIsDisplayed()
+        if(ok)assertEquals(emptyList<String>(),toasts.settled())
+        else compose.waitUntil(5_000) {toasts.texts==listOf("Couldn't seek")}
+        assertEquals(before,places())
     }
     @Test fun expectedDestinationThenSameIdAbaRetiresHeldReceipt() {
         val authority=PlaybackClockAuthority(ClockOwner("service",1,"queue",2,"b"),listOf(ClockSpan("a1",10000),ClockSpan("b",20000),ClockSpan("a2",10000)))
@@ -681,7 +691,7 @@ class PlayerClockJourneyTest {
         assertSettled(.75f)
         compose.runOnIdle {assertFalse(validity!!());completion!!(false)}
         assertSettled(.75f)
-        compose.onNodeWithText("Seek not confirmed. Try again.").assertDoesNotExist()
+        assertEquals(emptyList<String>(),toasts.settled())
     }
     private fun assertSettled(fraction:Float) {
         val rail=compose.onNodeWithTag("player-clock-progress").assertIsEnabled()
@@ -754,10 +764,48 @@ class PlayerClockJourneyTest {
         compose.runOnIdle {assertEquals(listOf(ClockDestination("a2",2500)),requests);assertEquals(0,transport)}
         compose.onNodeWithContentDescription("Current song clock").performClick()
         compose.onNodeWithTag("player-clock-time").assertTextEquals("0:05 / 0:20")
+        val known=places()
         compose.runOnIdle {state.value=state.value.copy(clockAuthority=null)}
         compose.onNodeWithContentDescription("Whole queue clock").performClick()
         compose.onNodeWithTag("player-clock-time").assertTextEquals("— / —")
         compose.onNodeWithTag("player-clock-progress").assertIsNotEnabled()
-        compose.onNodeWithText("Queue clock unavailable").assertIsDisplayed()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription,"Duration unavailable"))
+        samePlaces("An unknown time is a dash, not another line",known,places())
+        compose.onNodeWithContentDescription("Current song clock").performClick()
+        compose.runOnIdle {state.value=state.value.copy(durationMs=0)}
+        compose.onNodeWithTag("player-clock-time").assertTextEquals("0:05 / —")
+        samePlaces("only the length is unknown",known,places())
+        assertEquals(emptyList<String>(),toasts.settled())
+    }
+
+    /** The whole player, so a line anywhere in it that pushes something else is caught. */
+    @Test fun failedSeekIsOneToastAndMovesNothingInThePlayer() {
+        val authority=PlaybackClockAuthority(ClockOwner("service",1,"queue",2,"b"),listOf(ClockSpan("b",20_000),ClockSpan("c",10_000)))
+        val state=mutableStateOf(PlaybackProjection(connection=PlaybackProjection.Connection.Connected,selectedOccurrence="b",
+            positionMs=5_000,durationMs=20_000,accountEpoch=1,arrangementService="service",sourceQueueIncarnation="queue",clockAuthority=authority))
+        var complete:((Boolean)->Unit)?=null
+        compose.setContent {SoundQTheme {SoundQFullPlayerContent("A song","Artist",false,true,false,5_000,20_000,"b",
+            {},{},{},{},onPrevious={},onNext={},canNext=true,onShuffle={},onRepeat={},clockContent={FullPlayerClock(state.value) {_,_,_,valid,_,finish->
+            assertTrue(valid());complete=finish
+        }})}}
+        for(clock in listOf("Current song clock" to "0:05 / 0:20","Whole queue clock" to "0:05 / 0:30")) {
+            compose.onNodeWithContentDescription(clock.first).performClick()
+            val before=places()
+            val said=toasts.texts.size
+            assertTrue("The player is not mounted: ${before.keys}",before.keys.containsAll(listOf("player-artwork","A song","player-clock-progress","Play","Open listening queue")))
+            compose.mainClock.autoAdvance=false
+            try {
+                compose.onNodeWithTag("player-clock-progress").performSemanticsAction(SemanticsActions.SetProgress){it(.5f)}
+                compose.mainClock.advanceTimeBy(64);compose.waitForIdle()
+                assertEquals("while it seeks",before,places())
+                compose.mainClock.advanceTimeBy(3_200);compose.waitForIdle()
+                assertEquals("while it seeks for long",before,places()-"playback-seek-shimmer")
+            } finally {compose.mainClock.autoAdvance=true}
+            compose.runOnIdle {complete!!(false)}
+            compose.waitUntil(5_000) {toasts.texts.size>said}
+            assertEquals("after it failed",before,places())
+            compose.onNodeWithTag("player-clock-time").assertTextEquals(clock.second)
+            assertEquals("Couldn't seek",toasts.settled().drop(said).single())
+        }
     }
 }

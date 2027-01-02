@@ -91,4 +91,62 @@ class PlayerFailureFeedbackTest {
         assertEquals(1,ShadowToast.shownToastCount())
         feedback.close()
     }
+    @Test fun aFailedSeekIsSaidOnceAndOnlyANewOwnerTakesItAway() {
+        ShadowToast.reset()
+        val feedback=PlayerFailureFeedback(RuntimeEnvironment.getApplication())
+        feedback.observe(owner(),0,null,true)
+        feedback.seekStarted()(true)
+        assertEquals("Couldn't seek",ShadowToast.getTextOfLatestToast())
+        val first=ShadowToast.getLatestToast()
+        repeat(50) {feedback.observe(owner(),0,null,true)} // a healthy song keeps publishing
+        assertEquals(1,ShadowToast.shownToastCount())
+        assertFalse(org.robolectric.Shadows.shadowOf(first).isCancelled)
+        feedback.seekStarted()(true)
+        assertEquals(2,ShadowToast.shownToastCount())
+        assertTrue("Two failures in a row replace each other",org.robolectric.Shadows.shadowOf(first).isCancelled)
+        feedback.observe(owner(2),0,null,true)
+        assertTrue("Another song takes it away",org.robolectric.Shadows.shadowOf(ShadowToast.getLatestToast()).isCancelled)
+        feedback.close()
+    }
+    @Test fun aSeekThatRunsIntoAPlaybackErrorIsOneToast() {
+        ShadowToast.reset()
+        val feedback=PlayerFailureFeedback(RuntimeEnvironment.getApplication())
+        feedback.observe(owner(),0,null,true)
+        val ended=feedback.seekStarted()
+        repeat(3) {feedback.observe(owner(),1,"decoder",true)}
+        assertEquals(0,ShadowToast.shownToastCount())
+        ended(true)
+        repeat(3) {feedback.observe(owner(),1,"decoder",true)}
+        assertEquals("Couldn't seek",ShadowToast.getTextOfLatestToast())
+        assertEquals(1,ShadowToast.shownToastCount())
+        // The seek landed, or the page that asked left: the playback error still has to be said.
+        val landed=feedback.seekStarted()
+        feedback.observe(owner(),2,"decoder",true)
+        landed(false)
+        assertEquals("decoder",ShadowToast.getTextOfLatestToast())
+        assertEquals(2,ShadowToast.shownToastCount())
+        landed(true)
+        assertEquals("A result is used once",2,ShadowToast.shownToastCount())
+        feedback.close()
+    }
+    @Test fun backgroundAndReplacedSeeksStaySilent() {
+        ShadowToast.reset()
+        val feedback=PlayerFailureFeedback(RuntimeEnvironment.getApplication())
+        feedback.observe(owner(),0,null,true)
+        val away=feedback.seekStarted()
+        feedback.observe(owner(),0,null,false)
+        away(true)
+        feedback.observe(owner(),0,null,true)
+        assertEquals(0,ShadowToast.shownToastCount())
+        val replaced=feedback.seekStarted()
+        val latest=feedback.seekStarted()
+        replaced(true)
+        assertEquals(0,ShadowToast.shownToastCount())
+        latest(true)
+        assertEquals(1,ShadowToast.shownToastCount())
+        val closed=feedback.seekStarted()
+        feedback.close()
+        closed(true)
+        assertEquals(1,ShadowToast.shownToastCount())
+    }
 }

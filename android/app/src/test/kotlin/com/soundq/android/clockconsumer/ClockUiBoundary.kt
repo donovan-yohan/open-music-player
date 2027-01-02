@@ -32,7 +32,14 @@ internal class Recording {
     var seekLoading=false
     var songStartsMs:List<Long> = emptyList()
     var previewTrack:PlaybackScrubTrack?=null
+    val failures=FailureToasts()
 }
+/** What the clock tells the app's toast owner. PlayerFailureFeedbackTest proves the toast itself. */
+internal class FailureToasts {
+    var started=0;var ended=0;var failed=0
+    fun seekStarted():(Boolean)->Unit {started++;return {if(it)failed++;ended++}}
+}
+@Composable internal fun failureToasts()=LocalRecording.current.failures
 internal val LocalRecording=staticCompositionLocalOf<Recording>{error("No recording")}
 @Composable @NonRestartableComposable internal fun Row(modifier:Modifier,verticalAlignment:Int,content:@Composable ()->Unit)=content()
 @Composable @NonRestartableComposable internal fun Box(modifier:Modifier,contentAlignment:Int,content:@Composable ()->Unit) {
