@@ -26,7 +26,7 @@ func TestStoredEditionsMatchLiveOnes(t *testing.T) {
 	mixed["pregap"] = ct.Track(0, 3, ct.Object{"title": "Hidden"})
 	mixed["data-tracks"] = []any{ct.Track(4, 4, ct.Object{"title": "Video"})}
 	deluxe := ct.Edition(2, "2026-02-14", "JP", ct.Disc(1, "CD", ct.Track(1, 1, nil)), ct.Disc(2, "", ct.Track(1, 5, nil)), ct.Disc(3, "CD"))
-	deluxe["title"], deluxe["disambiguation"], deluxe["artist-credit"] = "Harbour (deluxe)", "deluxe", ct.Credited("Act", "Friends")
+	deluxe["title"], deluxe["disambiguation"], deluxe["artist-credit"] = "Lantern (deluxe)", "deluxe", ct.Credited("Act", "Friends")
 	crowd := ct.Credited(strings.Split(strings.Repeat("a b c d ", 10), " ")[:40]...)
 	bare := ct.Edition(5, "", "", ct.Disc(1, "", ct.Track(1, 1, ct.Object{"artist-credit": crowd})))
 	delete(bare, "status")

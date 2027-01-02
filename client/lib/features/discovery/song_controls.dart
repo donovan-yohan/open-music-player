@@ -27,12 +27,18 @@ class SongControl {
       required this.onTap,
       required this.focusNode,
       this.trackId,
-      this.status});
+      this.durationMs,
+      this.status,
+      String? spokenStatus})
+      : spokenStatus = spokenStatus ?? status;
   final List<Widget> actions;
   final VoidCallback onTap;
   final FocusNode focusNode;
   final int? trackId;
-  final String? status;
+
+  /// The saved copy's own length, or else the catalog's.
+  final int? durationMs;
+  final String? status, spokenStatus;
 }
 
 /// Owns a song's two controls. Tapping a saved song plays it. Tapping any
@@ -76,9 +82,9 @@ class _SongControlsState extends State<SongControls> {
     final attention = adds.attention;
     final place =
         GoRouter.maybeOf(context)?.routerDelegate.currentConfiguration;
-    final problem = await adds.add(_song);
+    final answer = await adds.add(_song);
     if (const {DiscoverProblem.noSource, DiscoverProblem.sourcesDown}
-            .contains(problem?.problem) &&
+            .contains(answer.refusal?.problem) &&
         mounted &&
         adds.attention == attention &&
         _inView(place)) {
@@ -122,16 +128,32 @@ class _SongControlsState extends State<SongControls> {
   }
 
   Future<void> _play(int trackId) async {
-    _adds.attend();
+    final adds = _adds..attend();
+    final song = _song;
     final playback = context.read<PlaybackState?>();
-    if (playback == null || _playing || !_song.api.isCurrent) return;
+    if (playback == null || _playing || !song.api.isCurrent) return;
     _playing = true;
     try {
+      await adds.measure([trackId]);
+      if (!mounted || !song.api.isCurrent) return;
       await withPlaybackResumeFeedback(
-          context, playback, () => playback.playTrack(_song.payload(trackId)));
+          context,
+          playback,
+          () => playback.playTrack(song.payload(trackId,
+              lengthMs: adds.lengthOf(trackId, song.durationMs))));
     } finally {
       _playing = false;
     }
+  }
+
+  Future<void> _playNext(int trackId) async {
+    final adds = _adds;
+    final song = _song;
+    final playback = context.read<PlaybackState>();
+    await adds.measure([trackId]);
+    if (!song.api.isCurrent) return;
+    await playback.playNext(song.payload(trackId,
+        lengthMs: adds.lengthOf(trackId, song.durationMs)));
   }
 
   /// A published catalog's own copy, as it has always played.
@@ -165,6 +187,13 @@ class _SongControlsState extends State<SongControls> {
   bool get _keeps => _song.entry?.canSave == true;
 
   List<SongMenuItem> _items(int? trackId, AddPhase? phase) => [
+        if (trackId != null && phase == AddPhase.failed)
+          (
+            icon: Icons.refresh,
+            label: DiscoverCopy.retry,
+            onTap: () =>
+                unawaited(_adds.add(_song, url: _adds[_song.mbid]?.url))
+          ),
         if (trackId == null && !_keeps) ...[
           if (phase != AddPhase.adding)
             (
@@ -189,8 +218,7 @@ class _SongControlsState extends State<SongControls> {
           (
             icon: Icons.playlist_play,
             label: DiscoverCopy.playNext,
-            onTap: () => unawaited(
-                context.read<PlaybackState>().playNext(_song.payload(trackId)))
+            onTap: () => unawaited(_playNext(trackId))
           ),
           (
             icon: Icons.playlist_add,
@@ -198,6 +226,12 @@ class _SongControlsState extends State<SongControls> {
             onTap: () => unawaited(showAddToPlaylistSheet(context,
                 playlistService: PlaylistService(api: _song.api.client),
                 trackIds: [trackId]))
+          ),
+          // The way to mend a bad recording.
+          (
+            icon: Icons.library_music_outlined,
+            label: DiscoverCopy.chooseSource,
+            onTap: () => unawaited(_choose())
           ),
         ],
         if (!widget.onAlbumPage && _song.release != null)
@@ -241,7 +275,9 @@ class _SongControlsState extends State<SongControls> {
 
   Widget _buildRow(BuildContext context) {
     final trackId = _adds.trackOf(_song);
-    final phase = trackId == null ? _adds[_song.mbid]?.phase : null;
+    final add = _adds[_song.mbid];
+    // A saved song shows only what its listener chose for it since.
+    final phase = trackId == null || add?.url != null ? add?.phase : null;
     final items = _items(trackId, phase);
     final title = _song.title;
     final more = DiscoverIconButton(
@@ -254,25 +290,31 @@ class _SongControlsState extends State<SongControls> {
         context,
         SongControl(
             trackId: trackId,
+            durationMs: _adds.lengthOf(trackId, _song.durationMs),
             focusNode: _row,
             status: switch (phase) {
               AddPhase.needsSource => DiscoverCopy.needsSource,
+              AddPhase.failed when trackId != null =>
+                DiscoverCopy.couldNotReplace,
               AddPhase.failed => DiscoverCopy.couldNotAdd,
               _ => null,
             },
+            spokenStatus: phase == AddPhase.failed && trackId != null
+                ? DiscoverCopy.couldNotReplaceSong(title)
+                : null,
             onTap: () => trackId != null
                 ? _play(trackId)
                 : _song.catalogCopy
                     ? _playCatalog()
                     : _openMenu(items),
             actions: [
-              if (trackId != null)
+              if (phase == AddPhase.adding)
+                DiscoverStatusCell.busy(DiscoverCopy.addingSpoken(title))
+              else if (trackId != null)
                 DiscoverStatusCell.saved(DiscoverCopy.addedSpoken(title))
               else if (_keeps)
                 CatalogSaveButton(
                     key: ObjectKey(_song.entry), entry: _song.entry!)
-              else if (phase == AddPhase.adding)
-                DiscoverStatusCell.busy(DiscoverCopy.addingSpoken(title))
               else
                 DiscoverIconButton(
                     icon: Icons.add,
@@ -542,22 +584,31 @@ class ClosesWithPage extends StatefulWidget {
   State<ClosesWithPage> createState() => _ClosesWithPageState();
 }
 
+/// Takes the sheet or panel [context] is in off the screen, and nothing else if
+/// it is gone already.
+void closeSheet(BuildContext context) {
+  final route = ModalRoute.of(context);
+  if (route?.isActive == true) Navigator.of(context).removeRoute(route!);
+}
+
 class _ClosesWithPageState extends State<ClosesWithPage> {
   Object? _opened;
   @override
   void initState() {
     super.initState();
-    _opened = widget.router?.routerDelegate.currentConfiguration;
+    _opened = _page;
     widget.router?.routerDelegate.addListener(_moved);
   }
 
+  /// A search keeps its words in the address, so the address can change while
+  /// the page stays.
+  Object? get _page {
+    final top = widget.router?.routerDelegate.currentConfiguration.lastOrNull;
+    return (top?.pageKey, top?.matchedLocation);
+  }
+
   void _moved() {
-    if (!mounted ||
-        widget.router?.routerDelegate.currentConfiguration == _opened) {
-      return;
-    }
-    final route = ModalRoute.of(context);
-    if (route?.isActive == true) Navigator.of(context).removeRoute(route!);
+    if (mounted && _page != _opened) closeSheet(context);
   }
 
   @override

@@ -251,6 +251,63 @@ final class AddReceipt {
   final int? trackId;
 }
 
+/// A download of a catalog song, which the server goes on with when the page
+/// that asked for it is gone.
+final class RecordingDownload {
+  RecordingDownload._(
+      this.jobId,
+      this.status,
+      this.trackId,
+      this.url,
+      this.at,
+      this.mbid,
+      this.title,
+      this.artist,
+      this.album,
+      this.edition,
+      this.coverUrl,
+      this.durationMs);
+
+  /// Null for an ordinary link, which names no song, and for anything unread.
+  static RecordingDownload? _parse(Object? json) {
+    try {
+      final job = json as Map<String, dynamic>;
+      final song = job['recording'] as Map<String, dynamic>?;
+      if (song == null) return null;
+      return RecordingDownload._(
+          _text(job['job_id']),
+          _text(job['status']),
+          job['track_id'] == null ? null : _id(job['track_id']),
+          song['chosen'] == 'listener' ? _some(job['url']) : null,
+          DateTime.parse(_text(job['created_at'])),
+          _uuidOf(song['mbid']),
+          _text(song['title']),
+          _some(song['artist']),
+          _some(song['album']),
+          EditionId.tryParse(_some(song['editionMbid'])),
+          _some(song['coverArtUrl']),
+          _length(song['durationMs']));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  final String jobId, status, mbid, title;
+  final int? trackId, durationMs;
+  final DateTime at;
+  final String? artist, album, coverUrl;
+  final EditionId? edition;
+
+  /// The upload the listener chose. Null when the server matched one.
+  final String? url;
+  bool get failed => status == 'failed';
+  bool get complete => status == 'complete';
+
+  /// The server lists jobs in no order, and times have whole seconds.
+  bool replaces(RecordingDownload other) =>
+      at.isAfter(other.at) || at == other.at && other.failed && !failed;
+}
+
 /// The music questions of Discover. The server owns the lookup order and every
 /// music fact, so nothing here names a catalog, an index or MusicBrainz.
 extension DiscoverMusicApi on CatalogApi {
@@ -351,10 +408,9 @@ extension DiscoverMusicApi on CatalogApi {
             json['editionsTruncated'] == true,
             List.unmodifiable((json['tracks'] as List)
                 .map((track) => ReleaseTrack._parse(track))));
-        if (page.group != group ||
-            (edition != null && page.edition.id != edition)) {
-          _invalid();
-        }
+        // A release that was merged into another answers as that one. An edition
+        // is never anything but itself.
+        if (edition != null && page.edition.id != edition) _invalid();
         return page;
       });
 
@@ -388,6 +444,7 @@ extension DiscoverMusicApi on CatalogApi {
   Future<SongUploads> uploadsFor(String recording,
           {String? query,
           UploadProvider? provider,
+          EditionId? edition,
           String? indexRef,
           required bool Function() current,
           required CancelToken cancel}) =>
@@ -397,6 +454,7 @@ extension DiscoverMusicApi on CatalogApi {
                 query: {
                   if (query != null) 'q': query,
                   if (provider != null) 'provider': provider.name,
+                  if (edition != null) 'editionMbid': edition.value,
                   if (indexRef != null) 'indexRef': indexRef,
                 },
                 accepts: const {200},
@@ -436,6 +494,62 @@ extension DiscoverMusicApi on CatalogApi {
         if (json['recordingMbid'] != recording) _invalid();
         final track = json.containsKey('trackId') ? _id(json['trackId']) : null;
         return AddReceipt._(track == null ? _text(json['jobId']) : null, track);
+      });
+
+  /// The newest download of each catalog song.
+  Future<Map<String, RecordingDownload>> recordingDownloads(
+          {required bool Function() current}) =>
+      _discover(() async {
+        final json =
+            await _json('/downloads', accepts: const {200}, current: current);
+        final newest = <String, RecordingDownload>{};
+        for (final row in json['jobs'] as List? ?? const []) {
+          final job = RecordingDownload._parse(row);
+          if (job == null) continue;
+          final other = newest[job.mbid];
+          if (other == null || job.replaces(other)) newest[job.mbid] = job;
+        }
+        return newest;
+      });
+
+  /// The Library's own copy of a song that no page has named yet.
+  Future<int?> copyOf(String recording, String title,
+          {required bool Function() current}) =>
+      _discover(() async {
+        final json = await _json('/library',
+            query: {
+              'q': title,
+              'limit': 50,
+              'fields': 'id,recording_mbid,mb_recording_id'
+            },
+            accepts: const {200},
+            current: current);
+        for (final row in json['tracks'] as List? ?? const []) {
+          if ((row['recording_mbid'] ?? row['mb_recording_id']) == recording) {
+            return _id(row['id']);
+          }
+        }
+        return null;
+      });
+
+  /// How long saved copies really are: one of them, or those of an album.
+  Future<Map<int, int>> savedLengths(
+          {int? trackId, String? album, required bool Function() current}) =>
+      _discover(() async {
+        final json = await _json('/library',
+            query: {
+              if (trackId != null) 'track_id': trackId,
+              if (album != null) ...{'album': album, 'limit': 200},
+              'fields': 'id,duration_ms'
+            },
+            accepts: const {200},
+            // Play waits for this, and can do without it.
+            budget: const Duration(seconds: 5),
+            current: current);
+        return {
+          for (final row in json['tracks'] as List? ?? const [])
+            if (_length(row['duration_ms']) case final ms?) _id(row['id']): ms
+        };
       });
 
   Future<({String status, int? trackId})> addJob(String jobId,

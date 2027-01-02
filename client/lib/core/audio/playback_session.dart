@@ -399,6 +399,7 @@ class MixSession {
   MixSession normalizedForQueue(List<MediaItem> queue,
       {int? replacedSourceIndex,
       Set<int> replacedSourceIndices = const {},
+      bool newCopies = false,
       bool reflowTempoChanges = true}) {
     var cursorMs = 0;
     var nextOrdinal = nextClipOrdinal;
@@ -419,7 +420,8 @@ class MixSession {
               timelineStartMs: cursorMs,
             )
           : existing.reconciledWithMediaItem(item,
-              retainPreviousAnalysis: !sourceReplaced);
+              retainPreviousAnalysis: !sourceReplaced,
+              newCopy: newCopies && sourceReplaced);
       if (existing == null) firstNewIndex ??= i;
       // A descriptor replacement invalidates derived knowledge only. It is
       // not a new tempo edit and must not reflow the Queue's placements.
@@ -1192,11 +1194,16 @@ class MixSessionClip {
         timelineStartMs: timelineStartMs,
       );
 
+  /// A [newCopy] is another recording file. Where the old one played to its
+  /// end, so does this one, however long it is.
   MixSessionClip reconciledWithMediaItem(MediaItem item,
-      {bool retainPreviousAnalysis = true}) {
+      {bool retainPreviousAnalysis = true, bool newCopy = false}) {
     final itemDurationMs = item.duration?.inMilliseconds ?? 0;
+    final toTheEnd =
+        newCopy && itemDurationMs > 0 && sourceEndMs >= sourceDurationMs;
     final durationMs = switch (itemDurationMs) {
       <= 0 => sourceDurationMs,
+      _ when toTheEnd => itemDurationMs,
       _
           when sourceEndMs > itemDurationMs &&
               sourceEndMs - itemDurationMs <= _wholeSecondDurationToleranceMs =>
@@ -1208,7 +1215,7 @@ class MixSessionClip {
       trackId: item.id,
       sourceDurationMs: durationMs,
       sourceStartMs: sourceStartMs,
-      sourceEndMs: math.min(sourceEndMs, durationMs),
+      sourceEndMs: toTheEnd ? durationMs : math.min(sourceEndMs, durationMs),
       timelineStartMs: timelineStartMs,
     );
     final refreshedTempo = _tempoForMediaItem(item);

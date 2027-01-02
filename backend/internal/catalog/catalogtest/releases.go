@@ -52,13 +52,13 @@ func Disc(position int, format string, tracks ...any) Object {
 }
 
 func Edition(n int, date, country string, media ...any) Object {
-	return Object{"id": EditionID(n), "title": "Harbour", "artist-credit": Credited("Act"), "date": date, "country": country, "status": "Official",
+	return Object{"id": EditionID(n), "title": "Lantern", "artist-credit": Credited("Act"), "date": date, "country": country, "status": "Official",
 		"disambiguation": "", "media": append([]any{}, media...)}
 }
 
 // ReleaseGroup has its editions beside it, which MusicBrainz sends the other way around.
 func ReleaseGroup(n int, kind string, editions ...Object) Object {
-	return Object{"id": GroupID(n), "title": "Harbour", "primary-type": kind, "first-release-date": "2025-12-01", "artist-credit": Credited("Act"), "releases": append([]Object{}, editions...)}
+	return Object{"id": GroupID(n), "title": "Lantern", "primary-type": kind, "first-release-date": "2025-12-01", "artist-credit": Credited("Act"), "releases": append([]Object{}, editions...)}
 }
 
 // Exported turns a group into the rows catalog-export writes for it. An artist

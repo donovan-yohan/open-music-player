@@ -7,6 +7,7 @@ import 'package:open_music_player/features/discovery/choose_source.dart';
 import 'package:open_music_player/features/discovery/discover_copy.dart';
 import 'package:open_music_player/features/discovery/discover_rows.dart';
 import 'package:open_music_player/features/discovery/discover_widgets.dart';
+import 'package:open_music_player/features/discovery/personal_picks.dart';
 import 'package:open_music_player/features/discovery/upload_row.dart';
 
 import 'support/catalog_fixture.dart' show jsonReply, oldCatalogRoute;
@@ -213,6 +214,47 @@ void main() {
       await rest(tester);
       expect(bench.asked('/discovery/search').last.queryParameters['q'],
           'KiiiKiii Pop Off Pop Off');
+      await closeDiscover(tester);
+    });
+
+    testWidgets('$at: a new account is told how picks come about',
+        (tester) async {
+      const line = 'Save a song and picks for you show up here.';
+      final held = Completer<void>();
+      final server = Landing()
+        ..add = ((_) => accepted('job-1'))
+        ..shelf = () async {
+          await held.future;
+          return picks([], source: 'none', status: 'no_profile', refs: false);
+        };
+      await openDiscover(tester, server.call, size: size);
+      // Not while it is unknown.
+      expect(find.text(line), findsNothing);
+      held.complete();
+      await rest(tester);
+      expect(find.text(line), findsOneWidget);
+      for (final other in [Image, OutlinedButton, FilledButton, TextButton]) {
+        expect(
+            find.descendant(
+                of: find.byType(PersonalPicksSection),
+                matching: find.byType(other)),
+            findsNothing);
+      }
+      // A first song brings them, and the line stays until they are there.
+      await searchMusic(tester, 'pop off');
+      await tapAdd(tester);
+      await tester.tap(find.byTooltip(DiscoverCopy.clearSearch));
+      await rest(tester);
+      final answer = Completer<ResponseBody>();
+      server
+        ..shelf = (() => answer.future)
+        ..jobs = () => job('job-1', 'complete', trackId: 41);
+      await rest(tester, 2500);
+      expect(find.text(line), findsOneWidget);
+      answer.complete(picks([extra(1)]));
+      await rest(tester);
+      expect(find.text(line), findsNothing);
+      expect(rowOf('Song 1'), findsOneWidget);
       await closeDiscover(tester);
     });
 

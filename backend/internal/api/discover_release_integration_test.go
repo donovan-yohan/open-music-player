@@ -68,9 +68,9 @@ func (r *fakeReleases) GetEditionTracklist(_ context.Context, id uuid.UUID) (*mu
 func TestDiscoverReleasePage(t *testing.T) {
 	group, artist := uuid.NewString(), uuid.NewString()
 	edition := func(date, country string, formats ...string) musicbrainz.DiscoverEdition {
-		return musicbrainz.DiscoverEdition{ReleaseMBID: uuid.NewString(), ReleaseGroupMBID: group, Title: "Harbour (CD)", Artist: "Act", Status: "Official",
+		return musicbrainz.DiscoverEdition{ReleaseMBID: uuid.NewString(), ReleaseGroupMBID: group, Title: "Lantern (CD)", Artist: "Act", Status: "Official",
 			Date: date, Country: country, Formats: formats, DiscCount: 1, CoverArtURL: "https://fixture.invalid/front",
-			Group: musicbrainz.DiscoverEditionGroup{Title: "Harbour", Artist: "Act", ReleaseType: "EP", FirstReleaseDate: "2026-08-10", ArtistCredits: []musicbrainz.ArtistCredit{{MBID: artist, Name: "Act"}}}}
+			Group: musicbrainz.DiscoverEditionGroup{Title: "Lantern", Artist: "Act", ReleaseType: "EP", FirstReleaseDate: "2026-08-10", ArtistCredits: []musicbrainz.ArtistCredit{{MBID: artist, Name: "Act"}}}}
 	}
 	later, original, busy := edition("2026-09-22", "KR", "CD"), edition("2026-08-10", "XW", "Digital Media"), edition("2027-01-01", "JP")
 	eight := 8
@@ -111,7 +111,7 @@ func TestDiscoverReleasePage(t *testing.T) {
 
 	w := f.send(f.account, "discover/releases/"+group, nil)
 	edition0 := `{"releaseMbid":"` + original.ReleaseMBID + `","date":"2026-08-10","country":"XW","formats":["Digital Media"],"disambiguation":"","discCount":1`
-	want := `{"releaseGroupMbid":"` + group + `","title":"Harbour","artist":"Act","artistCredits":[{"mbid":"` + artist + `","name":"Act"}],"releaseType":"EP","releaseDate":"2026-08-10",` +
+	want := `{"releaseGroupMbid":"` + group + `","title":"Lantern","artist":"Act","artistCredits":[{"mbid":"` + artist + `","name":"Act"}],"releaseType":"EP","releaseDate":"2026-08-10",` +
 		`"edition":` + edition0 + `,"trackCount":2,"coverArtUrl":"https://fixture.invalid/front"},"editions":[{"releaseMbid":"` + later.ReleaseMBID + `","date":"2026-09-22","country":"KR","formats":["CD"],"disambiguation":"","discCount":1,"trackCount":8},` +
 		edition0 + `},{"releaseMbid":"` + busy.ReleaseMBID + `","date":"2027-01-01","country":"JP","formats":[],"disambiguation":"","discCount":1}],"editionsTruncated":false,"tracks":[` +
 		`{"disc":1,"position":0,"number":"A","kind":"pregap","title":"Hidden","artist":"Act","recordingMbid":"` + second.MBID + `","durationMs":141285},` +
@@ -124,7 +124,7 @@ func TestDiscoverReleasePage(t *testing.T) {
 	if page := get(f.other, "", 200); page.Tracks[1].TrackID != 0 {
 		t.Fatal("showed another account's copy")
 	}
-	if page := get(f.account, "?edition="+later.ReleaseMBID, 200); page.Edition.ReleaseMBID != later.ReleaseMBID || page.Title != "Harbour" || len(page.Editions) != 3 || page.Tracks[0].Title != "Undertow" {
+	if page := get(f.account, "?edition="+later.ReleaseMBID, 200); page.Edition.ReleaseMBID != later.ReleaseMBID || page.Title != "Lantern" || len(page.Editions) != 3 || page.Tracks[0].Title != "Undertow" {
 		t.Fatalf("another edition: %+v", page)
 	}
 
@@ -175,7 +175,7 @@ func TestDiscoverReleaseFromTheMountedFile(t *testing.T) {
 	var albums []catalog.Record
 	var rows []string
 	for _, g := range groups {
-		albums = append(albums, catalog.Record{Identity: catalog.Identity{Kind: catalog.Album, MBID: g["id"].(string), Title: "Harbour", Artist: "Act"}})
+		albums = append(albums, catalog.Record{Identity: catalog.Identity{Kind: catalog.Album, MBID: g["id"].(string), Title: "Lantern", Artist: "Act"}})
 		rows = append(rows, ct.Exported(g)...)
 	}
 	rows = append(rows, `{"merged":["`+ct.GroupID(90)+`","`+ct.GroupID(1)+`"]}`, `{"merged":["`+ct.EditionID(90)+`","`+ct.EditionID(2)+`"]}`)
@@ -213,7 +213,7 @@ func TestDiscoverReleaseFromTheMountedFile(t *testing.T) {
 		return fmt.Sprintf(`{"disc":%d,"position":%d,"number":"%s","kind":"track","title":"Song %d","artist":"Act","recordingMbid":"%s","durationMs":%d}`, disc, position, number, n, ct.RecordingID(n), 1000*n)
 	}
 	about := `{"releaseMbid":"` + ct.EditionID(1) + `","date":"2026-08-10","country":"XW","formats":["Digital Media","CD"],"disambiguation":"","discCount":2,"trackCount":3`
-	want := `{"releaseGroupMbid":"` + ct.GroupID(1) + `","title":"Harbour","artist":"Act","artistCredits":[{"mbid":"` + act + `","name":"Act"}],"releaseType":"EP","releaseDate":"2025-12-01",` +
+	want := `{"releaseGroupMbid":"` + ct.GroupID(1) + `","title":"Lantern","artist":"Act","artistCredits":[{"mbid":"` + act + `","name":"Act"}],"releaseType":"EP","releaseDate":"2025-12-01",` +
 		`"edition":` + about + `,"coverArtUrl":"https://coverartarchive.org/release/` + ct.EditionID(1) + `/front-250"},"editions":[` + about + `},` +
 		`{"releaseMbid":"` + ct.EditionID(2) + `","date":"2026-09-22","country":"KR","formats":["CD"],"disambiguation":"","discCount":1,"trackCount":1}],"editionsTruncated":false,` +
 		`"tracks":[` + line(1, 1, 1, "1") + `,` + line(1, 2, 2, "2") + `,` + line(2, 1, 1, "B1") + `]}`
@@ -232,7 +232,7 @@ func TestDiscoverReleaseFromTheMountedFile(t *testing.T) {
 	}
 	get(1, ct.EditionID(3), 404) // in the file, under another group
 	get(3, "", 404)              // no edition has a disc
-	if page := f.music(f.account, "q=harbour&kind=album", 200); len(page.Results) != 3 || page.Results[0].ReleaseType == "" {
+	if page := f.music(f.account, "q=lantern&kind=album", 200); len(page.Results) != 3 || page.Results[0].ReleaseType == "" {
 		t.Fatalf("search rows without their type: %+v", page.Results)
 	}
 	if len(live.listed)+len(live.opened) != 0 {
@@ -284,13 +284,13 @@ func TestDiscoverReleaseFromTheMountedFile(t *testing.T) {
 // One cold page is exactly two provider requests, and the second follows the first.
 func TestDiscoverReleaseUsesTwoProviderRequests(t *testing.T) {
 	group, release, song := uuid.NewString(), uuid.NewString(), uuid.NewString()
-	about := `"release-group":{"id":"` + group + `","title":"Harbour","primary-type":"EP","first-release-date":"2026"},"artist-credit":[{"artist":{"id":"` + uuid.NewString() + `","name":"Act"}}]`
+	about := `"release-group":{"id":"` + group + `","title":"Lantern","primary-type":"EP","first-release-date":"2026"},"artist-credit":[{"artist":{"id":"` + uuid.NewString() + `","name":"Act"}}]`
 	var paths []string
 	client := musicbrainz.NewClientWithTransport(nil, discoveryCatalogTransport(func(r *http.Request) (*http.Response, error) {
 		paths = append(paths, r.URL.Path)
-		body := `{"release-count":1,"release-offset":0,"releases":[{"id":"` + release + `","title":"Harbour","date":"2026-08-10","status":"Official","media":[{"format":"CD"}],` + about + `}]}`
+		body := `{"release-count":1,"release-offset":0,"releases":[{"id":"` + release + `","title":"Lantern","date":"2026-08-10","status":"Official","media":[{"format":"CD"}],` + about + `}]}`
 		if strings.HasSuffix(r.URL.Path, release) {
-			body = `{"id":"` + release + `","title":"Harbour","media":[{"position":1,"format":"CD","track-count":1,"track-offset":0,"tracks":[{"id":"` + uuid.NewString() + `","position":1,"number":"1","title":"Low Tide","recording":{"id":"` + song + `"}}]}],` + about + `}`
+			body = `{"id":"` + release + `","title":"Lantern","media":[{"position":1,"format":"CD","track-count":1,"track-offset":0,"tracks":[{"id":"` + uuid.NewString() + `","position":1,"number":"1","title":"Low Tide","recording":{"id":"` + song + `"}}]}],` + about + `}`
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 	}))

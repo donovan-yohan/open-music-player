@@ -50,7 +50,7 @@ type editionRow struct {
 
 	group         *groupRow
 	credit        int64
-	cancelled     bool
+	canceled      bool
 	barcode       sql.NullString
 	shown, sorted event
 	discs         []disc
@@ -221,7 +221,7 @@ func readEditions(ctx context.Context, tx *sql.Tx, countries map[int64]country, 
  WHERE r.release_group=ANY($1) ORDER BY r.id`, []any{pq.Array(groupIDs)}, func(scan scanFunc) error {
 		r := &editionRow{Media: []mediumRow{}, discs: []disc{}, shown: undated, sorted: undated}
 		var id, group int64
-		if err := scan(&id, &group, &r.ID, &r.Title, &r.credit, &r.Status, &r.cancelled, &r.barcode, &r.Disambiguation); err != nil {
+		if err := scan(&id, &group, &r.ID, &r.Title, &r.credit, &r.Status, &r.canceled, &r.barcode, &r.Disambiguation); err != nil {
 			return err
 		}
 		r.Title, r.group = titled(r.Title), byGroup[group]
@@ -253,7 +253,7 @@ func readEditions(ctx context.Context, tx *sql.Tx, countries map[int64]country, 
 			if cmp.Or(e.date.compare(r.sorted.date), cmp.Compare(e.bytes, r.sorted.bytes)) < 0 {
 				r.sorted = e
 			}
-			if !r.cancelled && e.date.compare(r.group.first) < 0 {
+			if !r.canceled && e.date.compare(r.group.first) < 0 {
 				r.group.first = e.date
 			}
 			return nil

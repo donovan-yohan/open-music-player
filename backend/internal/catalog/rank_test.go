@@ -185,7 +185,7 @@ func order(hits []Hit) (ids []string) {
 func TestRankForListeners(t *testing.T) {
 	band := named(Artist, "band", "The Lanterns", "", 40)
 	hit := named(Song, "hit", "Low Tide", "The Lanterns", 90, "band")
-	record := named(Album, "record", "Harbour", "The Lanterns", 60, "band")
+	record := named(Album, "record", "Lantern", "The Lanterns", 60, "band")
 	for _, tc := range []struct {
 		name, key string
 		want      []Hit
@@ -193,7 +193,7 @@ func TestRankForListeners(t *testing.T) {
 		{"a label that only tells recordings apart", "low tide", []Hit{
 			named(Song, "known", "Low Tide", "The Lanterns", 120, "band").note("You’re so very far"),
 			named(Song, "copy", "Low Tide", "The Lanterns", 1, "band"),
-			named(Song, "stage", "Low Tide", "The Lanterns", 300, "band").note("live, 1993-07-13: Harbour Hall"),
+			named(Song, "stage", "Low Tide", "The Lanterns", 300, "band").note("live, 1993-07-13: Lantern Hall"),
 		}},
 		{"a language version", "low tide", []Hit{
 			named(Song, "english", "Low Tide", "The Lanterns", 300, "band").note("English version"),

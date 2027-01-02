@@ -50,7 +50,7 @@ func TestOfflineIndexNeedsPinnedInputsNotDatabaseAccess(t *testing.T) {
 func TestTracklistsNeedTheirOwnPin(t *testing.T) {
 	dir := t.TempDir()
 	group := catalogtest.ReleaseGroup(1, "EP", catalogtest.Edition(1, "2026-02-13", "XW", catalogtest.Disc(1, "CD", catalogtest.Track(1, 1, nil))))
-	feed := catalogtest.Feed(0, 20, catalog.Record{Identity: catalog.Identity{Kind: catalog.Album, MBID: catalogtest.GroupID(1), Title: "Harbour"}})
+	feed := catalogtest.Feed(0, 20, catalog.Record{Identity: catalog.Identity{Kind: catalog.Album, MBID: catalogtest.GroupID(1), Title: "Lantern"}})
 	tracklists := catalogtest.Tracklists(20, catalogtest.Exported(group)...)
 	path, extra := filepath.Join(dir, "catalog.ndjson"), filepath.Join(dir, "tracklists.ndjson")
 	for name, data := range map[string][]byte{path: feed, extra: tracklists} {

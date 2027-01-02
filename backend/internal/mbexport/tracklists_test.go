@@ -38,9 +38,9 @@ func TestTracklists(t *testing.T) {
 		`{"release":{"id":"` + edition + `15","release-group":"` + group + `1","media":[]}}`,
 		`{"release":{"id":"` + edition + `14","release-group":"` + group + `1","media":[]}}`,
 		`{"release":{"id":"` + edition + `11","release-group":"` + group + `1","media":[{"tracks":[{"position":1,"number":"2","title":"Bloom (alt title)","artist-credit":` + both + `,` + song("1") + `]}]}}`,
-		// A cancelled edition is listed but doesn't date the group.
+		// A canceled edition is listed but doesn't date the group.
 		`{"group":{"id":"` + group + `2","title":"Seasons","first-release-date":"2027-09","artist-credit":` + both + `,"releases":[` +
-			`{"id":"` + edition + `13","title":"Cancelled","date":"1990-12-05","country":"AT","status":"Cancelled","media":[{"position":1,"track-count":0}]},` +
+			`{"id":"` + edition + `13","title":"Cancelled","date":"1990-12-05","country":"AT","status":"Cancelled","media":[{"position":1,"track-count":0}]},` + //nolint:misspell // MusicBrainz's status name.
 			`{"id":"` + edition + `12","title":"Seasons","date":"2027-09","status":"Official","media":[{"position":1,"track-count":2}]}]}}`,
 		`{"release":{"id":"` + edition + `13","release-group":"` + group + `2","media":[{}]}}`,
 		`{"release":{"id":"` + edition + `12","release-group":"` + group + `2","media":[{"tracks":[` +

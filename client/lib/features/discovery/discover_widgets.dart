@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'dart:ui' show SemanticsRole;
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -755,7 +756,15 @@ class DiscoverField extends StatelessWidget {
                     controller: controller,
                     focusNode: focusNode,
                     textAlignVertical: TextAlignVertical.center,
-                    textInputAction: TextInputAction.search,
+                    // Enter puts a phone's keyboard away. Where there is a real
+                    // one it only submits: an action that ends the editing takes
+                    // the focus out of the field, and Tab starts over.
+                    textInputAction: const {
+                      TargetPlatform.android,
+                      TargetPlatform.iOS
+                    }.contains(defaultTargetPlatform)
+                        ? TextInputAction.search
+                        : TextInputAction.unspecified,
                     onChanged: onChanged,
                     onSubmitted: onSubmitted,
                     style: text.body,

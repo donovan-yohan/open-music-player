@@ -24,7 +24,7 @@ func albumRows(groups ...ct.Object) (rows []catalog.Record) {
 	for _, g := range groups {
 		rows = append(rows, catalog.Record{Identity: catalog.Identity{Kind: catalog.Album, MBID: g["id"].(string), Title: g["title"].(string), Artist: "Act", ArtistMBIDs: []string{artist}}})
 	}
-	return append(rows, catalog.Record{Identity: catalog.Identity{Kind: catalog.Song, MBID: song, Title: "Harbour", Artist: "Act", ArtistMBIDs: []string{artist}}})
+	return append(rows, catalog.Record{Identity: catalog.Identity{Kind: catalog.Song, MBID: song, Title: "Lantern", Artist: "Act", ArtistMBIDs: []string{artist}}})
 }
 
 // withTracklists builds a file from the groups and opens it.
@@ -105,7 +105,7 @@ func TestStoredReleases(t *testing.T) {
 	}
 
 	// The type comes with a search row, and only an album has one.
-	results, err := idx.Music(t.Context(), catalog.Search{Text: "harbour", Limit: 20})
+	results, err := idx.Music(t.Context(), catalog.Search{Text: "lantern", Limit: 20})
 	types := map[string]string{}
 	for _, r := range results.Results {
 		types[r.MBID] = r.ReleaseType
@@ -250,7 +250,7 @@ func TestFilesWithoutReadableTracklists(t *testing.T) {
 	for name, idx := range map[string]*metadataindex.Index{"later": open(t, later), "older": older} {
 		live := &fake{}
 		reader := &metadataindex.ReleaseReader{Index: idx, Live: live}
-		page, err := idx.Music(t.Context(), catalog.Search{Text: "harbour", Kind: catalog.Album, Limit: 20})
+		page, err := idx.Music(t.Context(), catalog.Search{Text: "lantern", Kind: catalog.Album, Limit: 20})
 		if err != nil || len(page.Results) != 1 || page.Results[0].ReleaseType != "" || idx.HasTracklists() || idx.Info().TracklistsSHA256 != "" {
 			t.Fatalf("%s: %+v, %v; %+v", name, page, err, idx.Info())
 		}

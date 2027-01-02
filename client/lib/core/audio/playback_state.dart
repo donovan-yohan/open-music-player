@@ -213,6 +213,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   /// mutable token storage, or erase the retired account's resumable queue.
   Future<void> retireAccount() {
     _accountGeneration++;
+    _sourceResolver.forgetReplacedTracks();
     _songPage = null;
     _originTrack = null;
     _resolvingQueueEdits = 0;
@@ -2954,6 +2955,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<void> play() async {
     final returning = _catalog?.returning;
     if (returning != null && _drainingRadioEdits == null) return returning;
+    if (_holdsReplacedTracks) await _adoptReplacedTracks();
     // Explicit Play takes over an ordinary Queue before renewal waits off-lane.
     // Close can still return an installed preview, but an uninstalled preview
     // can no longer cancel or restore over this ordinary Play.
@@ -3358,6 +3360,53 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         bindRemotePlaybackItem(item.copyWith(extras: extras), descriptor);
     if (!differentRendition) copyPlaybackAnalysisOrigin(item, refreshed);
     return (item: refreshed, differentRendition: differentRendition);
+  }
+
+  /// The Library keeps [copy] where it kept track [from]. The queue plays the
+  /// new one in its place, and so does any list read before that.
+  Future<void> replaceTrack(int from, Map<String, dynamic> copy) {
+    _sourceResolver.replaceTrack(from, copy);
+    if (_originTrack == from) {
+      _originTrack = PlaybackSourceResolver.readTrackId(copy);
+      _songPage = null;
+    }
+    return _adoptReplacedTracks();
+  }
+
+  bool _adoptingTracks = false;
+
+  // A loan plays over a queue it will hand back, and an arrangement was made
+  // for the old audio. Neither is changed under the listener.
+  bool get _holdsReplacedTracks =>
+      _catalog == null &&
+      _openingCatalog == null &&
+      _mixPreview == null &&
+      _queueController.session.continuationAllowed &&
+      queue.any((item) => _sourceResolver.isReplaced(item.id));
+
+  Future<void> _adoptReplacedTracks() async {
+    if (_adoptingTracks || !_holdsReplacedTracks) return;
+    _adoptingTracks = true;
+    final account = _accountGeneration;
+    try {
+      final copies = <String, MediaItem>{};
+      for (final item in queue) {
+        if (!_sourceResolver.isReplaced(item.id) ||
+            copies.containsKey(item.id)) {
+          continue;
+        }
+        copies[item.id] = await _sourceResolver.resolveTrack({'id': item.id});
+        if (!_isCurrentAccount(account)) return;
+      }
+      await _queueController.replaceCopies((live) {
+        final copy = copies[live.id];
+        return copy == null ? null : markOrigin(copy, itemOrigin(live));
+      }, guard: () => _isCurrentAccount(account) && _holdsReplacedTracks);
+    } catch (_) {
+      // The old link plays for as long as it lasts. Play asks again.
+    } finally {
+      _adoptingTracks = false;
+    }
   }
 
   Future<void> refreshTrackAnalysis(

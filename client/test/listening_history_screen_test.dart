@@ -11,6 +11,14 @@ import 'package:open_music_player/core/services/home_service.dart';
 import 'package:open_music_player/features/settings/listening_history_screen.dart';
 
 void main() {
+  testWidgets('an empty history says so in plain words', (tester) async {
+    await tester.pumpWidget(MaterialApp(
+        home: ListeningHistoryScreen(
+            service: HomeService(_HistoryApiClient({'plays': []})))));
+    await tester.pumpAndSettle();
+    expect(find.text('Nothing played yet'), findsOneWidget);
+  });
+
   testWidgets('renders raw listening history and plays a tapped entry',
       (tester) async {
     final playback = _FakePlaybackState();
