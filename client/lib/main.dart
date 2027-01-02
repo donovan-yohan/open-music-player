@@ -9,6 +9,7 @@ import 'package:audio_service/audio_service.dart' as audio_service;
 
 import 'app/app.dart';
 import 'core/api/api_client.dart';
+import 'core/api/catalog_api.dart';
 import 'core/audio/audio_focus_coordinator.dart';
 import 'core/audio/audio_preparation_service.dart';
 import 'core/audio/library_shuffle_continuation.dart';
@@ -34,6 +35,7 @@ import 'core/download/download_state.dart';
 import 'core/services/library_service.dart';
 import 'core/services/liked_tracks_state.dart';
 import 'core/performance/performance_fixture.dart';
+import 'features/discovery/discover_adds.dart';
 
 Future<void> main() async {
   await PerformanceFixture.preflight();
@@ -149,6 +151,8 @@ Future<void> _initializeApplication() async {
     signedQueuePlayedAuth: storage,
     persistence: queuePersistence,
     accountIdProvider: currentAccountId,
+    replacedCopies: (gone) =>
+        DiscoverAdds.of(CatalogApi(apiClient)).copiesFor(gone),
     // The selected end-of-queue mode is pushed in from OpenMusicPlayerApp.
     continuationSource: LibraryShuffleContinuationSource(libraryService),
   );

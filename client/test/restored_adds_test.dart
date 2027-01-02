@@ -4,6 +4,8 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:open_music_player/core/api/catalog_api.dart';
+import 'package:open_music_player/core/audio/playback_source_resolver.dart'
+    show NewCopy;
 import 'package:open_music_player/core/auth/auth_state.dart';
 import 'package:open_music_player/features/discovery/choose_source.dart';
 import 'package:open_music_player/features/discovery/discover_adds.dart';
@@ -370,6 +372,113 @@ void main() {
     await rest(tester, 5000);
     expect(asked(), hasLength(1));
     await closeDiscover(tester);
+  });
+
+  group('copies that were replaced while the app was closed', () {
+    Map<String, dynamic> done(String id, int track, String at,
+            {String mbid = popOff, String? finished, bool named = true}) =>
+        {
+          ...download(id, 'complete',
+              mbid: mbid,
+              chosen: 'listener',
+              named: named,
+              at: '2027-01-02T$at:00Z',
+              trackId: track),
+          if (finished != null) 'completed_at': '2027-01-02T$finished:00Z',
+        };
+    Future<(Map<int, NewCopy>, CatalogWire)> ask(
+        WidgetTester tester, List<Map<String, dynamic>> jobs, Set<int> gone,
+        {int? saved}) async {
+      final server = Server()
+        ..downloads = jobs
+        ..saved = saved;
+      final wire = CatalogWire((request) => server.call(request));
+      Map<int, NewCopy>? found;
+      unawaited(DiscoverAdds.of(CatalogApi(wire.api))
+          .copiesFor(gone)
+          .then((copies) => found = copies));
+      await rest(tester);
+      return (found!, wire);
+    }
+
+    testWidgets('the one finished last is the copy, as long as its own file is',
+        (tester) async {
+      // Started first, finished last. The list has no order.
+      final (found, _) = await ask(
+          tester,
+          [
+            done('b', 88, '09:00', finished: '12:00'),
+            done('a', 9, '10:00', finished: '11:00'),
+            done('c', 7, '08:00', finished: '08:30'),
+          ],
+          {9, 7},
+          saved: 88);
+      expect(found, {
+        9: (trackId: 88, durationMs: 141000),
+        7: (trackId: 88, durationMs: 141000)
+      });
+    });
+
+    testWidgets('the one created last, where both finished at once',
+        (tester) async {
+      final (found, _) = await ask(tester, [
+        done('b', 88, '10:00', finished: '12:00'),
+        done('a', 9, '09:00', finished: '12:00'),
+      ], {
+        9
+      });
+      // The Library did not say, so the catalog has to.
+      expect(found, {9: (trackId: 88, durationMs: 141285)});
+    });
+
+    testWidgets('only the ones asked for, and never the newest itself',
+        (tester) async {
+      final jobs = [
+        done('a', 9, '09:00', finished: '09:30'),
+        done('b', 88, '10:00', finished: '10:30'),
+        {...done('d', 99, '11:00'), 'status': 'failed'},
+      ];
+      expect((await ask(tester, jobs, {5})).$1, isEmpty);
+      expect((await ask(tester, jobs, {88})).$1, isEmpty);
+      expect((await ask(tester, jobs, {9})).$1.keys, [9]);
+    });
+
+    testWidgets('one upload that was two songs says nothing', (tester) async {
+      final (found, _) = await ask(tester, [
+        done('a', 9, '09:00', finished: '09:30'),
+        done('b', 88, '10:00', finished: '10:30'),
+        done('c', 9, '11:00', finished: '11:30', mbid: uuid(3)),
+      ], {
+        9
+      });
+      expect(found, isEmpty);
+    });
+
+    testWidgets('jobs without a song say nothing', (tester) async {
+      final (found, _) = await ask(tester, [
+        done('a', 9, '09:00', finished: '09:30', named: false),
+        done('b', 88, '10:00', finished: '10:30', named: false),
+      ], {
+        9
+      });
+      expect(found, isEmpty);
+    });
+
+    testWidgets('they are in the list that is read anyway', (tester) async {
+      final server = Server()
+        ..downloads = [
+          done('a', 9, '09:00', finished: '09:30'),
+          done('b', 88, '10:00', finished: '10:30'),
+        ];
+      final bench = await openDiscover(tester, server.call);
+      final adds = DiscoverAdds.of(CatalogApi(bench.wire.api));
+      Map<int, NewCopy>? found;
+      unawaited(adds.copiesFor({9}).then((copies) => found = copies));
+      await rest(tester);
+      expect(found!.keys, [9]);
+      expect(bench.asked('/downloads'), hasLength(1));
+      await closeDiscover(tester);
+    });
   });
 }
 

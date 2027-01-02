@@ -202,6 +202,63 @@ class QueueSnapshot {
         accountId: value,
       );
 
+  /// This queue as it can play now, where item i is for row `rows[i]`. An item
+  /// for another track than its row was saved with is another copy of the song.
+  /// A current song that is gone gives its turn to the next one, and after the
+  /// last one the queue starts over.
+  QueueSnapshot playableAs(List<MediaItem> items, List<int> rows) {
+    final saved = [for (final track in tracks) '${track['id']}'];
+    final copies = {
+      for (final (i, row) in rows.indexed)
+        if (items[i].id != saved[row]) i
+    };
+    if (copies.isEmpty && rows.length == tracks.length) return this;
+    final itemFor = {for (final (i, row) in rows.indexed) row: i};
+    final order = shuffleEnabled
+        ? checkpointShuffleOrder(shuffleTraversal, session, saved)
+        : null;
+    final played = order ?? [for (var row = 0; row < tracks.length; row++) row];
+    final playOrder = played.map((row) => itemFor[row]).nonNulls.toList();
+    final turn = played.indexOf(currentIndex);
+    final current = played
+        .skip(turn)
+        .followedBy(played)
+        .map((row) => itemFor[row])
+        .nonNulls
+        .first;
+    final playable = session?.clips.length == tracks.length
+        ? session!.withPlayable(items, rows,
+            copies: copies, playOrder: order == null ? null : playOrder)
+        : null;
+    // A shorter copy has no such place, and its end would skip the song.
+    final length = playable?.clips[current].selectedDurationMs ??
+        items[current].duration?.inMilliseconds ??
+        0;
+    final keepsPlace = current == itemFor[currentIndex] &&
+        !(copies.contains(current) && positionMs >= length);
+    return QueueSnapshot(
+      tracks: [
+        for (final (i, row) in rows.indexed)
+          copies.contains(i)
+              ? {
+                  ...mediaItemToPlaybackJson(items[i]),
+                  if (tracks[row]['itemOrigin'] != null)
+                    'itemOrigin': tracks[row]['itemOrigin'],
+                }
+              : tracks[row]
+      ],
+      currentIndex: current,
+      positionMs: keepsPlace ? positionMs : 0,
+      shuffleEnabled: shuffleEnabled,
+      shuffleTraversal: order == null || playable == null
+          ? null
+          : [for (final i in playOrder) playable.clips[i].queueItemId],
+      loopMode: loopMode,
+      session: playable,
+      accountId: accountId,
+    );
+  }
+
   /// JSON string form for storage.
   String encode() => jsonEncode(toJson());
 

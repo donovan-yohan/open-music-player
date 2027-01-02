@@ -485,6 +485,33 @@ class MixSession {
     );
   }
 
+  /// This session with only the [rows] that [items] are for, and with another
+  /// copy of the same song in the items [copies]. Rows keep their identity, and
+  /// the ones that simply follow a change close up to it. [playOrder] is the
+  /// order of the items, where that is not their own.
+  MixSession withPlayable(List<MediaItem> items, List<int> rows,
+      {required Set<int> copies, List<int>? playOrder}) {
+    final kept = rows.toSet();
+    if (kept.length < clips.length) {
+      var left = this;
+      for (var row = clips.length - 1; row >= 0; row--) {
+        if (!kept.contains(row)) left = left.removeAt(row);
+      }
+      if (playOrder != null) left = left.reflowedByOrder(playOrder);
+      return left.withPlayable(
+          items, [for (var i = 0; i < items.length; i++) i],
+          copies: copies, playOrder: playOrder);
+    }
+    if (copies.isEmpty) return this;
+    return normalizedForQueue(items,
+            replacedSourceIndices: copies, newCopies: true)
+        .reflowDefaultTransitionsFrom(
+            playOrder?.indexWhere(copies.contains) ??
+                copies.reduce((a, b) => a < b ? a : b),
+            playOrder: playOrder,
+            placementBaseline: this);
+  }
+
   /// Reflow from a position in [playOrder] without changing the physical clip
   /// indices that bind the session to the Queue. When metadata changed, use
   /// the prior session to distinguish its defaults from authored placements.
