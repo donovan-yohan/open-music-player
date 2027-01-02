@@ -72,7 +72,8 @@ class ArchiveCoverTest {
             .socketFactory(archive.client.socketFactory).dns(archive.client.dns).build(), addressAllowed = { address -> address.isLoopbackAddress }) }
         archive.server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                val url = "https://${request.headers["Host"]}${request.url.encodedPath}"
+                // Not the Host header: HTTP/2 has none, and CI negotiates it where a Mac does not.
+                val url = request.url.toString()
                 asked += url
                 for (name in listOf("Authorization", "Proxy-Authorization", "Cookie", "Referer")) request.headers[name]?.let { headers += "$name: $it" }
                 return reply(url)
