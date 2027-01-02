@@ -60,10 +60,15 @@ done
 if [ -n "$flat" ]; then
   case "$last" in ytsearch*) surface=youtube;; scsearch*) surface=soundcloud;; *) surface=music;; esac
   if [ -f "$root/$surface.down" ]; then exit 1; fi
+  if [ -f "$root/$surface.bot" ]; then echo "ERROR: [youtube] x: Sign in to confirm you’re not a bot. Use --cookies" >&2; exit 1; fi
   if [ -f "$root/$surface.jsonl" ]; then cat "$root/$surface.jsonl"; fi
   exit 0
 fi
 id=${last##*[=/]}
+if [ -z "$single" ]; then echo "$id" >> "$root/attempts"; fi
+if [ -f "$root/$id.protected" ]; then echo null; echo "ERROR: [soundcloud] 1: This video is DRM protected" >&2; exit 1; fi
+if [ -f "$root/$id.bot" ]; then echo null; echo "ERROR: [youtube] $id: Sign in to confirm you’re not a bot. Use --cookies" >&2; exit 1; fi
+if [ -n "$single" ] && [ -f "$root/$id.stuck" ]; then exec sleep 30; fi
 if [ -n "$single" ]; then cat "$root/$id.json"; exit 0; fi
 if [ -f "$root/$id.flaky" ]; then rm "$root/$id.flaky"; exit 1; fi
 echo "$id" >> "$root/transfers"
@@ -209,6 +214,13 @@ func (f *addFixture) upload(id string, seconds float64, facts map[string]any) st
 	return row["webpage_url"].(string)
 }
 
+// soundcloud gives one fake SoundCloud upload its audio and facts.
+func (f *addFixture) soundcloud(slug, title, uploader string) string {
+	return f.upload(slug, 141.3, map[string]any{
+		"extractor_key": "Soundcloud", "webpage_url": "https://soundcloud.com/label/" + slug, "title": title, "uploader": uploader, "artist": nil, "album": nil,
+	})
+}
+
 func (f *addFixture) surface(name string, ids ...string) {
 	f.t.Helper()
 	var rows []byte
@@ -231,9 +243,55 @@ func (f *addFixture) mark(name string) {
 	}
 }
 
-func (f *addFixture) transfers() []string {
-	data, _ := os.ReadFile(filepath.Join(f.dir, "transfers"))
+func (f *addFixture) transfers() []string { return f.recorded("transfers") }
+
+func (f *addFixture) recorded(name string) []string {
+	data, _ := os.ReadFile(filepath.Join(f.dir, name))
 	return strings.Fields(string(data))
+}
+
+func (f *addFixture) uploads(query string) recordingUploadsResponse {
+	f.t.Helper()
+	w := f.send(f.account, "catalog/recordings/"+popOff+"/uploads"+query, nil)
+	var out recordingUploadsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != http.StatusOK {
+		f.t.Fatalf("uploads%s = %d %s", query, w.Code, w.Body)
+	}
+	return out
+}
+
+func (f *addFixture) jobs() int {
+	f.t.Helper()
+	var rows int
+	if err := f.db.QueryRow(`SELECT count(*) FROM download_jobs`).Scan(&rows); err != nil {
+		f.t.Fatal(err)
+	}
+	return rows
+}
+
+// index mounts a metadata index that holds only the fixture song, under title,
+// and returns the song's reference.
+func (f *addFixture) index(title string) string {
+	f.t.Helper()
+	path := filepath.Join(f.t.TempDir(), "index.sqlite")
+	row := catalog.Record{Identity: catalog.Identity{
+		Kind: catalog.Song, MBID: popOff, Title: title, Artist: "KiiiKiii", ArtistMBIDs: []string{"bdbc7927-6ff5-4a64-a2dd-9756323008e1"},
+		Album: "WhyKiiiKiii", AlbumMBID: whyKiiiKiii, DurationMS: 141285,
+	}, Credits: []string{"KiiiKiii"}}
+	if _, err := metadataindex.Build(f.t.Context(), path, bytes.NewReader(catalogtest.Feed(0, 1, row))); err != nil {
+		f.t.Fatal(err)
+	}
+	index, err := metadataindex.Open(f.t.Context(), path)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { _ = index.Close() })
+	page, err := index.SourceSearch(f.t.Context(), catalog.Song, title, 5, 0)
+	if err != nil || len(page.Results) != 1 {
+		f.t.Fatalf("index search: %v %v", page.Results, err)
+	}
+	f.add.Index = index
+	return page.Results[0].IndexRef
 }
 
 func (f *addFixture) request(user uuid.UUID, body any, status int) recordingAddResponse {
@@ -668,28 +726,10 @@ func TestAddRecordingWhileMusicBrainzIsBusy(t *testing.T) {
 	f.busy.Store(true)
 	f.refuse(map[string]any{"url": link}, http.StatusServiceUnavailable, "MUSIC_UNAVAILABLE")
 
-	path := filepath.Join(f.dir, "index.sqlite")
-	row := catalog.Record{Identity: catalog.Identity{
-		Kind: catalog.Song, MBID: popOff, Title: "Pop Off Pop Off", Artist: "KiiiKiii", ArtistMBIDs: []string{"bdbc7927-6ff5-4a64-a2dd-9756323008e1"},
-		Album: "WhyKiiiKiii", AlbumMBID: whyKiiiKiii, DurationMS: 141285,
-	}, Credits: []string{"KiiiKiii"}}
-	if _, err := metadataindex.Build(t.Context(), path, bytes.NewReader(catalogtest.Feed(0, 1, row))); err != nil {
-		t.Fatal(err)
-	}
-	index, err := metadataindex.Open(t.Context(), path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = index.Close() })
-	page, err := index.SourceSearch(t.Context(), catalog.Song, "Pop Off Pop Off", 5, 0)
-	if err != nil || len(page.Results) != 1 {
-		t.Fatalf("index search: %v %v", page.Results, err)
-	}
-	f.add.Index = index
+	ref := f.index("Pop Off Pop Off")
 	f.refuse(map[string]any{"url": link, "indexRef": "stale"}, http.StatusServiceUnavailable, "MUSIC_UNAVAILABLE")
 
 	f.run()
-	ref := page.Results[0].IndexRef
 	job := f.request(f.account, map[string]any{"url": link, "editionMbid": digitalIssue, "indexRef": ref}, http.StatusCreated)
 	if fmt.Sprint(job.Missing) != "[edition trackPosition]" {
 		t.Fatalf("missing = %v", job.Missing)
