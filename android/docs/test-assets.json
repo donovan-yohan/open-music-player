@@ -310,6 +310,11 @@
       "sha256": "f7a9bcf472b8de08ca7605185b439456afeb1fca99774e70f33074c474998869",
       "bytes": 7584,
       "distribution": "instrumentation APK only"
+    },
+    "discover-music.json": {
+      "sha256": "db622f5ba5d373823c125c7a5e0f0f5d6b1e2704b4742a3c7e9f808333684c27",
+      "bytes": 82287,
+      "distribution": "instrumentation APK only"
     }
   }
 }

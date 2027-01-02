@@ -16,6 +16,7 @@ import com.soundq.android.playback.*
 import com.soundq.android.product.ProductViewModel
 import mockwebserver3.*
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -27,6 +28,9 @@ import java.util.concurrent.TimeUnit
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class PlayerClockNativeRecoveryJourneyTest {
     @get:Rule val compose=createAndroidComposeRule<MainActivity>()
+    private val toasts=ShownToasts()
+    @After fun stopWatchingToasts()=toasts.close()
+    private fun places()=compose.onNodeWithTag("player-body",useUnmergedTree=true).fetchSemanticsNode().places()
 
     @Test fun heldRealDecoderFailureKeepsDestinationFeedback()=heldDestination(false)
     @Test fun heldRealDecoderExpiryKeepsDestinationFeedback()=heldDestination(true)
@@ -92,12 +96,18 @@ class PlayerClockNativeRecoveryJourneyTest {
         compose.runOnIdle {native.addListener(listener);assertFalse(native.playWhenReady)}
         try {
             compose.onNodeWithContentDescription("Whole queue clock").performClick()
+            val before=places()
+            screenshot("$label-before")
             val rail=compose.onNodeWithTag("player-clock-progress",useUnmergedTree=true).fetchSemanticsNode()
             val setProgress=checkNotNull(rail.config[SemanticsActions.SetProgress].action)
             val root=compose.runOnUiThread {generateSequence(rail){it.parent}.last()}
             // A normal semantics query waits for Espresso idle. The native seek polls
             // every 10 ms until settlement, so read the live tree on Main instead.
             fun assertPending(loading:Boolean)=compose.runOnUiThread {
+                // The queue is on another song now; only what both frames show can be compared.
+                val during=checkNotNull(generateSequence(listOf(root)) {level->level.flatMap {it.children}.takeIf {it.isNotEmpty()}}.flatten()
+                    .firstOrNull {it.config.getOrNull(SemanticsProperties.TestTag)=="player-body"}).places()
+                assertEquals(before.filterKeys(during::containsKey),during.filterKeys(before::containsKey))
                 fun SemanticsNode.tagged(tag:String):SemanticsNode? =
                     if(config.getOrNull(SemanticsProperties.TestTag)==tag)this else children.firstNotNullOfOrNull {it.tagged(tag)}
                 val bar=checkNotNull(root.tagged("player-clock-progress")).config
@@ -123,13 +133,18 @@ class PlayerClockNativeRecoveryJourneyTest {
             assertTrue("Missed the native receipt window",SystemClock.elapsedRealtime()-started<8_000)
             if(!expire)release.countDown()
             compose.mainClock.autoAdvance=true
-            compose.waitUntil(15000){compose.onAllNodesWithText("Seek not confirmed. Try again.").fetchSemanticsNodes().isNotEmpty()}
-            compose.onNodeWithText("Seek not confirmed. Try again.").assertIsDisplayed()
+            compose.waitUntil(15000){toasts.texts.isNotEmpty()}
+            SystemClock.sleep(600) // For the picture only: let Android finish fading the toast in.
+            screenshot("$label-failed")
             assertSettled(model)
+            val after=places()
+            assertTrue(after.keys.containsAll(listOf("player-artwork","player-clock-progress","player-clock-time","player-clock-choice")))
+            assertEquals(before.filterKeys(after::containsKey),after.filterKeys(before::containsKey))
             val elapsed=SystemClock.elapsedRealtime()-started
             if(expire)assertTrue("Native expiry settled before its actual deadline",elapsed>=8000)
             compose.runOnIdle {assertEquals("clock-a2",native.currentMediaItem!!.mediaId);assertFalse(native.playWhenReady);assertFalse(native.isPlaying)}
-            screenshot("$label-failed")
+            // One failure, one toast, also when the decoder reports the same thing by itself.
+            assertEquals(listOf("Couldn't seek"),toasts.settled())
             observation(label,app,model,JSONObject().put("elapsedMs",elapsed).put("heldSourceEntered",true).put("pendingAndFailedRendered",true).put("nativeReceiptSuccessClaimed",false))
         }finally {
             release.countDown()
@@ -160,13 +175,15 @@ class PlayerClockNativeRecoveryJourneyTest {
         compose.onNodeWithTag("player-clock-progress").performSemanticsAction(SemanticsActions.SetProgress){it(target.toFloat()/total)}
         compose.waitUntil(20000){compose.runOnIdle {native.currentMediaItem?.mediaId==rows[750].occurrence&&kotlin.math.abs(native.currentPosition-3500)<=250&&!model.playback.value.preparing}}
         assertSettled(model)
-        compose.onNodeWithText("Seek not confirmed. Try again.").assertDoesNotExist()
+        assertEquals(emptyList<String>(),toasts.settled())
+        val known=places()
         screenshot("clock-native-logical1001");observation("clock-native-logical1001",app,model,JSONObject().put("nativeCursorReceiptSettled",true))
         val preferences=app.graph.crossfadePreferences
         try {
             compose.runOnIdle {assertTrue(preferences.setSeconds(requireNotNull(preferences.capture()),3){true})}
             compose.waitUntil(5000){model.playback.value.clockAuthority?.spans==null}
-            compose.onNodeWithText("Queue clock unavailable").assertIsDisplayed()
+            compose.onNodeWithTag("player-clock-time").assertTextEquals("— / —")
+            samePlaces("An unknown time is a dash, not another line",known,places())
             compose.onNodeWithContentDescription("Current song clock").performClick()
             compose.onNodeWithTag("player-clock-time").assertTextEquals("0:03 / 0:12")
             compose.runOnIdle {assertFalse(native.playWhenReady);assertFalse(native.isPlaying);assertEquals(rows[750].occurrence,native.currentMediaItem!!.mediaId)}

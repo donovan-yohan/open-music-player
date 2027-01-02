@@ -123,6 +123,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   /// snapshot before [restore] reads it.
   bool _persistenceReady;
   bool _persistenceDirty = false;
+
+  /// The saved queue could not be brought back, or not yet. Until something
+  /// else is queued, an empty player says nothing about it.
+  bool _savedQueueWaits = false;
   bool _receivedInitialQueueEmission = false;
   bool _receivedInitialIndexEmission = false;
   bool _receivedInitialShuffleEmission = false;
@@ -213,6 +217,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   /// mutable token storage, or erase the retired account's resumable queue.
   Future<void> retireAccount() {
     _accountGeneration++;
+    _sourceResolver.forgetReplacedTracks();
     _songPage = null;
     _originTrack = null;
     _resolvingQueueEdits = 0;
@@ -1538,6 +1543,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     // Supply the same authenticated storage owner as the app, not a new
     // credential store. A missing binding never falls back to track metadata.
     SecureStorage? signedQueuePlayedAuth,
+    Future<Map<int, NewCopy>> Function(Set<int> gone)? replacedCopies,
     QueueContinuationSource? continuationSource,
     int continuationBatchSize = defaultQueueContinuationBatchSize,
     Duration continuationTimeout = const Duration(seconds: 15),
@@ -1563,6 +1569,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           localResolver: localResolver,
           cacheManager: cacheManager,
           accountIdProvider: accountIdProvider,
+          replacedCopies: replacedCopies,
         ) {
     _playedAuthScope = _signedQueuePlayedAuth?.captureSession();
     _signedQueuePlayedAuth?.sessionChanges.addListener(_playedAuthChanged);
@@ -2954,6 +2961,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<void> play() async {
     final returning = _catalog?.returning;
     if (returning != null && _drainingRadioEdits == null) return returning;
+    if (_holdsReplacedTracks) await _adoptReplacedTracks();
     // Explicit Play takes over an ordinary Queue before renewal waits off-lane.
     // Close can still return an installed preview, but an uninstalled preview
     // can no longer cancel or restore over this ordinary Play.
@@ -3360,6 +3368,53 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     return (item: refreshed, differentRendition: differentRendition);
   }
 
+  /// The Library keeps [copy] where it kept track [from]. The queue plays the
+  /// new one in its place, and so does any list read before that.
+  Future<void> replaceTrack(int from, Map<String, dynamic> copy) {
+    _sourceResolver.replaceTrack(from, copy);
+    if (_originTrack == from) {
+      _originTrack = PlaybackSourceResolver.readTrackId(copy);
+      _songPage = null;
+    }
+    return _adoptReplacedTracks();
+  }
+
+  bool _adoptingTracks = false;
+
+  // A loan plays over a queue it will hand back, and an arrangement was made
+  // for the old audio. Neither is changed under the listener.
+  bool get _holdsReplacedTracks =>
+      _catalog == null &&
+      _openingCatalog == null &&
+      _mixPreview == null &&
+      _queueController.session.continuationAllowed &&
+      queue.any((item) => _sourceResolver.isReplaced(item.id));
+
+  Future<void> _adoptReplacedTracks() async {
+    if (_adoptingTracks || !_holdsReplacedTracks) return;
+    _adoptingTracks = true;
+    final account = _accountGeneration;
+    try {
+      final copies = <String, MediaItem>{};
+      for (final item in queue) {
+        if (!_sourceResolver.isReplaced(item.id) ||
+            copies.containsKey(item.id)) {
+          continue;
+        }
+        copies[item.id] = await _sourceResolver.resolveTrack({'id': item.id});
+        if (!_isCurrentAccount(account)) return;
+      }
+      await _queueController.replaceCopies((live) {
+        final copy = copies[live.id];
+        return copy == null ? null : markOrigin(copy, itemOrigin(live));
+      }, guard: () => _isCurrentAccount(account) && _holdsReplacedTracks);
+    } catch (_) {
+      // The old link plays for as long as it lasts. Play asks again.
+    } finally {
+      _adoptingTracks = false;
+    }
+  }
+
   Future<void> refreshTrackAnalysis(
     String trackId,
     TrackAnalysis analysis,
@@ -3709,10 +3764,12 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         transportGeneration == _transportCommandGeneration &&
         !_persistenceDirty;
 
+    _savedQueueWaits = true;
     try {
       await accountRetirement;
       if (!current()) return;
-      final snapshot = await store.load();
+      var snapshot = await store.load();
+      if (snapshot.isEmpty) _savedQueueWaits = false;
       if (!current() || snapshot.isEmpty) return;
       final authored = snapshot.session?.continuationAllowed == false;
       final scope =
@@ -3720,18 +3777,34 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       bool restoreCurrent() => current() && (scope?.isCurrent ?? true);
       final prepared =
           snapshot.session?.clips.any((clip) => clip.stemEdits != null) == true;
-      final savedDownloadDurations = <int, Duration>{
-        for (final (i, track) in snapshot.tracks.indexed)
-          if (savedPlaylistDownloadDuration(track) case final Duration duration)
-            i: duration,
-      };
-      final resolved = prepared
-          ? await _preparedMediaItems(snapshot.tracks)
-          : await _sourceResolver.resolveQueue(snapshot.tracks,
-              startIndex: snapshot.currentIndex,
-              keepUnavailableClips: authored,
-              stillCurrent: restoreCurrent,
-              savedPlaylistDownloadDurations: savedDownloadDurations);
+      Map<int, Duration> downloadDurations() => {
+            for (final (i, track) in snapshot.tracks.indexed)
+              if (savedPlaylistDownloadDuration(track)
+                  case final Duration duration)
+                i: duration,
+          };
+      var savedDownloadDurations = downloadDurations();
+      final List<MediaItem> resolved;
+      if (prepared) {
+        resolved = await _preparedMediaItems(snapshot.tracks);
+      } else if (authored) {
+        // An arrangement was made for the audio it names, so its rows neither
+        // leave nor change.
+        resolved = await _sourceResolver.resolveQueue(snapshot.tracks,
+            startIndex: snapshot.currentIndex,
+            keepUnavailableClips: true,
+            stillCurrent: restoreCurrent,
+            savedPlaylistDownloadDurations: savedDownloadDurations);
+      } else {
+        final saved = await _sourceResolver.resolveSavedQueue(snapshot.tracks,
+            startIndex: snapshot.currentIndex,
+            stillCurrent: restoreCurrent,
+            savedPlaylistDownloadDurations: savedDownloadDurations);
+        if (!restoreCurrent() || saved.items.isEmpty) return;
+        resolved = saved.items;
+        snapshot = snapshot.playableAs(resolved, saved.rows);
+        savedDownloadDurations = downloadDurations();
+      }
       if (!restoreCurrent() || resolved.length != snapshot.tracks.length) {
         return;
       }
@@ -3828,6 +3901,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     final store = _persistence;
     if (store == null || _accountPersistenceSuppressed) return;
     if (_queueController.isMixPreviewQueue) return;
+    if (queue.isNotEmpty) _savedQueueWaits = false;
     if (!_persistenceReady) {
       if (!isStartupSeed) _persistenceDirty = true;
       return;
@@ -3851,6 +3925,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       return;
     }
     final currentQueue = queue;
+    if (currentQueue.isEmpty && _savedQueueWaits) return;
     final accepted = _queueController.snapshot;
     final session = _queueController.session;
     final snapshot = currentQueue.isEmpty

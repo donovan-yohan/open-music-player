@@ -77,7 +77,7 @@ func CreateCapturedSourceDownloadTx(ctx context.Context, tx *sql.Tx, userID, ses
 	} else {
 		job := newSourceSelectionDownloadJob(userID, candidate)
 		metadata, _ := json.Marshal(candidate.Metadata)
-		if _, err = tx.ExecContext(ctx, sourceSelectionDownloadJobInsert, jobID, userID, job.URL, job.SourceType, job.CandidateID, job.SourceID, job.Title, job.Artist, job.Album, job.Uploader, job.DurationMs, job.ThumbnailURL, metadata); err != nil {
+		if _, err = tx.ExecContext(ctx, sourceSelectionDownloadJobInsert, jobID, userID, job.URL, job.SourceType, job.CandidateID, job.SourceID, job.Title, job.Artist, job.Album, job.Uploader, job.DurationMs, job.ThumbnailURL, metadata, nil); err != nil {
 			return 0, false, err
 		}
 	}

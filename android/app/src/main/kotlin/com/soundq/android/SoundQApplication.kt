@@ -64,7 +64,7 @@ class AppGraph internal constructor(context: Context, val endpoint: ApiEndpoint,
     val localUnlock=com.soundq.android.localunlock.LocalUnlock(File(directory,"local-unlock.v1.json"),session)
     val temporaryAudio by lazy {com.soundq.android.data.cache.TemporaryAudioCache(File(directory,"temporary-audio"),session)}
     val api:SoundQApi=SoundQApi(session,apiClient,com.soundq.android.data.acquisition.IntakeReceipts(File(directory,"intake-receipts.v1.json")),
-        libraryOwnershipReadback={scope->discovery.libraryChanged(scope)},originalImports={originalImports})
+        libraryOwnershipReadback={scope->discovery.libraryChanged(scope);musicAdds.recheck(scope)},originalImports={originalImports})
     val timeline=com.soundq.android.data.timeline.TimelineRepository(session,File(directory,"timeline"),api::analysisWaveform)
     val arrangementSave=com.soundq.android.data.timeline.ArrangementSave(api,timeline)
     val library=LibraryRepository(session,api::library,api::like,LibrarySortStore(File(directory,"library-sort")))
@@ -91,13 +91,20 @@ class AppGraph internal constructor(context: Context, val endpoint: ApiEndpoint,
     val imports=com.soundq.android.data.imports.ImportRepository(session,api,library)
     val catalog=com.soundq.android.data.catalog.CatalogRepository(api,com.soundq.android.data.catalog.CatalogMembershipJournal(File(directory,"catalog-membership.v1.json")))
     // The same account-bound owner negotiates legacy search and personal releases on older servers.
-    val discovery=com.soundq.android.data.discovery.DiscoveryRepository(session,api,historyDirectory=File(directory,"discover-history"),radarAdmitted=true,unifiedSearch=true,indexedSearch=true)
+    val discovery=com.soundq.android.data.discovery.DiscoveryRepository(session,api,historyDirectory=File(directory,"discover-history"),radarAdmitted=true,unifiedSearch=true,indexedSearch=true,musicSearch=true)
     val io=CoroutineScope(SupervisorJob()+Dispatchers.IO)
     internal fun refreshCatalogLibrary(scope: AccountScope) = library.scheduleImportRefresh(scope, io, api::libraryImportRefresh)
     internal val catalogEdits = com.soundq.android.data.discovery.CatalogEdits(api, io, ::refreshCatalogLibrary) { scope, copy ->
         catalogNow.value?.takeIf { it.scope.epoch == scope.epoch && it.song.copy == copy }?.let { catalogListening?.rejected(it) }
     }
-    init { io.launch { session.scopeRevision.collect { catalogEdits.retireObsolete() } } }
+    internal val musicAdds = com.soundq.android.data.discovery.MusicAdds(api, io, imports::follow, imports::unfollow) { scope, track, old ->
+        track?.let { rememberCatalogTrack(scope, it) }
+        refreshCatalogLibrary(scope)
+        old?.let(playlistDetail::replaced)
+    }
+    init { io.launch { session.scopeRevision.collect { catalogEdits.retireObsolete(); musicAdds.retireObsolete() } } }
+    init { io.launch { musicAdds.observe(imports.jobs) } }
+    init { imports.songs = musicAdds::take; imports.progressObservation.arrived = { scope -> io.launch { musicAdds.resume(scope) } } }
     internal val phoneAudio=com.soundq.android.data.device.PhoneAudioRepository(this, openPhoneAudioStore)
     internal val podcasts=com.soundq.android.data.podcast.PodcastDownloads(this)
     private val phoneImportOriginals=PhoneImportOriginals(phoneAudio,session::version)
@@ -151,7 +158,7 @@ class AppGraph internal constructor(context: Context, val endpoint: ApiEndpoint,
     }
     fun retireCatalog() {retireCatalog(false)}
     internal fun retireCatalogAfterPlaybackAccount() {retireCatalog(true)}
-    private fun retireCatalog(preserveCurrentLibrary:Boolean) {playlistSync.retire();contextStarts.retire();harmonic.retire();playlistBlend.retireAccount();timeline.retire();known.clear();trackDetails.retire();downloads.retire();if(preserveCurrentLibrary)library.retireObsolete()else library.retire();playlists.retire();playlistDetail.retire();playlistManagement.retire();playlistOrder.retire();queuePlaylist.retire();playlistMembership.retire();home.retire();imports.retire();discovery.retire();if(preserveCurrentLibrary)catalogEdits.retireObsolete()else catalogEdits.retire();catalog.retire();acquisition.retire()}
+    private fun retireCatalog(preserveCurrentLibrary:Boolean) {playlistSync.retire();contextStarts.retire();harmonic.retire();playlistBlend.retireAccount();timeline.retire();known.clear();trackDetails.retire();downloads.retire();if(preserveCurrentLibrary)library.retireObsolete()else library.retire();playlists.retire();playlistDetail.retire();playlistManagement.retire();playlistOrder.retire();queuePlaylist.retire();playlistMembership.retire();home.retire();imports.retire();discovery.retire();if(preserveCurrentLibrary){catalogEdits.retireObsolete();musicAdds.retireObsolete()}else{catalogEdits.retire();musicAdds.retire()};catalog.retire();acquisition.retire()}
     override fun close() {podcasts.close();phoneAudio.close();if(playerArtworkOwner.isInitialized())playerArtwork.close();libraryArtwork.close();autoArtworkLoader.close();if(presenceOwner.isInitialized())presence.close();if(jamOwner.isInitialized())jam.close();if(controllerOwner.isInitialized())controller.close();io.cancel();retireCatalog()}
     private fun keystoreKey():SecretKey {
         val store=KeyStore.getInstance("AndroidKeyStore").apply {load(null)}

@@ -63,11 +63,12 @@ for node in ast.walk(ast.parse(text)):
 class LibraryCollection''')
             value = value.replace('class SoundQApi(val session:AccountSession) {', '''class SoundQApi(val session:AccountSession) {
  var libraryOwnershipReadback:(AccountScope)->Unit={}
+ private val presence=object {fun now()=0L;fun read(scope:AccountScope,asked:Long,tracks:Set<TrackId>,whole:Boolean){}}
  var libraryBody=LibraryPayload(listOf(com.soundq.android.data.trackdetails.TrackDetails(Track(TrackId(1),"owned","artist"))))
  private fun authorized(scope:AccountScope,path:String,valid:()->Boolean,expectedStatus:Int):LibraryPayload {
   session.checkRemote(scope);check(valid());check(path.startsWith("/library?limit=100&offset=0&"));return libraryBody
  }
-''' + block(api, '    fun trackDetailsSnapshot('))
+''' + block(api, '    fun trackDetailsSnapshot(') + '\n' + block(api, '    internal fun libraryRows('))
         emit(node.args[0].value, value)
 emit('TrackDetails.kt', '''package com.soundq.android.data.trackdetails
 import com.soundq.android.data.*
@@ -85,9 +86,18 @@ import androidx.lifecycle.*
 import com.soundq.android.data.discovery.*
 import com.soundq.android.product.*
 private class RadarArtworkRoute {fun retire(){}}
-private class RowActions {val surface:RadarArtworkRoute?=null;fun renew(){}}
+private class RowActions {val surface:RadarArtworkRoute?=null;var notesOnRows=false;fun renew(){};fun importing(song:RadarSong,state:SoundQRowImport)=state}
+// Song taps have their own mounted journeys. Here they only share the page's lifetime.
+private enum class SoundQRowImport {Idle}
+private class MusicSong(val key:Any)
+private class MusicSongActions {var olderState:(MusicSong)->SoundQRowImport={SoundQRowImport.Idle};fun clear(){}}
+private object place {val sheet:Any?=null}
+private fun rememberMusicSongActions(model:ProductViewModel,scope:com.soundq.android.data.AccountScope,view:DiscoveryView,root:RadarArtworkRoute,shown:Boolean,sheet:Any?)=MusicSongActions()
+private fun recordingImportRow(recording:Any)=recording
+private fun rowImport(origin:Any?,jobs:Map<String,Any?>)=SoundQRowImport.Idle
 private fun rememberDiscoveryRowActions(model:ProductViewModel,view:DiscoveryView?,root:RadarArtworkRoute,shown:Boolean)=RowActions()
-fun bind(model:ProductViewModel,view:DiscoveryView?,catalogDetails:Any?=null,radarVisible:()->Boolean={true}) {
+fun bind(model:ProductViewModel,view:DiscoveryView?,catalogDetails:Any?=null,musicPage:Any?=null,selection:Any?=null,radarVisible:()->Boolean={true}) {
+ val importRows=emptyMap<Any,Any>();val importJobs=emptyMap<String,Any?>()
  val repository=model.graph.discovery
  val state=repository.state.value
  val radar=repository.radar.value
@@ -134,6 +144,8 @@ class Fixture {
  val job=SupervisorJob();val model=ProductViewModel(Graph(repo),CoroutineScope(job))
  val view=repo.open()!!;val owner=Owner();var shown=true;var catalog:Any?=null
  val discovery get()=repo
+ /** Discover's adds also look again after a Library change. Their own tests cover that. */
+ private object musicAdds {fun recheck(scope:AccountScope) {}}
  init {Slots.reset();LocalLifecycleOwner.current=owner;api.libraryOwnershipReadback=CALLBACK}
  fun render(times:Int=4){repeat(times){Slots.index=0;bind(model,view,catalogDetails=catalog,radarVisible={shown})}}
  fun readback(){check(api.trackDetailsSnapshot(session.capture()!!,TrackId(1)){true}!!.track.id==TrackId(1))}

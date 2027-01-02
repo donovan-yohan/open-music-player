@@ -95,6 +95,7 @@ class ProductViewModel internal constructor(app:Application,
         viewModelScope.launch(Dispatchers.IO) {graph.queueSettings.setKeepQueued(capture,value,valid)}
     }
     fun reloadQueueSettings(valid:()->Boolean) {viewModelScope.launch(Dispatchers.IO) {if(valid())graph.queueSettings.load()}}
+    internal val discoverPlace=com.soundq.android.product.discovery.DiscoverPlace()
     val home=graph.home
     fun acquire(work:(() -> Unit)?) {graph.acquisition.schedule(viewModelScope,work)}
     val imports=graph.imports.state
@@ -296,6 +297,7 @@ class ProductViewModel internal constructor(app:Application,
     fun recoverDurableImport(view:ImportView,receipt:com.soundq.android.data.acquisition.IntakeReceipt){viewModelScope.launch(Dispatchers.IO){graph.imports.recoverDurable(view,receipt)}}
     fun retryDurablePublication(view:ImportView,receipt:com.soundq.android.data.acquisition.IntakeReceipt){viewModelScope.launch(Dispatchers.IO){graph.imports.retryDurablePublication(view,receipt)}}
     fun checkImport(view:ImportView){viewModelScope.launch(Dispatchers.IO){graph.imports.check(view)}}
+    fun arriveAtImports(view:ImportView){viewModelScope.launch(Dispatchers.IO){graph.imports.arrive(view)}}
     fun recentImports(view:ImportView){viewModelScope.launch(Dispatchers.IO){graph.imports.recent(view)}}
     fun openImportLibrary(view:ImportView,onOpened:(TrackId)->Unit) {
         val selected=imports.value.selected ?: return

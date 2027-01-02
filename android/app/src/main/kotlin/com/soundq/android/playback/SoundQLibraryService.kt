@@ -209,6 +209,62 @@ class SoundQLibraryService : MediaLibraryService() {
         return result
     }
 
+    private var takingCopies:Job?=null
+    /**
+     * A queued song whose Library copy was replaced goes on as the new copy, in its own place. The server no longer serves
+     * the old one. The row that is sounding is left alone until it is paused, ends or is skipped.
+     */
+    private fun takeReplacedCopies() {
+        if(takingCopies?.isActive==true || replacedRows().isEmpty())return
+        takingCopies=jobs.launch {
+            yield() // Not from inside the player's own event.
+            val scope=graph.session.capture() ?: return@launch
+            val read=mutableMapOf<TrackId,Track?>()
+            while(graph.session.remoteCurrent(scope)) {
+                val rows=replacedRows()
+                val row=rows.firstOrNull {it.certain && (read[it.new] ?: graph.track(it.new))!=null}
+                if(row==null) {
+                    // Is the old copy really gone, and what is the new one? Each is asked about by its own ID, and once.
+                    val next=rows.flatMap {if(it.certain)listOf(it.new) else listOf(it.old,it.new)}.firstOrNull {it !in read} ?: break
+                    val answer=withContext(Dispatchers.IO) {runCatching {graph.api.libraryTrack(scope,next) {graph.session.remoteCurrent(scope)}}}
+                    if(answer.isFailure)break
+                    read[next]=answer.getOrNull()
+                    continue
+                }
+                val track=read[row.new] ?: graph.track(row.new) ?: break
+                val (index,id)=row.index to row.new
+                val old=player.getMediaItemAt(index)
+                val occurrence=UUID.randomUUID().toString()
+                val extras=Bundle(old.mediaMetadata.extras).apply {
+                    putLong("trackId",id.value);putString("occurrenceId",occurrence);putLong("durationMs",track.durationMs)
+                    putString("playbackRef",PlaybackRef.Server(graph.endpoint.identity,scope.accountId,id.value).wire())
+                }
+                val item=old.buildUpon().setMediaId(occurrence).setUri(Uri.parse("soundq://track/${id.value}/$occurrence"))
+                    .setMediaMetadata(old.mediaMetadata.buildUpon().setTitle(track.title).setArtist(track.artist).setAlbumTitle(track.album)
+                        .setArtworkUri(track.artwork?.let {graph.autoArtwork.uri(scope,it)}).setExtras(extras).build()).build()
+                grants[item.localConfiguration!!.uri.toString()]=grantFor(item,scope)
+                val at=if(index==player.currentMediaItemIndex)player.currentPosition else 0
+                player.replaceMediaItem(index,item)
+                if(player.getMediaItemAt(index).mediaId!=occurrence){prunePlaybackGrants();break}
+                if(at>0&&at<track.durationMs)player.seekTo(index,at)
+            }
+        }
+    }
+    /** [certain] is false while the Library has not said that the old copy is gone. */
+    private class ReplacedRow(val index:Int,val old:TrackId,val new:TrackId,val certain:Boolean)
+    private fun replacedRows():List<ReplacedRow> {
+        val changes=graph.api.presence.changes.value
+        if(changes.none||parkedQueue!=null||acceptedArrangement!=null||pendingArrangement!=null||transport.resolving||restoring)return emptyList()
+        return (0 until player.mediaItemCount).mapNotNull {index ->
+            if(index==player.currentMediaItemIndex&&player.isPlaying)return@mapNotNull null
+            val extras=player.getMediaItemAt(index).mediaMetadata.extras ?: return@mapNotNull null
+            val old=extras.getLong("trackId").takeIf {it>0}?.let(::TrackId) ?: return@mapNotNull null
+            // A copy on this phone keeps playing from this phone.
+            if(extras.getBoolean("localOnly")||extras.containsKey("originalImportOperation"))return@mapNotNull null
+            changes.copy(old)?.takeIf {it!=old}?.let {ReplacedRow(index,old,it,true)} ?: changes.unsure(old)?.let {ReplacedRow(index,old,it,false)}
+        }
+    }
+
     private fun bindPlaybackListener() {
         player.addListener(object:Player.Listener {
             override fun onEvents(player: Player, events: Player.Events) {
@@ -321,6 +377,8 @@ class SoundQLibraryService : MediaLibraryService() {
         (player as? NativeCallbackPlayer)?.onPlayAlongSourceChanged={publishSessionExtras()}
         publishSessionExtras()
         bindPlaybackListener()
+        player.addListener(object:Player.Listener {override fun onEvents(player:Player,events:Player.Events) {takeReplacedCopies()}})
+        jobs.launch {graph.api.presence.changes.collect {takeReplacedCopies()}}
         (player as? NativeCallbackPlayer)?.let { bindRecommendationTail(it, radioRecommendations()) }
         jobs.launch {graph.phoneAudio.state.collect {phone->
             session?.connectedControllers?.forEach {c->session?.setAvailableCommands(c,sessionCommands(c),commands(account!=null||localAccess(),c))}

@@ -5,6 +5,11 @@ import '../../core/api/catalog_api.dart';
 import '../settings/listening_imports_screen.dart';
 import '../../core/discovery/takeout.dart';
 import 'catalog_rows.dart';
+import 'discover_adds.dart';
+import 'discover_copy.dart';
+import 'discover_rows.dart';
+import 'discover_song.dart';
+import 'discover_widgets.dart';
 
 /// A blank Discover visit owns both shelves, even when an absent catalog
 /// moves the visit into the standalone search layout.
@@ -14,11 +19,16 @@ class PersonalPicksSection extends StatefulWidget {
       required this.api,
       required this.current,
       required this.findSources,
-      this.openOriginal});
+      this.openOriginal,
+      this.alone = false});
   final CatalogApi api;
   final bool Function() current;
   final ValueChanged<CatalogEntry> findSources;
   final OpenOriginal? openOriginal;
+
+  /// Nothing else is on the page, so an account without picks is told how they
+  /// come about.
+  final bool alone;
 
   @override
   State<PersonalPicksSection> createState() => _PersonalPicksSectionState();
@@ -28,6 +38,9 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
     with AutomaticKeepAliveClientMixin {
   bool _loading = false;
   PersonalPicks? _picks;
+
+  /// The last answer with songs, for what a refresh must not take away.
+  PersonalPicks? _shown;
   bool _unsupported = false;
   final _expanded = <String>{};
   bool get _active => mounted && widget.current() && widget.api.isCurrent;
@@ -38,13 +51,70 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
   void initState() {
     super.initState();
     widget.api.changes.addListener(_applyChange);
+    widget.api.musicRoute.addListener(_learned);
+    widget.api.savedCopies.addListener(_firstSong);
     _load();
   }
 
   @override
   void dispose() {
     widget.api.changes.removeListener(_applyChange);
+    widget.api.musicRoute.removeListener(_learned);
+    widget.api.savedCopies.removeListener(_firstSong);
     super.dispose();
+  }
+
+  /// Picks need a song to go by. What stands there stays until they arrive.
+  void _firstSong() {
+    if (_picks?.status == PickStatus.noProfile) _load(quietly: true);
+  }
+
+  void _learned() {
+    if (_active) setState(() {});
+  }
+
+  /// Songs known by their metadata alone, as opposed to a published catalog's
+  /// own copies.
+  static bool _metadata(PersonalPicks picks) =>
+      picks.online || picks.indexAsOf != null;
+
+  /// On a server without the music routes there is nothing to add with, so
+  /// these songs can only be looked up by their words.
+  bool get _older => widget.api.musicRoute.value == false;
+
+  /// A song that is still being added, or still needs an upload, stays where it
+  /// was when a refresh leaves it out. Nothing else on this page would say so,
+  /// and the songs below it would move up under the pointer.
+  PersonalPicks _keepUnfinished(PersonalPicks next) {
+    final last = _shown;
+    if (last == null || (next.status == PickStatus.ready && !_metadata(next))) {
+      return next;
+    }
+    final adds = DiscoverAdds.of(widget.api);
+    final listed = {
+      for (final song in next.songs.followedBy(next.releases)) song.mbid
+    };
+    List<CatalogEntry> keep(List<CatalogEntry> was, List<CatalogEntry> now) {
+      final rows = [...now];
+      for (final (i, song) in was.indexed) {
+        final phase = adds[song.mbid]?.phase;
+        if (phase == null ||
+            phase == AddPhase.added ||
+            listed.contains(song.mbid)) {
+          continue;
+        }
+        rows.insert(i < rows.length ? i : rows.length, song);
+      }
+      return rows;
+    }
+
+    return (
+      status: next.status,
+      online: next.online,
+      indexAsOf: next.indexAsOf,
+      songs: keep(last.songs, next.songs),
+      releases: keep(last.releases, next.releases)
+    );
   }
 
   void _applyChange() {
@@ -59,16 +129,26 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
     }
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool quietly = false}) async {
     if (!_active || _loading) return;
+    // Whoever asks for another list is done with this one, so a late answer
+    // about one of its songs waits on the row.
+    DiscoverAdds.of(widget.api).attend();
     setState(() {
       _loading = true;
-      _picks = null;
+      if (!quietly) _picks = null;
       _expanded.clear();
     });
     try {
       final picks = await widget.api.personalPicks();
-      if (_active) setState(() => _picks = picks);
+      if (!_active) return;
+      // Settled before the rows are drawn, so they never change their kind.
+      if (_metadata(picks) && picks.status == PickStatus.ready) {
+        await widget.api.hasMusicRoute();
+      }
+      if (!_active) return;
+      setState(() => _picks = _keepUnfinished(picks));
+      if (_metadata(picks)) _shown = _picks;
     } catch (error) {
       if (_active && error is ApiException && error.statusCode == 404) {
         _unsupported = true;
@@ -88,15 +168,24 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
   Widget build(BuildContext context) {
     super.build(context);
     if (!_active || _unsupported) return const SizedBox.shrink();
-    if (_loading) {
+    final picks = _picks;
+    if (_loading && picks == null) {
       return const CatalogNotice('Checking recommendations…');
     }
-    final picks = _picks;
     if (picks == null) {
       return CatalogNotice('Could not load recommendations', retry: _load);
     }
     final setup = picks.status == PickStatus.noProfile;
-    if (!supportsTakeout && setup) return const SizedBox.shrink();
+    if (!supportsTakeout && setup) {
+      return widget.alone
+          ? Padding(
+              padding: const EdgeInsets.all(16),
+              child: Text(DiscoverCopy.noPicksYet,
+                  style: DiscoverText.of(context)
+                      .body
+                      .copyWith(color: DiscoverColors.of(context).muted)))
+          : const SizedBox.shrink();
+    }
     final message = switch (picks.status) {
       PickStatus.noProfile =>
         'Tune recommendations with YouTube Music or Spotify.',
@@ -107,6 +196,7 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
         'SoundQ is preparing your recommendations. Check again shortly.',
       PickStatus.cooldown =>
         'No results from the last daily check. Try again tomorrow.',
+      PickStatus.ready when _metadata(picks) && !_older => null,
       PickStatus.ready when picks.indexAsOf != null =>
         'Local index · ${MaterialLocalizations.of(context).formatShortDate(picks.indexAsOf!)}',
       PickStatus.ready when picks.online =>
@@ -166,7 +256,15 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
       yield Padding(padding: const EdgeInsets.all(16), child: _heading(name));
     }
     yield const Divider(height: 1);
+    // Only a shelf of metadata can still hold an unfinished song once the
+    // answer itself has none.
+    final metadata = picks.status != PickStatus.ready || _metadata(picks);
     for (final entry in rows.take(expanded ? rows.length : 3)) {
+      if (metadata && !_older) {
+        yield SongRow(DiscoverSong.pick(entry),
+            key: ValueKey(('pick', entry.mbid)));
+        continue;
+      }
       bool current() =>
           _active && identical(_picks, picks) && entries.contains(entry);
       if (picks.online || (picks.indexAsOf != null && entry.indexRef == null)) {

@@ -751,7 +751,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 			defer metadata.Close()
 			info := metadata.Info()
 			log.Info(ctx, "Metadata fallback enabled", map[string]interface{}{
-				"sequence": info.Sequence, "asOf": info.AsOf, "rows": info.Count,
+				"sequence": info.Sequence, "asOf": info.AsOf, "rows": info.Count, "editions": info.Editions,
 			})
 		}
 	}
@@ -1103,6 +1103,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	// Initialize Redis-backed download and playback queue services only when enabled.
 	var downloadService *download.Service
 	var downloadHandlers *api.DownloadHandlers
+	recordingAdd := &api.RecordingAddHandlers{Music: mbClient, Index: metadata, Uploads: discoveryService}
 	var queueHandlers *queue.Handlers
 	var playlistImportHandlers *api.PlaylistImportHandlers
 
@@ -1136,6 +1137,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 			"workers": cfg.WorkerCount,
 		})
 		downloadHandlers = api.NewDownloadHandlers(downloadService, sourceSelectionIngestion)
+		recordingAdd.Downloads, recordingAdd.Queue = sourceSelectionIngestion, downloadService
 		ytdlpEnumerator := playlistimport.NewYTDLPEnumerator()
 		playlistImportService := playlistimport.NewService(playlistimport.Config{
 			Store:          playlistImportRepo,
@@ -1197,9 +1199,13 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		TasteOnline:            discovery.NewTasteService(database, mbClient),
 		SimilarArtistAlgorithm: listenbrainz.PinnedAlgorithm,
 		Lookup:                 lookupRecording,
-		Pool:                   radioPool,
-		AnalyzeKeptSong:        jobProcessor.AnalyzeKeptSong,
-		Offers:                 releaseOffers,
+		LiveMusic:              mbClient.SearchMusic,
+		Releases: &metadataindex.ReleaseReader{Index: metadata, Live: mbClient, Unreadable: func(err error) {
+			log.Warn(ctx, "Stored release page unreadable; asking MusicBrainz", map[string]interface{}{"reason": err.Error()})
+		}},
+		Pool:            radioPool,
+		AnalyzeKeptSong: jobProcessor.AnalyzeKeptSong,
+		Offers:          releaseOffers,
 	}
 	if peers, accounts, err := catalogPeers(os.Getenv); err != nil {
 		log.Warn(ctx, "Soulseek search disabled", map[string]interface{}{"reason": err.Error()})
@@ -1238,6 +1244,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		QueueHandlers:           queueHandlers,
 		DiscoveryHandlers:       discoveryHandlers,
 		Catalog:                 catalogHandlers,
+		RecordingAdd:            recordingAdd,
 		Podcasts:                podcasts,
 		RecordingSources:        discoveryService,
 		DiscoveryPreview:        discoveryPreview,

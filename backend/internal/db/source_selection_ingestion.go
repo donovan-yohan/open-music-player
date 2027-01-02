@@ -29,7 +29,7 @@ import (
 // would be dropped silently and the track would land in the library only,
 // which is indistinguishable from success. checkPersistablePlaylistTarget
 // exists to turn that into a loud failure instead.
-const sourceSelectionDownloadJobInsert = `INSERT INTO download_jobs (id, user_id, url, source_type, status, candidate_id, source_id, title, artist, album, uploader, duration_ms, thumbnail_url, metadata_json) VALUES ($1,$2,$3,$4,'queued',$5,$6,$7,$8,$9,$10,$11,$12,$13)`
+const sourceSelectionDownloadJobInsert = `INSERT INTO download_jobs (id, user_id, url, source_type, status, candidate_id, source_id, title, artist, album, uploader, duration_ms, thumbnail_url, metadata_json, recording) VALUES ($1,$2,$3,$4,'queued',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`
 
 // ErrDownloadPlaylistTargetUnsupported reports that a download job carries a
 // playlist destination this ingestion path cannot persist.
@@ -72,6 +72,7 @@ func newSourceSelectionDownloadJob(userID uuid.UUID, candidate download.SourceCa
 		DurationMs:   candidate.DurationMs,
 		ThumbnailURL: candidate.ThumbnailURL,
 		Metadata:     candidate.Metadata,
+		Recording:    candidate.Recording,
 	}
 }
 
@@ -115,15 +116,30 @@ func (s *SourceSelectionIngestion) CreateDownloadForDecision(ctx context.Context
 	if s == nil || s.db == nil || s.decisions == nil || decision == nil || decision.UserID != userID {
 		return nil, fmt.Errorf("source selection decision is required")
 	}
-	metadata, err := json.Marshal(candidate.Metadata)
-	if err != nil {
-		return nil, fmt.Errorf("marshal trusted candidate metadata: %w", err)
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	persisted, err := createDownloadForDecision(ctx, tx, userID, decision, candidate)
+	if err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return persisted, nil
+}
+
+func createDownloadForDecision(ctx context.Context, tx *sql.Tx, userID uuid.UUID, decision *SourceSelectionDecision, candidate download.SourceCandidate) (*SourceSelectionDownload, error) {
+	metadata, err := json.Marshal(candidate.Metadata)
+	if err != nil {
+		return nil, fmt.Errorf("marshal trusted candidate metadata: %w", err)
+	}
+	recording, err := recordingJSON(candidate.Recording)
+	if err != nil {
+		return nil, err
+	}
 	var prior uuid.NullUUID
 	if err = tx.QueryRowContext(ctx, `SELECT download_job_id FROM source_selection_decisions WHERE id=$1 AND user_id=$2 FOR UPDATE`, decision.ID, userID).Scan(&prior); err != nil {
 		return nil, err
@@ -145,7 +161,7 @@ func (s *SourceSelectionIngestion) CreateDownloadForDecision(ctx context.Context
 		if err = checkPersistablePlaylistTarget(job); err != nil {
 			return nil, err
 		}
-		if _, err = tx.ExecContext(ctx, sourceSelectionDownloadJobInsert, job.ID, userID, job.URL, job.SourceType, job.CandidateID, job.SourceID, job.Title, job.Artist, job.Album, job.Uploader, job.DurationMs, job.ThumbnailURL, metadata); err != nil {
+		if _, err = tx.ExecContext(ctx, sourceSelectionDownloadJobInsert, job.ID, userID, job.URL, job.SourceType, job.CandidateID, job.SourceID, job.Title, job.Artist, job.Album, job.Uploader, job.DurationMs, job.ThumbnailURL, metadata, recording); err != nil {
 			return nil, err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE source_selection_decisions SET download_job_id=$3 WHERE id=$1 AND user_id=$2`, decision.ID, userID, job.ID); err != nil {
@@ -157,10 +173,6 @@ func (s *SourceSelectionIngestion) CreateDownloadForDecision(ctx context.Context
 	if _, err = tx.ExecContext(ctx, `UPDATE playlist_import_items SET download_job_id=$2,status='queued',updated_at=clock_timestamp() WHERE selection_decision_id=$1 AND (download_job_id IS NULL OR download_job_id=$2)`, decision.ID, job.ID); err != nil {
 		return nil, err
 	}
-	if err = tx.Commit(); err != nil {
-		return nil, err
-	}
-
 	return &SourceSelectionDownload{Decision: decision, Job: job, Candidate: candidate}, nil
 }
 

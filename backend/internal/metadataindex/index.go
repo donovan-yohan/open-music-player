@@ -20,7 +20,10 @@ import (
 	"github.com/openmusicplayer/backend/internal/catalog"
 )
 
-const format = "soundq-metadata-v1"
+const (
+	format          = "soundq-metadata-v1"
+	tracklistFormat = "soundq-tracklists-v1"
+)
 
 var errInvalid = errors.New("invalid SoundQ metadata index")
 
@@ -31,6 +34,11 @@ type Info struct {
 	Albums     int64  `json:"albums"`
 	Songs      int64  `json:"songs"`
 	FeedSHA256 string `json:"feedSha256"`
+
+	// All zero in a file without tracklists.
+	Editions         int64  `json:"editions,omitempty"`
+	Tracks           int64  `json:"tracks,omitempty"`
+	TracklistsSHA256 string `json:"tracklistsSha256,omitempty"`
 }
 
 type Receipt struct {
@@ -40,13 +48,35 @@ type Receipt struct {
 }
 
 type Index struct {
-	db   *sql.DB
-	info Info
+	db      *sql.DB       // searches
+	turns   chan struct{} // one for each search that can run
+	keyed   *sql.DB       // single rows by key, which never wait behind a search
+	info    Info
+	columns string // what a search reads of each row
 }
 
-func (idx *Index) Close() error { return idx.db.Close() }
+func (idx *Index) Close() error { return errors.Join(idx.db.Close(), idx.keyed.Close()) }
 func (idx *Index) Info() Info   { return idx.info }
 
+// A search for a few common words keeps a core busy for a good part of a
+// second, so more searches at once than the server has cores only slow each
+// other down. Every connection has its own page cache of up to 8 MiB.
+const searchConnections = 2
+
+// turn waits until a search can run, in order of arrival. A search reads
+// several times. If each read waited for its own connection, searches that
+// start together would all end late instead of the first ones in time.
+func (idx *Index) turn(ctx context.Context) (done func(), err error) {
+	select {
+	case idx.turns <- struct{}{}:
+		return func() { <-idx.turns }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// database allows one connection. Canceling a read stops it and frees its
+// connection for the next one.
 func database(path string, readOnly bool) (*sql.DB, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, errInvalid
@@ -79,6 +109,8 @@ func Open(ctx context.Context, path string) (*Index, error) {
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxOpenConns(searchConnections)
+	db.SetMaxIdleConns(searchConnections)
 	var m Info
 	var version, stamp string
 	err = db.QueryRowContext(ctx, `SELECT format,sequence,as_of,count,artists,albums,songs,feed FROM manifest WHERE id=1`).Scan(
@@ -95,7 +127,36 @@ func Open(ctx context.Context, path string) (*Index, error) {
 		return nil, errInvalid
 	}
 	m.AsOf = asOf.UTC()
-	return &Index{db: db, info: m}, nil
+	keyed, err := database(path, true)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	idx := &Index{db: db, turns: make(chan struct{}, searchConnections), keyed: keyed, info: m, columns: fields + ",NULL"}
+	if err := idx.openTracklists(ctx); err != nil {
+		idx.Close()
+		return nil, err
+	}
+	return idx, nil
+}
+
+// openTracklists leaves out a part this reader doesn't know. The rest of the
+// file is still good, and MusicBrainz can answer for the editions.
+func (idx *Index) openTracklists(ctx context.Context) error {
+	var known bool
+	if err := idx.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='tracklist_manifest')`).Scan(&known); err != nil || !known {
+		return err
+	}
+	var version, feed string
+	var editions, tracks int64
+	if err := idx.db.QueryRowContext(ctx, `SELECT format,editions,tracks,feed FROM tracklist_manifest WHERE id=1`).Scan(&version, &editions, &tracks, &feed); err != nil {
+		return fmt.Errorf("read tracklist manifest: %w", err)
+	}
+	if version == tracklistFormat {
+		idx.info.Editions, idx.info.Tracks, idx.info.TracklistsSHA256 = editions, tracks, feed
+		idx.columns = fields + ",e.release_type"
+	}
+	return nil
 }
 
 func checksum(ctx context.Context, path string) (string, int64, error) {

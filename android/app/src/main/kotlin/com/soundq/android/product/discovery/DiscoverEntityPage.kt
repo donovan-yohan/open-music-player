@@ -289,6 +289,7 @@ internal fun DiscoverEntityBrowseContent(nav: EntityBrowseNavigation, originCurr
                     continuation("edition", "editions", album.editions, "Could not load editions")
                 }
             }
+            else -> Unit // The music pages have their own content.
         }
     }
 }

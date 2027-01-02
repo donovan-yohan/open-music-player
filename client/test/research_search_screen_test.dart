@@ -15,6 +15,7 @@ import 'package:open_music_player/models/mix_plan.dart';
 import 'package:open_music_player/models/queue_state.dart';
 import 'package:open_music_player/providers/queue_provider.dart';
 import 'package:provider/provider.dart';
+import 'support/catalog_fixture.dart' show askAi;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -181,6 +182,7 @@ void main() {
     expect(find.textContaining('Researching: baseline'), findsOneWidget);
     expect(find.byKey(const ValueKey('research_cancel')), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 1));
   });
 
   for (final operation in ['cancel', 'retry']) {
@@ -238,6 +240,7 @@ void main() {
       expect(find.text('New result'), findsOneWidget);
       expect(find.byKey(const ValueKey('assist_status_banner')), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 1));
     });
   }
 
@@ -291,7 +294,7 @@ Future<void> _submitResearch(WidgetTester tester, String prompt) async {
     find.byKey(const ValueKey('search_assist_input')),
     prompt,
   );
-  await tester.tap(find.byKey(const ValueKey('search_ai_button')));
+  await askAi(tester);
   await tester.pump();
   await tester.pump();
 }

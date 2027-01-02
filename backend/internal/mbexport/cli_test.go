@@ -15,6 +15,7 @@ import (
 
 func TestCatalogExportCLI(t *testing.T) {
 	ctx, owner := replica(t)
+	execute(t, ctx, owner, readSQL(t, "testdata/tracklists.sql"))
 	execute(t, ctx, owner, readSQL(t, "journal.sql"))
 	var dbName string
 	var canReadAll bool
@@ -76,9 +77,14 @@ func TestCatalogExportCLI(t *testing.T) {
 	run(2, "postgres://marker-private@bad.invalid/fixture", "-snapshot")
 	run(2, dsn, "-snapshot", "-from", "40")
 	run(2, dsn, "-from", "0")
+	run(2, dsn, "-snapshot", "-tracklists")
 	data := run(0, dsn, "-snapshot")
 	if h, rows := decode(t, data); h.Sequence != 40 || rows[songID].Title != "Bloom" {
 		t.Fatal("CLI snapshot")
+	}
+	if data = run(0, dsn, "-tracklists"); !bytes.HasPrefix(data, []byte(`{"format":"soundq-tracklists-v1","schema":31,"kind":"snapshot","from":0,"sequence":40,`)) ||
+		!bytes.Contains(data, []byte(`"end":true`)) || !strings.Contains(message, "sequence=40 rows=11") {
+		t.Fatalf("CLI tracklists: %s\n%.300s", message, data)
 	}
 	path := filepath.Join(dir, "batch.ndjson")
 	execute(t, ctx, owner, `UPDATE musicbrainz.recording SET comment='Remix' WHERE id=1;`+advance)

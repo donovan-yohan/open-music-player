@@ -399,6 +399,7 @@ class MixSession {
   MixSession normalizedForQueue(List<MediaItem> queue,
       {int? replacedSourceIndex,
       Set<int> replacedSourceIndices = const {},
+      bool newCopies = false,
       bool reflowTempoChanges = true}) {
     var cursorMs = 0;
     var nextOrdinal = nextClipOrdinal;
@@ -419,7 +420,8 @@ class MixSession {
               timelineStartMs: cursorMs,
             )
           : existing.reconciledWithMediaItem(item,
-              retainPreviousAnalysis: !sourceReplaced);
+              retainPreviousAnalysis: !sourceReplaced,
+              newCopy: newCopies && sourceReplaced);
       if (existing == null) firstNewIndex ??= i;
       // A descriptor replacement invalidates derived knowledge only. It is
       // not a new tempo edit and must not reflow the Queue's placements.
@@ -481,6 +483,33 @@ class MixSession {
           if (_explicitPlacementClipIds.contains(clip.clipId)) clip.clipId,
       },
     );
+  }
+
+  /// This session with only the [rows] that [items] are for, and with another
+  /// copy of the same song in the items [copies]. Rows keep their identity, and
+  /// the ones that simply follow a change close up to it. [playOrder] is the
+  /// order of the items, where that is not their own.
+  MixSession withPlayable(List<MediaItem> items, List<int> rows,
+      {required Set<int> copies, List<int>? playOrder}) {
+    final kept = rows.toSet();
+    if (kept.length < clips.length) {
+      var left = this;
+      for (var row = clips.length - 1; row >= 0; row--) {
+        if (!kept.contains(row)) left = left.removeAt(row);
+      }
+      if (playOrder != null) left = left.reflowedByOrder(playOrder);
+      return left.withPlayable(
+          items, [for (var i = 0; i < items.length; i++) i],
+          copies: copies, playOrder: playOrder);
+    }
+    if (copies.isEmpty) return this;
+    return normalizedForQueue(items,
+            replacedSourceIndices: copies, newCopies: true)
+        .reflowDefaultTransitionsFrom(
+            playOrder?.indexWhere(copies.contains) ??
+                copies.reduce((a, b) => a < b ? a : b),
+            playOrder: playOrder,
+            placementBaseline: this);
   }
 
   /// Reflow from a position in [playOrder] without changing the physical clip
@@ -1192,11 +1221,16 @@ class MixSessionClip {
         timelineStartMs: timelineStartMs,
       );
 
+  /// A [newCopy] is another recording file. Where the old one played to its
+  /// end, so does this one, however long it is.
   MixSessionClip reconciledWithMediaItem(MediaItem item,
-      {bool retainPreviousAnalysis = true}) {
+      {bool retainPreviousAnalysis = true, bool newCopy = false}) {
     final itemDurationMs = item.duration?.inMilliseconds ?? 0;
+    final toTheEnd =
+        newCopy && itemDurationMs > 0 && sourceEndMs >= sourceDurationMs;
     final durationMs = switch (itemDurationMs) {
       <= 0 => sourceDurationMs,
+      _ when toTheEnd => itemDurationMs,
       _
           when sourceEndMs > itemDurationMs &&
               sourceEndMs - itemDurationMs <= _wholeSecondDurationToleranceMs =>
@@ -1208,7 +1242,7 @@ class MixSessionClip {
       trackId: item.id,
       sourceDurationMs: durationMs,
       sourceStartMs: sourceStartMs,
-      sourceEndMs: math.min(sourceEndMs, durationMs),
+      sourceEndMs: toTheEnd ? durationMs : math.min(sourceEndMs, durationMs),
       timelineStartMs: timelineStartMs,
     );
     final refreshedTempo = _tempoForMediaItem(item);

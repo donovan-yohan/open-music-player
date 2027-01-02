@@ -47,7 +47,7 @@ class PlaylistImportContinuationJourneyTest {
             val model=compose.runOnIdle{ViewModelProvider(compose.activity)[ProductViewModel::class.java]}
             val before=model.playback.value
             compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
-            compose.onNodeWithContentDescription("Discover options").performClick()
+            compose.onNodeWithContentDescription("More for Discover").performClick()
             compose.onNodeWithText("Server tools").assertIsDisplayed().performClick()
             compose.onNodeWithText("YouTube playlist").performScrollTo().performClick()
             fun scroll(matcher:SemanticsMatcher){compose.onNodeWithTag("acquisition-list").performScrollToNode(matcher)}

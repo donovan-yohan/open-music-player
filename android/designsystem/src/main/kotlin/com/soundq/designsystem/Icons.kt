@@ -35,7 +35,7 @@ private val settingsVector:ImageVector by lazy {
 }
 
 /** Handwritten extension authority. Never alter the sealed generated icon release. */
-enum class SoundQPlayerIcon { Shuffle, Repeat, Devices }
+enum class SoundQPlayerIcon { Shuffle, Repeat, Devices, Person, Open, Link }
 
 @Composable fun SoundQIcon(icon: SoundQPlayerIcon, contentDescription: String?, modifier: Modifier = Modifier, tint: Color = LocalContentColor.current) {
     Icon(playerVectors.getValue(icon),contentDescription,modifier.size(SoundQ.sizes.icon),tint)
@@ -46,6 +46,9 @@ private val playerVectors:Map<SoundQPlayerIcon,ImageVector> by lazy {
         SoundQPlayerIcon.Shuffle to "M3 6h3l12 12h3M18 15l3 3-3 3M3 18h3l4-4M14 10l4-4h3M18 3l3 3-3 3",
         SoundQPlayerIcon.Repeat to "M4 9V6h15M16 3l3 3-3 3M20 15v3H5M8 15l-3 3 3 3",
         SoundQPlayerIcon.Devices to "M3 4h15v11H3zM7 20h7M10 15v5M17 10h5v11h-5z",
+        SoundQPlayerIcon.Person to "M8 8a4 4 0 1 0 8 0a4 4 0 1 0-8 0ZM4 21v-2l4-4h8l4 4v2",
+        SoundQPlayerIcon.Open to "M10 5H4v15h15v-6M13 4h7v7M20 4L10 14",
+        SoundQPlayerIcon.Link to "M9 15L15 9M10 7l2.5-2.5a4.5 4.5 0 0 1 7 7L17 14M14 17l-2.5 2.5a4.5 4.5 0 0 1-7-7L7 10",
     ).mapValues {(icon,path)->
         ImageVector.Builder("SoundQ${icon.name}",24.dp,24.dp,24f,24f).apply {
             addPath(PathParser().parsePathString(path).toNodes(),fill=null,stroke=SolidColor(Color.Black),

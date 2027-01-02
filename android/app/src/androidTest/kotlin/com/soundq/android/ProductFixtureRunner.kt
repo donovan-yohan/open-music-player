@@ -205,6 +205,9 @@ object ProductTransportFixture {
                 val revision=playAlongDescriptorRevisions[id.toLong()]?.let { ",\"sourceRevision\":\"$it\"" }.orEmpty()
                 return reply("""{"urls":[{"trackId":$id,"url":"${origin.resolve("/media/$id.wav")}","expiresAt":"2030-01-01T00:00:00Z","contentType":"audio/wav","sizeBytes":${wav.size}$revision}]}""")
             }
+            // An installed server without Discover's music pages answers like Go's own router.
+            if(path.startsWith("/api/v1/discover/")||path in setOf("/api/v1/catalog/search","/api/v1/catalog/releases")||Regex("/api/v1/catalog/recordings/[0-9a-f-]{36}/(uploads|add)").matches(path))
+                return MockResponse.Builder().code(404).addHeader("Content-Type","text/plain; charset=utf-8").addHeader("X-Request-ID","router").body("404 page not found\n").build()
             return reply("{}",404)
         }}
         requireIo()

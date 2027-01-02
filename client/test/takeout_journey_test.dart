@@ -376,8 +376,10 @@ void main() {
       expect(find.text('Find sources'), findsNWidgets(2));
       expect(find.byTooltip('Keep in Library'), findsNothing);
       expect(find.byTooltip('Start discovery radio'), findsNothing);
-      expect(f.wire.requests.map((o) => o.path),
-          unorderedEquals(['/catalog/releases', _picks]));
+      expect(
+          f.wire.requests.map((o) => o.path),
+          // The last one is what this account is adding itself.
+          unorderedEquals(['/catalog/releases', _picks, '/downloads']));
       await tap(tester, find.text('Find sources').last);
       final search =
           f.wire.requests.where((o) => o.path == '/discovery/search');
@@ -417,7 +419,7 @@ void main() {
       expect(sources.single.queryParameters['q'], 'Circuit Signal · Live');
       expect(find.text('Back to catalog'), findsNothing);
       expect(f.wire.podcastRequests, isEmpty);
-      await tap(tester, find.text('Back to Discover'));
+      await tap(tester, find.byTooltip('Clear search'));
       expect(find.text('Find sources'), findsOneWidget);
       expect(sources, hasLength(1));
       expect(f.loads, isEmpty);

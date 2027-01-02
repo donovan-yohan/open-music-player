@@ -62,7 +62,7 @@ Reviewed YouTube Music and Spotify imports supplement this profile for For you, 
 | --- | --- | --- |
 | `none` | `no_profile` | Offer import without replacing public releases. |
 | `none` | `no_catalog` | Keep Library radio available. Check `/taste/imports` before offering matching. |
-| `index` | `ready` | Show the snapshot date from `indexAsOf`. Open the exact recording when `indexRefs` is present. |
+| `index` | `ready` | Show each song as in music search, with its cover, Add and Choose source. Send its entry in `indexRefs` along, so the server can identify the song while MusicBrainz is busy. `indexAsOf` needs no label. |
 | `catalog` or `musicbrainz` | `ready` | Show only nonempty shelves. |
 | `catalog` or `musicbrainz` | `empty` | No suitable songs. Do not substitute popularity results. |
 | `musicbrainz` | `pending` | Another request is preparing results. Read again later. |

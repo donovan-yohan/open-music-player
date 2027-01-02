@@ -50,6 +50,7 @@ type Router struct {
 	discoveryHandlers       *discovery.Handlers
 	discoveryPreview        *preview.Catalog
 	catalog                 *CatalogHandlers
+	recordingAdd            *RecordingAddHandlers
 	podcastsEnabled         bool
 	weeklyHandlers          *WeeklyHandlers
 	releaseRadarHandlers    *ReleaseRadarHandlers
@@ -112,6 +113,7 @@ type RouterConfig struct {
 	RecordingSources        recordingSourceFinder
 	DiscoveryPreview        *preview.Catalog
 	Catalog                 *CatalogHandlers
+	RecordingAdd            *RecordingAddHandlers
 	Podcasts                podcastCatalog
 	WeeklyHandlers          *WeeklyHandlers
 	ReleaseRadarHandlers    *ReleaseRadarHandlers
@@ -189,6 +191,7 @@ func NewRouterWithConfig(cfg *RouterConfig) *Router {
 		discoveryHandlers:       cfg.DiscoveryHandlers,
 		discoveryPreview:        cfg.DiscoveryPreview,
 		catalog:                 cfg.Catalog,
+		recordingAdd:            cfg.RecordingAdd,
 		podcastsEnabled:         cfg.Podcasts != nil && cfg.Podcasts.Enabled(),
 		weeklyHandlers:          cfg.WeeklyHandlers,
 		releaseRadarHandlers:    cfg.ReleaseRadarHandlers,
@@ -320,6 +323,7 @@ func (r *Router) setupRoutes() {
 
 	// Browse/discovery routes (auth required)
 	r.registerCatalog()
+	r.recordingAdd.register(r.mux, r.withAuth)
 	r.registerDiscoveryPreview()
 	r.registerDiscoveryAuditionSource()
 	if h := r.weeklyHandlers; h != nil {

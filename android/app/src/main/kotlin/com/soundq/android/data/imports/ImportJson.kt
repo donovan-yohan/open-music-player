@@ -23,10 +23,19 @@ internal object ImportJson {
             val n=rawTrack as JsonPrimitive;require(!n.isString);TrackId(n.long)
         }
         val provider=string(body,"source_type");require(provider in listOf("youtube","soundcloud"))
-        java.time.Instant.parse(string(body,"created_at"))
-        for(key in listOf("started_at","completed_at"))if(body[key]!=null && body[key]!=JsonNull)java.time.Instant.parse(string(body,key))
-        // Source URL and server error deliberately never enter presentation or diagnostic models.
-        ImportJob(id,status(body),progress.int,track,provider)
+        val created=java.time.Instant.parse(string(body,"created_at"))
+        val (_,completed)=listOf("started_at","completed_at").map {key->if(body[key]!=null && body[key]!=JsonNull)java.time.Instant.parse(string(body,key)) else null}
+        // Source URL and server error deliberately never enter presentation or diagnostic models. A picked upload's
+        // address is kept only to ask for the same one again.
+        ImportJob(id,status(body),progress.int,track,provider,created,(body["recording"] as? JsonObject)?.let {recording(it,body)},completed)
+    }
+    /** A song that cannot be read is no song. The job itself still counts. */
+    private fun recording(song:JsonObject,job:JsonObject):ImportedRecording? {
+        fun text(from:JsonObject,key:String)=(from[key] as? JsonPrimitive)?.takeIf {it.isString}?.content?.takeIf {it.isNotBlank()&&it.length<=4096}
+        val mbid=text(song,"mbid")?.takeIf {runCatching {com.soundq.android.data.catalog.RecordingMbid(it)}.isSuccess} ?: return null
+        return ImportedRecording(mbid,text(song,"title") ?: return null,text(song,"artist").orEmpty(),text(song,"album").orEmpty(),text(song,"editionMbid"),text(song,"coverArtUrl"),
+            (song["durationMs"] as? JsonPrimitive)?.takeIf {!it.isString}?.longOrNull?.takeIf {it>0},
+            text(job,"url")?.takeIf {text(song,"chosen")=="listener"}?.let(ImportSource::parse))
     }
     fun recent(body:JsonObject):List<ImportJob> = decode {
         val jobs=body.getValue("jobs").jsonArray.map {job(it.jsonObject)}

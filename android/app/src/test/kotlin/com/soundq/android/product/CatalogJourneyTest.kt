@@ -214,7 +214,8 @@ class CatalogJourneyTest {
                 "/catalog/recordings/$SONG/stream" -> catalogAudio(source = if (alternative) SECOND else COPY, packets = packets).build()
                 "/catalog/recordings/$thirdId/stream" -> catalogAudio(thirdId, thirdCopy, packets).build()
                 "/catalog/recordings/$radioId/stream" -> catalogAudio(radioId, radioCopy, packets).build()
-                else -> MockResponse.Builder().code(404).build()
+                // This peer predates Discover's music pages, so the older ones stay in use.
+                else -> if (path.startsWith("/discover/")) goRouteMiss() else MockResponse.Builder().code(404).build()
             }
         }
     }
@@ -246,7 +247,7 @@ class CatalogJourneyTest {
         openListeningQueue()
         icon("Queue actions"); tap("Browse similar songs")
     }
-    private fun search(text: String) { ui.onNodeWithContentDescription("Music search query").performTextReplacement(text) }
+    private fun search(text: String) { ui.onNodeWithContentDescription("Search music").performTextReplacement(text) }
     private fun capture(name: String, dialog: Boolean = false) {
         val dir = System.getenv("SOUNDQ_CATALOG_CAPTURE") ?: return
         ui.waitForIdle()
@@ -290,7 +291,7 @@ class CatalogJourneyTest {
         search("bea"); see("Beacon Hill")
         tap("Home"); tap("Discover"); see("Beacon")
         assertEquals("bea", app.graph.discovery.state.value.draft.text)
-        icon("Discover options"); tap("Settings")
+        icon("More for Discover"); tap("Settings")
         ui.onNodeWithText("Listening imports").performScrollTo().performClick()
         see("Open Discover")
         val before = routes.count { it.endsWith("/me/discovery/picks") }
@@ -702,7 +703,7 @@ class CatalogJourneyTest {
         tap("Beacon"); see("No sources found")
         ui.onNodeWithText("Search Soulseek").assertDoesNotExist()
         icon("Close Sources"); icon("Back to Discover"); see("Find recordings")
-        ui.onNodeWithContentDescription("Music search query").assert(hasText("beacon"))
+        ui.onNodeWithContentDescription("Search music").assert(hasText("beacon"))
         icon("Clear search"); ui.onNodeWithText("Find recordings").assertDoesNotExist()
         assertEquals(1, routes.count { "source-search" in it })
         assertTrue(routes.none { "/soulseek" in it || "/offers" in it })

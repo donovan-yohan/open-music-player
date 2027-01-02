@@ -116,8 +116,15 @@ void main() {
       expect(find.byTooltip('Start discovery radio'), findsNothing);
       await tap(tester, 'Signal · Live');
       expect(find.text('Search Soulseek'), findsOneWidget);
-      expect(f.wire.requests.map((o) => o.path),
-          unorderedEquals(['/catalog/releases', picks, '$selected/sources']));
+      expect(
+          f.wire.requests.map((o) => o.path),
+          unorderedEquals([
+            '/catalog/releases',
+            picks,
+            // What this account is adding itself.
+            '/downloads',
+            '$selected/sources'
+          ]));
       expect(f.wire.requests.last.queryParameters, {'indexRef': ref});
       await tap(tester, 'Search Soulseek');
       expect(f.wire.requests.last.data, {'searchId': lastId, 'indexRef': ref});
@@ -177,7 +184,11 @@ void main() {
       expect(find.textContaining('256 kbps'), findsOneWidget);
       expect(find.text('Search Soulseek'), findsOneWidget);
       expect(find.text('No sources found'), findsNothing);
-      expect(f.wire.requests.skip(2).map((o) => o.path),
+      expect(
+          f.wire.requests
+              .map((o) => o.path)
+              .where((path) => path != '/downloads')
+              .skip(2),
           [livePath, studioPath, livePath]);
       expect(f.loads, isEmpty);
     } finally {

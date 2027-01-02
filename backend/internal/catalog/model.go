@@ -54,6 +54,7 @@ type Record struct {
 	SourceURLs   []string `json:"sourceUrls,omitempty"`
 	Weight       int      `json:"weight,omitempty"`
 	Deleted      bool     `json:"deleted,omitempty"`
+	ReleaseType  string   `json:"-"` // of an album, when the provider or the metadata file said so in passing
 }
 
 type Entry struct {
@@ -63,6 +64,8 @@ type Entry struct {
 	SourceID string `json:"sourceId,omitempty"` // an authorized full stream, never an upload match
 	CanSave  bool   `json:"canSave"`
 	Reason   string `json:"reason,omitempty"`
+
+	ReleaseType string `json:"-"` // of an album, when it came with the row
 }
 
 type Revision struct {
@@ -75,12 +78,17 @@ type Page struct {
 	Results       []Entry `json:"results"`
 	HasMore       bool    `json:"hasMore"`
 	OffersEnabled bool    `json:"offersEnabled,omitempty"`
+	Match         string  `json:"-"` // how well the leading result of the whole search fits
 }
+
+// MaxOffset is the last place a page may start.
+const MaxOffset = 200
 
 type Search struct {
 	Text, Kind, ArtistMBID, AlbumMBID string
 	Limit, Offset                     int
 	Releases                          bool
+	WidestFirst                       bool // list an artist by how widely issued the work is, not by date
 }
 
 type Recommendation struct {

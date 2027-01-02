@@ -3,6 +3,8 @@ package com.soundq.android.product.artwork
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import com.soundq.android.data.*
+import com.soundq.android.data.discovery.CaaArtworkRead
+import com.soundq.android.data.discovery.CaaArtworkRef
 import com.soundq.android.data.playlists.LibraryTrackCapture
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -13,7 +15,7 @@ import java.util.concurrent.*
 /** App-owned memory-only artwork. Captured leases remain the authority for every cache read. */
 internal class LibraryArtwork(
     private val session:AccountSession,
-    mediaClient:OkHttpClient,
+    private val mediaClient:OkHttpClient,
     private val decode:(ByteArray)->Bitmap?=::decodeLibraryArtwork,
 ):AutoCloseable {
     companion object {
@@ -23,11 +25,14 @@ internal class LibraryArtwork(
         const val MAX_WORKERS=3; const val MAX_JOBS=MAX_ROWS+MAX_PLAYERS
         // A subset of row leases/jobs, never additional capacity. Two workers stay demand-only.
         const val MAX_SPECULATIVE_ROWS=8; const val MAX_SPECULATIVE_JOBS=1
+        const val MAX_ABSENT=512
     }
     private data class Key(val owner:AccountSession,val epoch:Long,val account:String,val url:String,val side:Int)
     private class Cached(val scope:AccountScope,val pixels:Bitmap)
     private val cache=java.util.LinkedHashMap<Key,Cached>(16,0.75f,true)
     private var cacheBytes=0L
+    // Public archive addresses without a cover. The archive said so, so this app session does not ask again.
+    private val absent=linkedSetOf<String>()
     private fun purgeCache() {
         val entries=cache.entries.iterator()
         while(entries.hasNext()) {
@@ -117,7 +122,8 @@ internal class LibraryArtwork(
         draining=true
         try {rows.toList().filter {!it.visible&&it.requested}.forEach {it.start()}} finally {draining=false}
     }
-    internal inner class Row(private val scope:AccountScope?,private val track:Track?,private val eligible:()->Boolean,
+    // Stable: Compose gives an inner class no stability field, but a partial rebuild reads one and crashes.
+    @androidx.compose.runtime.Stable internal inner class Row(private val scope:AccountScope?,private val track:Track?,private val eligible:()->Boolean,
         internal val maxSide:Int,private val decoder:(ByteArray)->Bitmap?,internal var visible:Boolean):AutoCloseable {
         private val mutable=MutableStateFlow<Bitmap?>(null)
         val state:StateFlow<Bitmap?> = mutable
@@ -148,7 +154,7 @@ internal class LibraryArtwork(
             requested=true
             if(started||!current()||!admit(this))return
             readCached()
-            if(mutable.value!=null){started=true;return}
+            if(mutable.value!=null||key?.url in absent){started=true;return}
             val shared=flights[key]?.takeIf {it.current()}
             if(shared!=null) {
                 started=true;work=shared;shared.subscribers[this]={mutable.value=it};return
@@ -173,6 +179,7 @@ internal class LibraryArtwork(
         val subscribers=mutableMapOf<Row,(Bitmap)->Unit>()
         var thread:Thread?=null
         private var call:Call?=null
+        private var archive:CaaArtworkRead?=null
         private var cancelled=false
         private var finished=false
         fun current():Boolean = synchronized(this@LibraryArtwork) {
@@ -188,38 +195,53 @@ internal class LibraryArtwork(
             if(cancelled||finished)return
             cancelled=true
             if(flights[key]===this)flights.remove(key)
-            call?.cancel();thread?.interrupt()
+            call?.cancel();archive?.close();thread?.interrupt()
             // If already dequeued, run/finally owns removal. Cancellation is not completion.
             if(executor.remove(this))jobs.remove(this)
         }
         override fun run() {
             try {
-                val request=synchronized(this@LibraryArtwork) {
-                    thread=Thread.currentThread()
-                    if(!current())return
-                    client.newCall(Request.Builder().url(key.url).tag(Work::class.java,this).build()).also {call=it}
-                }
-                request.execute().use {response ->
-                    if(response.code!=200||response.body.contentLength()>MAX_BYTES||!current())return
-                    val source=response.body.source()
-                    if(source.request(MAX_BYTES.toLong()+1)||!current())return
-                    val data=source.readByteArray()
-                    if(data.size>MAX_BYTES||!current())return
-                    val image=decoder(data) ?: return
-                    if(image.width !in 1..key.side||image.height !in 1..key.side||image.allocationByteCount !in 1..key.side*key.side*4)return
-                    synchronized(this@LibraryArtwork) {
-                        if(current()) {
-                            retain(key,scope,image)
-                            subscribers.toList().forEach {(row,publish)->if(row.current())publish(image)}
-                        }
+                synchronized(this@LibraryArtwork) {thread=Thread.currentThread()}
+                val archived=CaaArtworkRef.of(key.url)
+                val data=(if(archived==null)direct() else archived(archived)) ?: return
+                if(data.size>MAX_BYTES||!current())return
+                val image=decoder(data) ?: return
+                if(image.width !in 1..key.side||image.height !in 1..key.side||image.allocationByteCount !in 1..key.side*key.side*4)return
+                synchronized(this@LibraryArtwork) {
+                    if(current()) {
+                        retain(key,scope,image)
+                        subscribers.toList().forEach {(row,publish)->if(row.current())publish(image)}
                     }
                 }
             } catch(_:Exception) { /* Absent, refused, retired or corrupt keeps the same fallback. No URL-bearing errors. */ }
             finally {synchronized(this@LibraryArtwork) {
-                finished=true;call=null;thread=null;subscribers.clear();jobs.remove(this)
+                finished=true;call=null;archive=null;thread=null;subscribers.clear();jobs.remove(this)
                 if(flights[key]===this)flights.remove(key)
                 drainSpeculation()
             }}
+        }
+        /** Any host but the archive answers with the image itself. A redirect is a refusal. */
+        private fun direct():ByteArray? {
+            val request=synchronized(this@LibraryArtwork) {
+                if(!current())return null
+                client.newCall(Request.Builder().url(key.url).tag(Work::class.java,this).build()).also {call=it}
+            }
+            return request.execute().use {response ->
+                if(response.code!=200||response.body.contentLength()>MAX_BYTES||!current())return null
+                val source=response.body.source()
+                if(source.request(MAX_BYTES.toLong()+1)||!current())return null
+                source.readByteArray()
+            }
+        }
+        /** The archive always redirects, so its own reader takes the bounded hops between archive hosts. */
+        private fun archived(cover:CaaArtworkRef):ByteArray? {
+            val reader=synchronized(this@LibraryArtwork) {if(!current())return null;CaaArtworkRead.open(mediaClient).also {archive=it}}
+            return reader.use {
+                it.load(cover,::current) ?: run {
+                    if(it.missing)synchronized(this@LibraryArtwork) {absent.add(key.url);if(absent.size>MAX_ABSENT)absent.remove(absent.first())}
+                    null
+                }
+            }
         }
     }
     override fun close() {

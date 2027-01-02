@@ -60,6 +60,13 @@ if not a.shared_only:
 if a.library_loader_source:
     (a.output/'LibraryArtwork.kt').write_text(a.library_loader_source.read_text())
     inputs.append(a.library_loader_source)
+# Archive covers are read by the archive's own reader, with its real address and redirect rules.
+inputs += [main/'data/discovery/CaaArtworkRead.kt',main/'data/discovery/SourceArtworkRead.kt']
+for f in inputs[-2:]:(a.output/f.name).write_text(f.read_text())
+radar=(main/'data/discovery/ReleaseRadar.kt').read_text()
+(a.output/'CaaArtworkRef.kt').write_text('package com.soundq.android.data.discovery\nimport com.soundq.android.data.catalog.*\n'+radar[radar.index('sealed class CaaArtworkRef {'):radar.index('\nclass RadarSong ')])
+catalog=(main/'data/catalog/Catalog.kt').read_text()
+(a.output/'CatalogIds.kt').write_text('package com.soundq.android.data.catalog\n'+'\n'.join(line for line in catalog.splitlines() if line.startswith('private val mbid') or 'class ReleaseMbid(' in line or 'class ReleaseGroupMbid(' in line)+'\n')
 # Projection/type declarations come from production. Only unrelated persistent phase-link type is facaded.
 projection = (main / 'playback/ControllerProjection.kt').read_text()
 start = projection.index('@kotlinx.serialization.Serializable data class QueueOccurrence')

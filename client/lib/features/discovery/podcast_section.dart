@@ -8,6 +8,8 @@ import '../../shared/formatters/byte_formatter.dart';
 import '../../core/api/podcast_download.dart'
     if (dart.library.io) '../../core/api/podcast_download_io.dart';
 import 'catalog_rows.dart';
+import 'discover_copy.dart';
+import 'discover_widgets.dart';
 
 /// Retain the same query and page when Discover falls back to uploads.
 class PodcastVisit extends ChangeNotifier {
@@ -132,6 +134,51 @@ String _facts(PodcastEpisode episode) {
       ].join(':'),
     if (episode.sizeBytes case final int bytes) formatBytes(bytes),
   ].join(' · ');
+}
+
+/// Every episode for the words, in the Podcasts tab.
+class PodcastList extends StatelessWidget {
+  const PodcastList(this.visit, {super.key});
+  final PodcastVisit visit;
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+      listenable: visit,
+      builder: (context, _) {
+        if (!visit.active) return const SizedBox.shrink();
+        final section = PodcastSection(visit);
+        final rows = visit._rows.values.toList(growable: false);
+        final searched = visit._pending == null &&
+            !visit._failed &&
+            !visit._partial &&
+            rows.isEmpty &&
+            visit._query!.isNotEmpty;
+        return NotificationListener<ScrollUpdateNotification>(
+            onNotification: (notice) {
+              if (notice.metrics.extentAfter < 800 &&
+                  visit._more &&
+                  !visit._failed) {
+                unawaited(visit._read());
+              }
+              return false;
+            },
+            child: ListView.builder(
+                itemCount: rows.length + 1,
+                itemBuilder: (context, i) => i < rows.length
+                    ? section._row(context, rows[i])
+                    : searched
+                        ? const DiscoverNotice(DiscoverCopy.noPodcasts)
+                        : Column(children: [
+                            section._status(),
+                            if (visit._more &&
+                                visit._pending == null &&
+                                !visit._failed)
+                              CatalogRow(
+                                  title: 'Show more',
+                                  subtitle: 'Episodes',
+                                  icon: Icons.expand_more,
+                                  onTap: visit._read),
+                          ])));
+      });
 }
 
 class PodcastSection extends StatelessWidget {

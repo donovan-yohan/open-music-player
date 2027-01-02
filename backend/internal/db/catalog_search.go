@@ -94,13 +94,14 @@ func (r *CatalogRepository) Search(ctx context.Context, user uuid.UUID, s catalo
 		} else if query.Key != "" {
 			catalog.Rank(hits, query.Key)
 		}
+		_, page.Match = catalog.Leading(hits, "", query.Key)
 		lo := min(s.Offset, len(hits))
 		hi := min(lo+s.Limit, len(hits))
 		for _, hit := range hits[lo:hi] {
 			page.Results = append(page.Results, hit.Entry)
 		}
-		page.HasMore = hi < len(hits) && hi <= 200
-		return nil
+		page.HasMore = hi < len(hits) && hi <= catalog.MaxOffset
+		return markOwned(ctx, tx, user, page.Results)
 	})
 	if err != nil {
 		return catalog.Page{}, err
@@ -147,8 +148,10 @@ func (r *CatalogRepository) catalogSearch(ctx context.Context, tx *sql.Tx, user 
 	if s.Releases {
 		filter += " AND kind='album' AND released_on IS NOT NULL AND released_on<=" + bind(now.Format("2006-01-02")) + "::date"
 	}
-	const browseOrder = "released_on DESC NULLS LAST,weight DESC,mbid,kind"
-	order := browseOrder
+	order := "released_on DESC NULLS LAST,weight DESC,mbid,kind"
+	if s.WidestFirst && key == "" {
+		order = `weight DESC,record->>'releaseDate' DESC NULLS LAST,record->>'title' COLLATE "C",mbid,kind`
+	}
 	var selected string
 	switch {
 	case key == "":

@@ -36,6 +36,8 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
     private var owner:AccountScope?=null
     private var lease:Lease?=null
     private var visit:Pair<Visibility,Lease>?=null
+    /** The app came to the front, signed in. Adds from before a restart are looked for then. */
+    @Volatile internal var arrived:(AccountScope)->Unit={}
     private val facts=linkedMapOf<java.util.UUID,Fact>()
     private val uncertain=mutableSetOf<Long>()
     // Dismissing the strip hides a batch. Its rows still need each unsettled job's outcome.
@@ -69,6 +71,14 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
         if(previous.foreground!=value)visibility.value=Visibility(value,previous.generation+1)
     }
     @Synchronized fun follow(id:ImportJobId) {expected.value+=java.util.UUID.fromString(id.value)}
+    @Synchronized fun unfollow(id:ImportJobId) {
+        val key=java.util.UUID.fromString(id.value)
+        expected.value-=key;quiet.remove(key);jobFacts.value-=id.value
+        if(facts.remove(key)==null)return
+        // A batch of nothing but this job has nothing left to tell.
+        if(facts.isEmpty()&&uncertain.isEmpty()&&!checking&&expected.value.isEmpty())clear()
+        lease?.let(::publish)
+    }
     private fun forget() {visit=null;clear();quiet.clear();expected.value=emptySet();jobFacts.value=emptyMap()}
     /** Worker-only journal snapshot. Old receipts are a boundary, never lifetime totals. */
     fun open():Lease? {
@@ -219,6 +229,7 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
     /** No idle timer. Events wake journal reconciliation; only active facts/dwell own a deadline. */
     private suspend fun observeLease(events:Flow<Unit>)=coroutineScope {
         val captured=open() ?: return@coroutineScope
+        arrived(captured.scope)
         val wake=Channel<Unit>(Channel.CONFLATED)
         val signals=launch {merge(events,expected.map {},news.map {}).collect {wake.trySend(Unit)}}
         try {

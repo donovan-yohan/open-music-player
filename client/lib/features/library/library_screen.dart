@@ -25,8 +25,8 @@ import '../../core/services/playlist_import_service.dart';
 import '../../core/services/playlist_service.dart';
 import '../../shared/models/models.dart';
 import '../../shared/widgets/widgets.dart';
-import '../discovery/screens/album_detail_screen.dart';
-import '../discovery/screens/artist_detail_screen.dart';
+import '../discovery/discover_adds.dart';
+import '../discovery/discover_navigation.dart';
 import '../playlists/add_to_playlist.dart';
 import '../playlists/playlist_creation_dialog.dart';
 import 'library_filter_logic.dart';
@@ -132,8 +132,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
     if (identical(catalog, _catalog)) return;
     final previous = _catalog;
     previous?.changes.removeListener(_onCatalogChange);
+    previous?.savedCopies.removeListener(_onSavedCopy);
     _catalog = catalog;
     catalog.changes.addListener(_onCatalogChange);
+    catalog.savedCopies.addListener(_onSavedCopy);
     if (previous == null) return;
     // Invalidate pending list and count reads before the next session opens.
     ++_loadRevision;
@@ -165,6 +167,15 @@ class _LibraryScreenState extends State<LibraryScreen> {
     }
   }
 
+  /// A song from Discover is in the Library now, or has another copy there.
+  void _onSavedCopy() {
+    if (_catalog?.isCurrent == true &&
+        !_downloadedOnly &&
+        context.read<ConnectivityService>().isOnline) {
+      unawaited(_loadTracks(afterSave: true));
+    }
+  }
+
   /// Restores the persisted sort selection (so it survives re-open) before the
   /// first fetch, then loads the initial page.
   Future<void> _restoreSortThenLoad() async {
@@ -178,6 +189,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   void dispose() {
     _apiClient.authSessionChanges.removeListener(_bindCatalog);
     _catalog?.changes.removeListener(_onCatalogChange);
+    _catalog?.savedCopies.removeListener(_onSavedCopy);
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     _searchController.dispose();
@@ -1512,38 +1524,30 @@ class _LibraryTrackListTileState extends State<LibraryTrackListTile> {
       );
       return;
     }
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => ArtistDetailScreen(
-          artistMbid: mbid,
-          apiClient: widget.detailApiClient,
-        ),
-      ),
-    );
+    openArtist(context, widget.detailApiClient, mbid,
+        header: ArtistHeader(name: track.artist));
   }
 
   void _goToAlbumDetails() {
-    final mbid = track.mbReleaseId;
-    if (mbid == null || mbid.isEmpty) {
+    // A saved song names the edition it came from, not the release.
+    final edition = EditionId.tryParse(track.mbReleaseId);
+    if (edition == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const AppSnackBar(content: Text('No album details for this track')),
       );
       return;
     }
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => AlbumDetailScreen(
-          albumMbid: mbid,
-          apiClient: widget.detailApiClient,
-        ),
-      ),
-    );
+    openRelease(context, widget.detailApiClient, ReleaseByEdition(edition),
+        header: ReleaseHeader(title: track.album, artist: track.artist));
   }
 
   Future<void> _removeFromLibrary() async {
     final messenger = ScaffoldMessenger.of(context);
     try {
+      final catalog = CatalogApi(widget.detailApiClient);
       await _libraryService.removeTrackFromLibrary(track.id.toString());
+      // Discover may still show it as saved.
+      DiscoverAdds.of(catalog).removed(track.id);
       messenger.showSnackBar(
         const AppSnackBar(content: Text('Removed from library')),
       );

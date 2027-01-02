@@ -128,6 +128,10 @@ func (f recordingFinderFunc) FindRecordingSource(ctx context.Context, facts disc
 	return f(ctx, facts)
 }
 
+func (recordingFinderFunc) UploadAccess(context.Context, string) discovery.UploadAccess {
+	return discovery.AccessOpen
+}
+
 func TestRecordingSourceSearchesOnlyWhenTheCatalogHasNoLink(t *testing.T) {
 	const facts = `,"title":"Moony Eyes","length":246000,"artist-credit":[{"name":"rejection"},{"name":"Such"}]}`
 	const linked = `[{"type":"free streaming","type-id":"7e41ef12-a124-4324-afdb-fdbae687a89c","target-type":"url","direction":"forward","attributes":[],"url":{"resource":"https://soundcloud.com/fixture/exact-track"}}]`

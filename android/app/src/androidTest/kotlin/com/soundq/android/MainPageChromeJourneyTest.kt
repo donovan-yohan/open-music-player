@@ -66,10 +66,10 @@ class MainPageChromeJourneyTest {
             assertEquals("$page uses Library title weight",reference.fontWeight,actual.fontWeight)
         }
         compose.onAllNodes(hasText("Discover") and hasClickAction()).filterToOne(!heading).performClick()
-        val discover=compose.onNode(hasContentDescription("Music search query") and hasSetTextAction())
-        compose.onNodeWithTag("search-placeholder:Music search query",useUnmergedTree=true).assertIsDisplayed()
+        val discover=compose.onNode(hasContentDescription("Search music") and hasSetTextAction())
+        compose.onNodeWithTag("search-placeholder:Search music",useUnmergedTree=true).assertIsDisplayed()
         discover.performTextReplacement(" ")
-        compose.onNodeWithTag("search-placeholder:Music search query",useUnmergedTree=true).assertDoesNotExist()
+        compose.onNodeWithTag("search-placeholder:Search music",useUnmergedTree=true).assertDoesNotExist()
         discover.performTextInputSelection(TextRange(0,1))
         discover.assert(SemanticsMatcher.expectValue(SemanticsProperties.TextSelectionRange,TextRange(0,1)))
         compose.onNodeWithContentDescription("Clear search").performClick()

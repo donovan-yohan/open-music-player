@@ -51,6 +51,7 @@ internal class DiscoveryRowActions(private val model:ProductViewModel,private va
         surface?.retire();surface=null
         preview?.job?.cancel();preview=null
         resolvingAdd?.job?.cancel();resolvingAdd=null
+        notes=emptyMap()
     }
     fun pending(row:Any)=preview?.row===row
     val adding get()=resolvingAdd!=null
@@ -62,13 +63,19 @@ internal class DiscoveryRowActions(private val model:ProductViewModel,private va
         RowImport.Failed->SoundQRowImport.Failed
         RowImport.Unknown->SoundQRowImport.Unknown
     }
+    /** What went wrong on a row, shown there in place of its uploader until it is tried again. */
+    var notes by mutableStateOf<Map<Any,String>>(emptyMap())
+        private set
+    var notesOnRows=false
+    private fun fail(row:Any,message:String) {if(notesOnRows)notes=notes+(row to message) else feedback(message)}
     private fun feedback(message:String) {Toast.makeText(applicationContext,message,Toast.LENGTH_SHORT).show()}
 
     fun preview(view:DiscoveryView,row:Any,title:String,artist:String,artwork:String?,current:()->Boolean,source:(()->Boolean)->ImportSource?) {
         if(!current()||!model.graph.session.remoteCurrent(view.scope)||pending(row))return
         val command=model.controller.captureContextRead(preview=true)
-        if(!command()){feedback("Could not play preview");return}
+        if(!command()){fail(row,DiscoverCopy.COULD_NOT_PLAY);return}
         preview?.job?.cancel()
+        notes=notes-row
         val request=Pending(row).also {preview=it}
         // Start on Main immediately so even a cancelled parent runs matching cleanup.
         request.job=work.launch(start=CoroutineStart.UNDISPATCHED) {
@@ -85,13 +92,11 @@ internal class DiscoveryRowActions(private val model:ProductViewModel,private va
                     if (lookupCurrent()) source(::lookupCurrent) else null
                 }
                 if(preview!==request||!valid()||!command())return@launch
-                if (exact==null) feedback("Preview unavailable")
+                if (exact==null) fail(row,DiscoverCopy.COULD_NOT_PLAY)
                 else if (!model.controller.startDiscoveryPreview(view.scope,exact,title,artist,artwork,wireValid=::valid) {valid()&&command()} && valid() && command())
-                    feedback("Could not play preview")
+                    fail(row,DiscoverCopy.COULD_NOT_PLAY)
             }catch(e:CancellationException){throw e}
-            catch(e:Exception){if(preview===request&&valid()&&command())feedback(
-                if ((e as? com.soundq.android.data.SafeFailure)?.reason == com.soundq.android.data.SafeFailure.Reason.AudioUnavailable)
-                    "Preview unavailable" else "Could not play preview")}
+            catch(_:Exception){if(preview===request&&valid()&&command())fail(row,DiscoverCopy.COULD_NOT_PLAY)}
             finally {
                 watcher.cancel()
                 if(preview===request)preview=null
@@ -101,13 +106,14 @@ internal class DiscoveryRowActions(private val model:ProductViewModel,private va
 
     fun addSource(view:DiscoveryView,intake:ImportView,results:SourceResults,row:SourceCandidate,current:()->Boolean) {
         if(!current())return
-        val choice=model.graph.discovery.sourceRowChoice(view,results,row,current) ?: return
-        if(model.graph.imports.sourceSessionConsumed(choice))resolveAdd(row,current) {valid->
+        notes=notes-row
+        val choice=if(model.graph.discovery.expired(results))null else model.graph.discovery.sourceRowChoice(view,results,row,current) ?: return
+        if(choice==null||model.graph.imports.sourceSessionConsumed(choice))resolveAdd(row,current) {valid->
             val fresh=withContext(Dispatchers.IO) {model.graph.discovery.freshRowChoice(view,results,row,current)}
             if(!valid())return@resolveAdd
             // The confirmation outlives this read, so it keeps the row's own guard.
-            if(fresh==null||!model.graph.imports.prepareDiscoverySource(intake,fresh))feedback("Could not add song. Check Imports.")
-        } else if(!model.graph.imports.prepareDiscoverySource(intake,choice))feedback("Could not add song. Check Imports.")
+            if(fresh==null||!model.graph.imports.prepareDiscoverySource(intake,fresh))fail(row,DiscoverCopy.COULD_NOT_ADD)
+        } else if(!model.graph.imports.prepareDiscoverySource(intake,choice))fail(row,DiscoverCopy.COULD_NOT_ADD)
     }
 
     fun addRecording(view:DiscoveryView,intake:ImportView,song:RadarSong,current:()->Boolean) =
@@ -118,9 +124,9 @@ internal class DiscoveryRowActions(private val model:ProductViewModel,private va
         resolveAdd(row,current) {valid->
             val source=withContext(Dispatchers.IO) {if(valid())model.graph.api.recordingSource(view.scope,recording,valid) else null}
             if(!valid())return@resolveAdd
-            if(source==null)feedback("Source unavailable for import")
+            if(source==null)fail(row,DiscoverCopy.COULD_NOT_ADD)
             // The independent route guard survives this read's successful completion.
-            else if(!model.addDiscoveryLink(intake,source,recordingImportRow(recording),current))feedback("Could not add song. Check Imports.")
+            else if(!model.addDiscoveryLink(intake,source,recordingImportRow(recording),current))fail(row,DiscoverCopy.COULD_NOT_ADD)
         }
     }
 
@@ -132,7 +138,7 @@ internal class DiscoveryRowActions(private val model:ProductViewModel,private va
             fun valid()=active.isActive&&resolvingAdd===request&&current()
             try {resolve(::valid)}
             catch(e:CancellationException){throw e}
-            catch(_:Exception){if(valid())feedback("Could not add song")}
+            catch(_:Exception){if(valid())fail(row,DiscoverCopy.COULD_NOT_ADD)}
             finally {if(resolvingAdd===request)resolvingAdd=null}
         }
     }

@@ -235,6 +235,15 @@ class SignedAudioUrlException implements Exception {
         trackId = null,
         _failedRefreshScope = ApiClient.failedRefreshRetirementFor(error);
 
+  /// The account has no such track. Of several that were asked for it does not
+  /// say which. A proxy's own 404 is not this answer.
+  bool get isTrackRefusal =>
+      statusCode == 404 && code == 'TRACK_NOT_FOUND' && trackId == null;
+
+  /// The account has [trackId], but the server has no audio for it.
+  bool get isMissingAudio => _missingAudio.contains(code.toLowerCase());
+  static const _missingAudio = {'audio_unavailable', 'artifact_missing'};
+
   /// Live feedback receipt: a newer auth intent can still invalidate it.
   bool get isFailedRefreshRetirement =>
       _failedRefreshScope?.wasRetiredByFailedRefresh ?? false;
@@ -621,19 +630,16 @@ class SignedAudioUrlService {
   /// gives the same opaque 404 for missing and out-of-library tracks; only that
   /// request-level refusal permits subdivision. No URL is inferred or reused
   /// from a failed request, and no partial result escapes a different failure.
+  /// [onRefused] hears of each track that was refused by itself.
   Future<Map<int, SignedAudioDescriptor>> resolvePlaylistDescriptors(
     Iterable<int> trackIds, {
     required bool Function() stillCurrent,
     void Function()? onSplitEntered,
+    void Function(int trackId)? onRefused,
   }) async {
     final ids = _normalizeTrackIds(trackIds);
     final scope = captureRequestScope();
     bool current() => stillCurrent() && (scope?.isCurrent ?? true);
-    bool isOpaqueRefusal(SignedAudioUrlException error) =>
-        error.statusCode == 404 &&
-        error.code == 'TRACK_NOT_FOUND' &&
-        error.trackId == null;
-
     final admitted = <int, SignedAudioDescriptor>{};
     CancelToken? cancel;
     Stopwatch? splitClock;
@@ -652,7 +658,7 @@ class SignedAudioUrlService {
             guardAuthRefresh: true);
       } on SignedAudioUrlException catch (error) {
         if ((!current() && error.code == 'PLAYBACK_URL_REQUEST_RETIRED') ||
-            isOpaqueRefusal(error)) {
+            error.isTrackRefusal) {
           return null;
         }
         rethrow;
@@ -672,6 +678,8 @@ class SignedAudioUrlService {
         } else if (batch.length > 1) {
           if (split == null) return batch;
           await split(batch);
+        } else {
+          onRefused?.call(batch.single);
         }
       }
       return null;
@@ -701,6 +709,8 @@ class SignedAudioUrlService {
             admitted.addAll(_admittedPlaylistBatch(child, reply));
           } else if (child.length > 1) {
             await split(child);
+          } else {
+            onRefused?.call(child.single);
           }
         }
       }

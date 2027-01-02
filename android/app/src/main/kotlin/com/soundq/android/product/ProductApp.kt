@@ -37,7 +37,9 @@ import com.soundq.android.product.imports.ImportProgressStrip
 import com.soundq.android.product.preferences.*
 
 @Composable fun ProductApp(model:ProductViewModel=viewModel()) {
-    PlayerFailureToasts(model)
+    PlayerFailureToasts(model) {ProductScreens(model)}
+}
+@Composable private fun ProductScreens(model:ProductViewModel) {
     ImportProgressLifecycle(model)
     val auth by model.auth.collectAsStateWithLifecycle()
     val onlineRestore by model.onlineRestore.collectAsStateWithLifecycle()
@@ -54,10 +56,14 @@ import com.soundq.android.product.preferences.*
     val incomingShare by model.graph.incomingShares.state.collectAsStateWithLifecycle()
     val catalog by model.graph.catalog.state.collectAsStateWithLifecycle()
     val recoveryRetirement=remember {LibraryRecoveryRetirement()}
-    var importView by recoveryRetirement.fence(remember {mutableStateOf<ImportView?>(null)}) {it!=null}
+    // Imports stays open when the phone turns, and opens again after the system has closed the app.
+    var importsOpen by rememberSaveable {mutableStateOf(false)}
+    var importView by recoveryRetirement.fence(remember {mutableStateOf(if(importsOpen)model.graph.imports.kept() else null)}) {it!=null}
+    fun leaveImports() {importView?.let(model.graph.imports::close);importView=null;importsOpen=false;model.discoverPlace.imports.request=null}
     val libraryScroll=rememberSoundQThumbnailListState()
     var revealImported by remember {mutableStateOf<TrackId?>(null)}
-    DisposableEffect(Unit) {onDispose {importView?.let(model.graph.imports::close)}}
+    val activity=androidx.activity.compose.LocalActivity.current
+    DisposableEffect(Unit) {onDispose {if(activity?.isChangingConfigurations!=true)importView?.let(model.graph.imports::close)}}
     LaunchedEffect(revealImported,library.rows,library.loading,library.error) {
         revealImported?.let {id ->
             val index=library.rows.indexOfFirst {it.id==id}
@@ -130,6 +136,7 @@ import com.soundq.android.product.preferences.*
     val catalogActions=if(destination=="Catalog" && importView==null && auth is AuthState.SignedIn) remember(model,accountVersion){model.catalogActions()} else null
     DisposableEffect(catalogActions){onDispose {catalogActions?.close()}}
     var discoveryVisit by remember {mutableStateOf(0L)}
+    val discoverPlace=rememberSaveable(saver=com.soundq.android.product.discovery.DiscoverPlace.saver(model)) {model.discoverPlace}
     // A panel can open and close before the Discover composition observes it.
     var radarArtworkRoot by remember {mutableStateOf(RadarArtworkRoute())}
     fun retireRadarArtwork() {
@@ -164,7 +171,7 @@ import com.soundq.android.product.preferences.*
     if(destination=="Playlists" && importView==null) androidx.activity.compose.BackHandler {closePlaylistDestination()}
     DisposableEffect(playlistActions) {onDispose {playlistActions?.close();if(playlistActions!=null)model.closePlaylistDetail()}}
     val membership by model.playlistMembership.collectAsStateWithLifecycle()
-    val libraryActions = if(destination=="Library" && importView==null && auth is AuthState.SignedIn) remember(model,accountVersion) { model.libraryPlaylistActions() } else null
+    val libraryActions = if((destination=="Library" && importView==null || destination=="Discover" || importView!=null) && auth is AuthState.SignedIn) remember(model,accountVersion) { model.libraryPlaylistActions() } else null
     var picker by recoveryRetirement.fence(remember {mutableStateOf<MembershipPickerActions?>(null)}) {it!=null}
     var detailsRoute by remember {mutableStateOf<com.soundq.android.data.trackdetails.DetailsRoute?>(null)}
     val trackDetails by model.trackDetails.collectAsStateWithLifecycle()
@@ -177,6 +184,11 @@ import com.soundq.android.product.preferences.*
     DisposableEffect(picker) {val captured=picker;onDispose {captured?.close()}}
     LaunchedEffect(picker) {picker?.let {if(membership.outcome==null)it.reload()}}
     var panel by recoveryRetirement.fence(remember {mutableStateOf<String?>(null)}) {it!=null}
+    /** For a Library track reached outside the Library list. */
+    fun addOwnedToPlaylist(track:com.soundq.android.data.Track,current:()->Boolean) {
+        val scope=model.graph.session.capture() ?: return
+        libraryActions?.openOwned(scope,track,current)?.let {picker=it;panel="Membership"}
+    }
     // Settings is a full-screen route family, not a panel. Names are saveable; decode drops unknown entries.
     var settingsReturn by rememberSaveable {mutableStateOf<List<String>?>(null)}
     var settingsOrigin by rememberSaveable {mutableStateOf("Library")}
@@ -243,6 +255,8 @@ import com.soundq.android.product.preferences.*
     fun openAccount() {openSettings(SettingsRoute.decode(settingsRoutes)+accountEntry(auth))}
     fun navigate(next:String) {
         if(auth !is AuthState.SignedIn&&next !in setOf("Library","Downloads")){openAccount();return}
+        // Tapping Discover while it shows goes to its first page. From anywhere else it is as it was left.
+        if(next=="Discover"&&destination=="Discover"&&importView==null&&settingsRoutes.isEmpty()&&detailsRoute==null)discoverPlace.top()
         recoveryRetirement.retire() // Pagination also retires on navigation to the same destination.
         settingsReturn=null
         acquisitionReturn=emptyList()
@@ -255,7 +269,7 @@ import com.soundq.android.product.preferences.*
         leaveDiscovery()
         detailsRoute?.let(model.graph.trackDetails::close);detailsRoute=null
         panel=null;picker?.close();picker=null;trackCapture=null
-        importView?.let(model.graph.imports::close);importView=null
+        leaveImports()
         if(next!="Playlists"){model.closePlaylistDetail();playlistActions?.close()}
         shell.navigate(when(next){"Home"->HomeDestination.Home;"History"->HomeDestination.History;else->HomeDestination.Library})
         destination=next
@@ -271,7 +285,7 @@ import com.soundq.android.product.preferences.*
         settingsReturn=null;navigate(settingsOrigin);settingsRoutes=stack
         return true
     }
-    fun openImports() {catalogActions?.close();orderActions?.close();closeQueueSave();model.graph.acquisition.closeCurrent();detailsRoute?.let(model.graph.trackDetails::close);detailsRoute=null;leaveDiscovery();panel=null;importView=model.graph.imports.open()}
+    fun openImports() {catalogActions?.close();orderActions?.close();closeQueueSave();model.graph.acquisition.closeCurrent();detailsRoute?.let(model.graph.trackDetails::close);detailsRoute=null;leaveDiscovery();panel=null;importView=model.graph.imports.open();importsOpen=importView!=null}
     /** Music tools keep their existing owners. Without a session, Account opens and the chosen tool is retained. */
     fun openTool(tool:MusicTool) {
         if(auth !is AuthState.SignedIn){pendingTool=tool.name;openAccount();return}
@@ -289,7 +303,7 @@ import com.soundq.android.product.preferences.*
         deviceScope?.let(model::goOnline)
     }
     androidx.activity.compose.BackHandler(((auth is AuthState.SignedIn && destination in listOf("Home","History","Discover","Downloads","Acquisition","Mixes"))||settingsReturn!=null) && importView==null && panel==null && settingsRoutes.isEmpty()) {if(!returnToSettings())navigate("Library")}
-    LaunchedEffect(auth) {if(auth !is AuthState.SignedIn){orderActions?.close();closeQueueSave();importView?.let(model.graph.imports::close);importView=null;revealImported=null;detailsRoute?.let(model.graph.trackDetails::close);detailsRoute=null;panel=null;selected=null;picker?.close();picker=null;trackCapture=null;gallery=false;if(auth !is AuthState.Restoring && auth !is AuthState.Pending){acquisitionReturn=emptyList();destination="Library"}}}
+    LaunchedEffect(auth) {if(auth !is AuthState.SignedIn){orderActions?.close();closeQueueSave();importView?.let(model.graph.imports::close);importView=null;revealImported=null;detailsRoute?.let(model.graph.trackDetails::close);detailsRoute=null;panel=null;selected=null;picker?.close();picker=null;trackCapture=null;gallery=false;if(auth !is AuthState.Restoring && auth !is AuthState.Pending){leaveImports();acquisitionReturn=emptyList();destination="Library"}} else if(importsOpen&&importView==null)importView=model.graph.imports.open()}
     LaunchedEffect(playlistActions) {playlistActions?.reload()}
     // Single owner for auth-driven Settings routes: once a session exists the sign-in form retires, and a tool
     // chosen while signed out opens. Doing both here avoids a second writer re-pushing a stale stack.
@@ -351,7 +365,7 @@ import com.soundq.android.product.preferences.*
                                 if(destination=="Discover")closeSettings() else settingsDestination("Discover")
                             },
                             onTool=::openTool,
-                            onSignedOut={orderActions?.close();closeQueueSave();importView?.let(model.graph.imports::close);importView=null;panel=null;settingsRoutes=listOf(SettingsRoute.Root).encode()},
+                            onSignedOut={orderActions?.close();closeQueueSave();leaveImports();panel=null;settingsRoutes=listOf(SettingsRoute.Root).encode()},
                             onGallery=if(BuildConfig.DEBUG&&auth is AuthState.SignedIn){{gallery=true}}else null),
                         settingsPages,settingsMemory,authForm={register->AuthScreen(auth,model,scrollable=false,embedded=true,initialRegister=register)})
                 }
@@ -366,8 +380,9 @@ import com.soundq.android.product.preferences.*
                     val activeImport=importView
                     val importDraft=imports.draft
                     if(activeImport!=null) {
-                        fun closeImports(){model.graph.imports.close(activeImport);importView=null}
+                        fun closeImports()=leaveImports()
                         androidx.activity.compose.BackHandler {closeImports();returnToSettings()}
+                        LaunchedEffect(activeImport) {model.arriveAtImports(activeImport)}
                         // The batch observer already reads this job. Its news refreshes the open screen without another poll.
                         val importJobs by model.graph.imports.jobs.collectAsStateWithLifecycle()
                         val shownImport=imports.selected?.id ?: imports.acknowledgement?.id
@@ -381,6 +396,8 @@ import com.soundq.android.product.preferences.*
                                 model.checkImport(activeImport)
                             }
                         }
+                        val importedSongs=com.soundq.android.product.discovery.rememberImportedSongs(model,activeImport,radarArtworkRoot,panel==null&&picker==null,discoverPlace.imports,::addOwnedToPlaylist)
+                        importedSongs.Sheets()
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             ImportsScreen(imports,{model.graph.imports.edit(activeImport,it)},
                                 {model.submitImport(activeImport,importDraft)},
@@ -392,6 +409,7 @@ import com.soundq.android.product.preferences.*
                                 {receipt->model.recoverSourceImport(activeImport,receipt)},
                                 {receipt->model.retrySourceImport(activeImport,receipt)},{receipt->model.recoverDurableImport(activeImport,receipt)},{receipt->model.retryDurablePublication(activeImport,receipt)},
                                 onOpenPlaylist={confirmation->model.graph.imports.openPlaylistTarget(activeImport,confirmation){id->closeImports();navigate("Playlists");if(model.graph.playlistDetail.select(id)!=null)model.retryPlaylistDetail()}},
+                                songs=importedSongs.songs,songRow={importedSongs.Row(it)},namedRow={job,select->importedSongs.Named(job,select)},
                                 currentDraft={model.graph.imports.state.value.draft.text})
                         }
                     } else if(destination=="Acquisition") Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -409,7 +427,8 @@ import com.soundq.android.product.preferences.*
                     } else if(destination=="Discover") Box(Modifier.weight(1f).fillMaxWidth()) {
                         com.soundq.android.product.discovery.DiscoverScreen(model,discoveryView,discoveryIntake,{openImports()},{openSettings()},{navigate("Acquisition")},
                             onTaste = { openSettings(listOf(SettingsRoute.ListeningImports)) }, radarArtworkRoot=radarArtworkRoot,
-                            radarVisible={destination=="Discover"&&importView==null&&panel==null&&picker==null&&detailsRoute==null&&settingsRoutes.isEmpty()&&!gallery})
+                            addToPlaylist=::addOwnedToPlaylist,
+                            radarVisible={destination=="Discover"&&importView==null&&panel==null&&picker==null&&detailsRoute==null&&settingsRoutes.isEmpty()&&!gallery},saved=discoverPlace)
                         com.soundq.android.product.imports.SourceImportOptions(model,discoveryIntake)
                     } else if(destination in listOf("Home","History")) Box(Modifier.weight(1f).fillMaxWidth()) {
                         HomeDestinationScreen(model,route,{navigate("Library")},{openSettings()},revealOwner,onHistory={navigate("History")})

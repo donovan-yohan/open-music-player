@@ -1,3 +1,6 @@
+import '../features/discovery/recording_imports.dart';
+import '../features/discovery/discover_adds.dart';
+import '../core/api/catalog_api.dart';
 import '../shared/widgets/app_snack_bar.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart' as riverpod;
 import '../features/playlists/song_radio_panel.dart';
@@ -362,7 +365,7 @@ class _QueueScreenState extends State<QueueScreen> {
               return Column(
                 children: [
                   _buildImportQueueHeader(context, provider),
-                  Expanded(child: _buildImportQueueBody(context, provider)),
+                  Expanded(child: _buildImports(context, provider)),
                 ],
               );
             },
@@ -377,6 +380,28 @@ class _QueueScreenState extends State<QueueScreen> {
   void _clearAnalysisHydrationIfBound() {
     final provider = _hydrationProvider;
     if (provider != null) _clearAnalysisHydration(provider);
+  }
+
+  /// Songs added from Discover come first. They are the server's own download
+  /// jobs, not queue items, so they have a list of their own.
+  Widget _buildImports(BuildContext context, QueueProvider provider) {
+    final client = context.read<ApiClient?>();
+    if (client == null) return _buildImportQueueBody(context, provider);
+    final api = CatalogApi(client);
+    final adds = DiscoverAdds.of(api);
+    return ListenableBuilder(
+        listenable: adds,
+        builder: (context, _) {
+          final body = _buildImportQueueBody(context, provider);
+          if (adds.imports.isEmpty) return body;
+          final songs = SingleChildScrollView(child: RecordingImports(api));
+          return provider.isEmpty && provider.error == null
+              ? Align(alignment: Alignment.topCenter, child: songs)
+              : Column(children: [
+                  Flexible(child: songs),
+                  Expanded(flex: 2, child: body)
+                ]);
+        });
   }
 
   Widget _buildImportQueueBody(BuildContext context, QueueProvider provider) {

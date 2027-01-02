@@ -1,0 +1,262 @@
+{
+ "id": "04894c82-6127-463c-85d2-e3ef9965c513",
+ "title": "Pop Off Pop Off",
+ "length": 141285,
+ "video": false,
+ "disambiguation": "",
+ "artist-credit": [
+  {
+   "name": "KiiiKiii",
+   "joinphrase": "",
+   "artist": {
+    "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+    "name": "KiiiKiii"
+   }
+  }
+ ],
+ "relations": [
+  {
+   "direction": "forward",
+   "ended": false,
+   "attributes": [],
+   "target-type": "url",
+   "url": {
+    "resource": "https://open.spotify.com/track/3iHzvU39BS03PD0zpNa19b"
+   },
+   "type": "free streaming",
+   "type-id": "7e41ef12-a124-4324-afdb-fdbae687a89c"
+  },
+  {
+   "target-type": "url",
+   "attributes": [],
+   "ended": false,
+   "direction": "forward",
+   "type-id": "7e41ef12-a124-4324-afdb-fdbae687a89c",
+   "type": "free streaming",
+   "url": {
+    "resource": "https://www.deezer.com/track/4204204872"
+   }
+  },
+  {
+   "url": {
+    "resource": "https://music.apple.com/gb/song/6796609794"
+   },
+   "type": "purchase for download",
+   "type-id": "92777657-504c-4acb-bd33-51a201bd57e1",
+   "direction": "forward",
+   "ended": false,
+   "target-type": "url",
+   "attributes": []
+  }
+ ],
+ "releases": [
+  {
+   "id": "2025d2a5-4cc6-4f17-aedf-39a8823cb398",
+   "title": "WhyKiiiKiii",
+   "status": "Official",
+   "date": "2026-08-10",
+   "country": "XW",
+   "disambiguation": "",
+   "release-group": {
+    "id": "6555cfde-b3c4-45f9-9c9c-3e7dffe3eff6",
+    "title": "WhyKiiiKiii",
+    "primary-type": "EP",
+    "secondary-types": [],
+    "first-release-date": "2026-08-10"
+   },
+   "artist-credit": [
+    {
+     "name": "KiiiKiii",
+     "joinphrase": "",
+     "artist": {
+      "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+      "name": "KiiiKiii"
+     }
+    }
+   ],
+   "media": [
+    {
+     "position": 1,
+     "format": "Digital Media",
+     "track-count": 6,
+     "track-offset": 2,
+     "tracks": [
+      {
+       "id": "79cc00e8-628a-452a-8010-8104f459d707",
+       "position": 3,
+       "number": "3",
+       "title": "Pop Off Pop Off",
+       "length": 141285,
+       "artist-credit": [
+        {
+         "name": "KiiiKiii",
+         "joinphrase": "",
+         "artist": {
+          "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+          "name": "KiiiKiii"
+         }
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "482f0beb-e42f-42f8-ab7b-ebb44dcd6867",
+   "title": "WhyKiiiKiii",
+   "status": "Official",
+   "date": "2026-08-10",
+   "country": "KR",
+   "disambiguation": "",
+   "release-group": {
+    "id": "6555cfde-b3c4-45f9-9c9c-3e7dffe3eff6",
+    "title": "WhyKiiiKiii",
+    "primary-type": "EP",
+    "secondary-types": [],
+    "first-release-date": "2026-08-10"
+   },
+   "artist-credit": [
+    {
+     "name": "키키",
+     "joinphrase": "",
+     "artist": {
+      "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+      "name": "KiiiKiii"
+     }
+    }
+   ],
+   "media": [
+    {
+     "position": 1,
+     "format": "Digital Media",
+     "track-count": 6,
+     "track-offset": 2,
+     "tracks": [
+      {
+       "id": "4434d269-d9ec-4a0b-add3-3fea0504fe2b",
+       "position": 3,
+       "number": "3",
+       "title": "Pop Off Pop Off",
+       "length": 141285,
+       "artist-credit": [
+        {
+         "name": "키키",
+         "joinphrase": "",
+         "artist": {
+          "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+          "name": "KiiiKiii"
+         }
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "e25de900-626f-4e69-b31b-3c8ad2d13bbf",
+   "title": "WhyKiiiKiii",
+   "status": "Official",
+   "date": "2026-08-10",
+   "country": null,
+   "disambiguation": "",
+   "release-group": {
+    "id": "6555cfde-b3c4-45f9-9c9c-3e7dffe3eff6",
+    "title": "WhyKiiiKiii",
+    "primary-type": "EP",
+    "secondary-types": [],
+    "first-release-date": "2026-08-10"
+   },
+   "artist-credit": [
+    {
+     "name": "KiiiKiii",
+     "joinphrase": "",
+     "artist": {
+      "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+      "name": "KiiiKiii"
+     }
+    }
+   ],
+   "media": [
+    {
+     "position": 1,
+     "format": "CD",
+     "track-count": 6,
+     "track-offset": 2,
+     "tracks": [
+      {
+       "id": "d2e55083-686a-44f9-9f18-44b0791c84f8",
+       "position": 3,
+       "number": "3",
+       "title": "Pop Off Pop Off",
+       "length": 142000,
+       "artist-credit": [
+        {
+         "name": "KiiiKiii",
+         "joinphrase": "",
+         "artist": {
+          "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+          "name": "KiiiKiii"
+         }
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "1b27aa13-10b1-4ac0-bb56-1fb41f5f4cbf",
+   "title": "WhyKiiiKiii",
+   "status": "Official",
+   "date": "2026-08-11",
+   "country": "KR",
+   "disambiguation": "Souvenir version",
+   "release-group": {
+    "id": "6555cfde-b3c4-45f9-9c9c-3e7dffe3eff6",
+    "title": "WhyKiiiKiii",
+    "primary-type": "EP",
+    "secondary-types": [],
+    "first-release-date": "2026-08-10"
+   },
+   "artist-credit": [
+    {
+     "name": "KiiiKiii",
+     "joinphrase": "",
+     "artist": {
+      "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+      "name": "KiiiKiii"
+     }
+    }
+   ],
+   "media": [
+    {
+     "position": 1,
+     "format": "CD",
+     "track-count": 6,
+     "track-offset": 2,
+     "tracks": [
+      {
+       "id": "a33f4047-8bce-4511-a4da-77266a25e4f4",
+       "position": 3,
+       "number": "3",
+       "title": "Pop Off Pop Off",
+       "length": 142000,
+       "artist-credit": [
+        {
+         "name": "KiiiKiii",
+         "joinphrase": "",
+         "artist": {
+          "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+          "name": "KiiiKiii"
+         }
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

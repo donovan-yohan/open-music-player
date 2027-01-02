@@ -10,6 +10,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.soundq.android.data.AuthState
 import com.soundq.android.playback.*
 import com.soundq.android.product.ProductViewModel
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -19,6 +20,8 @@ import org.junit.Test
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class PlayerClockNativeJourneyTest {
     @get:Rule val compose=createAndroidComposeRule<MainActivity>()
+    private val toasts=ShownToasts()
+    @After fun stopWatchingToasts()=toasts.close()
     @Test fun pausedDuplicateQueueClockSeeksOneAcceptedOccurrenceAndRejectsHeldOldOwner()=duplicateQueue(false)
     @Test fun touchingThePaintedStartSelectsTheSecondCopyAtZeroWithoutPlaying()=duplicateQueue(true)
 
@@ -43,6 +46,7 @@ class PlayerClockNativeJourneyTest {
         compose.onNodeWithTag("player-clock-time").assertTextEquals("0:03 / 0:12")
         compose.onNodeWithContentDescription("Whole queue clock").performClick()
         compose.onNodeWithTag("player-clock-time").assertTextEquals("0:15 / 0:36")
+        val before=compose.onNodeWithTag("player-body",useUnmergedTree=true).fetchSemanticsNode().places()
         compose.runOnIdle {assertEquals("clock-b",native.currentMediaItem!!.mediaId);assertEquals(3000L,native.currentPosition);assertFalse(native.playWhenReady)}
         val rail=compose.onNodeWithTag("player-clock-progress")
         if(tapDivider) {
@@ -66,7 +70,10 @@ class PlayerClockNativeJourneyTest {
         compose.waitUntil(5000){SemanticsProperties.Disabled !in rail.fetchSemanticsNode().config}
         rail.assert(!SemanticsMatcher.expectValue(SemanticsProperties.StateDescription,"Seeking"))
         compose.onNodeWithTag("playback-seek-shimmer",useUnmergedTree=true).assertDoesNotExist()
-        compose.onNodeWithText("Seek not confirmed. Try again.").assertDoesNotExist()
+        assertEquals(emptyList<String>(),toasts.settled())
+        val after=compose.onNodeWithTag("player-body",useUnmergedTree=true).fetchSemanticsNode().places()
+        // The queue moved to another song, so only the parts that are in both frames compare.
+        assertEquals(before.filterKeys(after::containsKey),after.filterKeys(before::containsKey))
         compose.onNodeWithContentDescription("Current song clock").performClick()
         compose.onNodeWithTag("player-clock-time").assertTextEquals("0:03 / 0:12")
         var refused:Boolean?=null

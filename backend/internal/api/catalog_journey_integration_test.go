@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -79,11 +80,28 @@ func (f *catalogFixture) request(user uuid.UUID, path string, body any, status i
 	return w
 }
 func (f *catalogFixture) send(user uuid.UUID, path string, body any) *httptest.ResponseRecorder {
-	f.t.Helper()
-	var payload []byte
 	method := "GET"
 	if body != nil {
 		method = "POST"
+	}
+	return f.do(method, user, path, body)
+}
+func (f *catalogFixture) put(user uuid.UUID, path, body string) *httptest.ResponseRecorder {
+	return f.do("PUT", user, path, body)
+}
+func (f *catalogFixture) delete(user uuid.UUID, path string) *httptest.ResponseRecorder {
+	return f.do("DELETE", user, path, nil)
+}
+func (f *catalogFixture) do(method string, user uuid.UUID, path string, body any) *httptest.ResponseRecorder {
+	f.t.Helper()
+	w := httptest.NewRecorder()
+	f.router.ServeHTTP(w, f.signed(method, user, path, body))
+	return w
+}
+func (f *catalogFixture) signed(method string, user uuid.UUID, path string, body any) *http.Request {
+	f.t.Helper()
+	var payload []byte
+	if body != nil {
 		if raw, ok := body.(string); ok {
 			payload = []byte(raw)
 		} else {
@@ -105,9 +123,7 @@ func (f *catalogFixture) send(user uuid.UUID, path string, body any) *httptest.R
 	if strings.Contains(path, "/stream?") {
 		req.Header.Set("Accept-Encoding", "gzip")
 	}
-	w := httptest.NewRecorder()
-	f.router.ServeHTTP(w, req)
-	return w
+	return req
 }
 func (f *catalogFixture) importRows(from, sequence int64, records ...catalog.Record) {
 	f.t.Helper()

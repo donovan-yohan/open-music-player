@@ -346,8 +346,8 @@ func (r *ImportRepository) CompletePlaylistImportItem(ctx context.Context, itemI
 	var job uuid.UUID
 	var position int
 	var entry, existing sql.NullInt64
-	var bound bool
-	err = tx.QueryRowContext(ctx, `SELECT i.import_job_id,i.playlist_position,i.playlist_source_entry_id,i.track_id,i.source_bound FROM playlist_import_items i JOIN playlist_import_jobs j ON j.id=i.import_job_id WHERE i.id=$1 FOR UPDATE OF i,j`, itemID).Scan(&job, &position, &entry, &existing, &bound)
+	var bound, imported bool
+	err = tx.QueryRowContext(ctx, `SELECT i.import_job_id,i.playlist_position,i.playlist_source_entry_id,i.track_id,i.source_bound,i.status='imported' FROM playlist_import_items i JOIN playlist_import_jobs j ON j.id=i.import_job_id WHERE i.id=$1 FOR UPDATE OF i,j`, itemID).Scan(&job, &position, &entry, &existing, &bound, &imported)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -355,6 +355,9 @@ func (r *ImportRepository) CompletePlaylistImportItem(ctx context.Context, itemI
 		return err
 	}
 	if existing.Valid && existing.Int64 != trackID {
+		if imported {
+			return nil // finished before, and a pick has replaced its track since
+		}
 		return db.ErrPlaylistSourceEntryTrackConflict
 	}
 	desired := !bound

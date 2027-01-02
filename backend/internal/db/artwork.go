@@ -44,7 +44,16 @@ func (artwork ArtworkDescriptor) LegacyCoverArtURL() string {
 //  4. no remote artwork
 //
 // Metadata is read only. Resolving artwork never rematches or rewrites a track.
+//
+// A song added as a catalog recording shows that recording's cover or none. The
+// upload's own image and the shared row's match describe something else.
 func ResolveTrackArtwork(track Track) ArtworkDescriptor {
+	if track.Recording != nil {
+		if artworkURL := safeRemoteArtworkURL(track.Recording.CoverArtURL); artworkURL != "" {
+			return ArtworkDescriptor{URL: artworkURL, Kind: ArtworkKindCoverArt}
+		}
+		return ArtworkDescriptor{Kind: ArtworkKindNone}
+	}
 	if track.CoverArtURL.Valid {
 		if artworkURL := safeRemoteArtworkURL(track.CoverArtURL.String); artworkURL != "" {
 			return ArtworkDescriptor{URL: artworkURL, Kind: ArtworkKindCoverArt}

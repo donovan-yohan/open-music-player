@@ -16,6 +16,7 @@ import '../features/auth/screens/login_screen.dart';
 import '../features/auth/screens/register_screen.dart';
 import '../features/splash/splash_screen.dart';
 import '../features/home/home_screen.dart';
+import '../features/discovery/discover_navigation.dart';
 import '../features/search/search_screen.dart';
 import '../features/library/library_screen.dart';
 import '../features/library/local_browse_navigation.dart';
@@ -182,6 +183,7 @@ GoRouter createRouter(
               ),
             ),
           ),
+          ...discoverRoutes(),
           GoRoute(
             path: '/library',
             pageBuilder: (context, state) =>

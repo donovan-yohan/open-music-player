@@ -1,6 +1,7 @@
 import 'dart:async';
 
-import 'package:dio/dio.dart' show DioException, DioExceptionType, ResponseBody;
+import 'package:dio/dio.dart'
+    show DioException, DioExceptionType, RequestOptions, ResponseBody;
 import 'package:flutter/material.dart';
 import 'package:open_music_player/shared/widgets/song_list_item.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -33,6 +34,11 @@ Future<void> type(WidgetTester tester, String query) async {
   await tester.pump(const Duration(milliseconds: 350));
   await settleCatalog(tester);
 }
+
+/// What Discover asked for. The account's own downloads are read by themselves
+/// when it opens, and say nothing about a search.
+Iterable<RequestOptions> asked(CatalogWire wire) =>
+    wire.requests.where((request) => request.path != '/downloads');
 
 void main() {
   setUp(() {
@@ -80,9 +86,9 @@ void main() {
     expect(tester.getTopLeft(find.text('Signal · Live')).dy,
         lessThan(tester.getTopLeft(find.text('Circuit · Montreal')).dy));
     expect(find.byType(Card), findsNothing);
-    expect(wire.requests.map((r) => r.path),
+    expect(asked(wire).map((r) => r.path),
         ['/catalog/releases', '/me/discovery/picks', '/catalog/search']);
-    expect(wire.requests.last.queryParameters,
+    expect(asked(wire).last.queryParameters,
         {'q': 'circuit', 'kind': 'all', 'limit': 20, 'offset': 0});
   });
   testWidgets('ready results paint on the first frame after a stable draft',
@@ -93,16 +99,16 @@ void main() {
     final editor = find.byType(TextField);
     await tester.enterText(editor, 'sig');
     await tester.pump(const Duration(milliseconds: 30));
-    expect(wire.requests, hasLength(2));
+    expect(asked(wire), hasLength(2));
     await tester.enterText(editor, 'signal');
     // Let a fast response finish between frames. There should be no
     // intermediate frame with a placeholder for already accepted data.
     await tester.pump(const Duration(milliseconds: 70));
-    expect(wire.requests, hasLength(3));
-    expect(wire.requests.last.queryParameters['q'], 'signal');
+    expect(asked(wire), hasLength(3));
+    expect(asked(wire).last.queryParameters['q'], 'signal');
     expect(find.text('Signal · Live'), findsOneWidget);
     await settleCatalog(tester);
-    expect(wire.requests, hasLength(3));
+    expect(asked(wire), hasLength(3));
   });
   testWidgets(
       'stable draft is debounced; late A, B, A and retired account cannot replace results',
@@ -118,19 +124,19 @@ void main() {
     final editor = find.byType(TextField);
     await tester.enterText(editor, 'A');
     await tester.pump(const Duration(milliseconds: 100));
-    expect(wire.requests, hasLength(2));
+    expect(asked(wire), hasLength(2));
     await tester.pump(const Duration(milliseconds: 100));
     await tester.pump();
-    expect(wire.requests, hasLength(3));
+    expect(asked(wire), hasLength(3));
     await tester.enterText(editor, 'B');
     await tester.pump();
-    expect(wire.requests.last.cancelToken!.isCancelled, isTrue);
+    expect(asked(wire).last.cancelToken!.isCancelled, isTrue);
     await type(tester, 'A');
     expect(find.text('Fresh · Live'), findsOneWidget);
     old.complete(page([song(title: 'Stale')]));
     await settleCatalog(tester);
     expect(find.text('Stale · Live'), findsNothing);
-    expect(wire.requests, hasLength(4));
+    expect(asked(wire), hasLength(4));
     wire.storage.beginAuthIntent();
     await settleCatalog(tester);
     expect(find.text('Fresh · Live'), findsNothing);
@@ -175,7 +181,7 @@ void main() {
     expect(tester.getTopLeft(find.text('Signal · Live')), first);
     await tester.tap(find.text('Songs'));
     await settleCatalog(tester);
-    expect(wire.requests.skip(2).map((o) => o.queryParameters['offset']),
+    expect(asked(wire).skip(2).map((o) => o.queryParameters['offset']),
         [0, 0, 1, 1, 3]);
   });
   testWidgets(
@@ -205,20 +211,20 @@ void main() {
     await tester.tap(find.text('Voltage'));
     await settleCatalog(tester);
     expect(find.text('Find release'), findsNothing);
-    expect(wire.requests.last.queryParameters,
+    expect(asked(wire).last.queryParameters,
         {'albumMbid': albumId, 'kind': 'song', 'offset': 0, 'limit': 20});
     await tester.pageBack();
     await settleCatalog(tester);
     await type(tester, 'circuit');
     await tester.tap(find.text('Circuit · Montreal'));
     await settleCatalog(tester);
-    expect(wire.requests.last.queryParameters['artistMbid'], artistId);
+    expect(asked(wire).last.queryParameters['artistMbid'], artistId);
     await tester.enterText(find.byType(TextField), 'voltage');
     await tester.pump(const Duration(milliseconds: 200));
     await settleCatalog(tester);
     await tester.tap(find.text('Albums'));
     await settleCatalog(tester);
-    expect(wire.requests.last.queryParameters, {
+    expect(asked(wire).last.queryParameters, {
       'artistMbid': artistId,
       'q': 'voltage',
       'kind': 'album',
@@ -227,10 +233,10 @@ void main() {
     });
     await tester.tap(find.text('Voltage'));
     await settleCatalog(tester);
-    expect(wire.requests.where((r) => r.path.endsWith('/offers')), isEmpty);
+    expect(asked(wire).where((r) => r.path.endsWith('/offers')), isEmpty);
     await tester.tap(find.text('Find release'));
     await settleCatalog(tester);
-    expect(wire.requests.last.path, '/catalog/release-groups/$albumId/offers');
+    expect(asked(wire).last.path, '/catalog/release-groups/$albumId/offers');
     expect(find.text('Voltage EP'), findsOneWidget);
     expect(find.text('Local index · 1.0 KB'), findsOneWidget);
     await tester.pageBack();
@@ -246,7 +252,7 @@ void main() {
     await tester.pageBack();
     await settleCatalog(tester);
     expect(find.text('circuit'), findsOneWidget);
-    expect(wire.requests.every((r) => r.method == 'GET'), isTrue);
+    expect(asked(wire).every((r) => r.method == 'GET'), isTrue);
   });
   testWidgets(
       'one recording owns linked and candidate copies; only Find more invokes lookup, rejection refetches local copies',
@@ -316,25 +322,25 @@ void main() {
     await type(tester, 'signal');
     await tester.tap(find.byTooltip('Sources'));
     await settleCatalog(tester);
-    expect(wire.requests.last.queryParameters, isEmpty);
+    expect(asked(wire).last.queryParameters, isEmpty);
     expect(find.text('YouTube · Linked'), findsOneWidget);
     await tester.tap(find.byTooltip('Open YouTube'));
     await settleCatalog(tester);
     expect(opened.map((u) => u.toString()), [original]);
-    expect(wire.requests, hasLength(4));
+    expect(asked(wire), hasLength(4));
     await tester.tap(find.text('Find more'));
     await settleCatalog(tester);
     expect(find.text('SoundCloud · Possible match'), findsOneWidget);
     expect(find.textContaining('Signal on stage · Festival channel · 2:10'),
         findsOneWidget);
     expect(find.text('Some sources are unavailable'), findsOneWidget);
-    expect(wire.requests.last.queryParameters, {'lookup': 'providers'});
+    expect(asked(wire).last.queryParameters, {'lookup': 'providers'});
     await tester.tap(find.byTooltip('Wrong version').first);
     await settleCatalog(tester);
-    expect(wire.requests.where((o) => o.method == 'POST').single.data,
+    expect(asked(wire).where((o) => o.method == 'POST').single.data,
         {'sourceId': copyId});
-    expect(wire.requests.last.path, '/catalog/recordings/$songId/sources');
-    expect(wire.requests.last.queryParameters, isEmpty);
+    expect(asked(wire).last.path, '/catalog/recordings/$songId/sources');
+    expect(asked(wire).last.queryParameters, isEmpty);
     expect(find.byTooltip('Keep in Library'), findsNothing);
     expect(find.text('YouTube · Linked'), findsOneWidget);
     await tester.pageBack();
@@ -348,15 +354,15 @@ void main() {
     await settleCatalog(tester);
     expect(find.text('Catalog copy · demo'), findsNothing);
     expect(find.byTooltip('Keep in Library'), findsOneWidget);
-    final writes = wire.requests.where((o) => o.method == 'POST');
+    final writes = asked(wire).where((o) => o.method == 'POST');
     expect(writes.map((o) => o.path), [
       '/catalog/recordings/$songId/reject',
       '/catalog/recordings/$songId/restore'
     ]);
     expect(writes.last.data, {'sourceId': copyId, 'rejectionId': lastId});
-    expect(wire.requests.where((o) => o.queryParameters.containsKey('lookup')),
+    expect(asked(wire).where((o) => o.queryParameters.containsKey('lookup')),
         hasLength(1));
-    expect(wire.requests.last.path, '/catalog/recordings/$songId/sources');
+    expect(asked(wire).last.path, '/catalog/recordings/$songId/sources');
     await tester.pageBack();
     await settleCatalog(tester);
     expect(find.byTooltip('Keep in Library'), findsOneWidget);
@@ -377,7 +383,7 @@ void main() {
     await settleCatalog(tester);
     expect(find.text('Signal · Live'), findsOneWidget);
     expect(find.text('Catalog as of 2020-01-02 UTC'), findsOneWidget);
-    expect(wire.requests.map((o) => o.path),
+    expect(asked(wire).map((o) => o.path),
         ['/catalog/releases', '/me/discovery/picks', '/catalog/search']);
   });
   for (final status in [200, 404, 503, 500]) {
@@ -392,13 +398,13 @@ void main() {
           });
       await discover(tester, wire);
       await type(tester, 'rare');
-      expect(wire.requests, hasLength(3));
+      expect(asked(wire), hasLength(3));
       expect(find.text(status == 200 ? 'No matches' : 'Catalog unavailable'),
           findsOneWidget);
       await tester.tap(find.text('Other uploads'));
       await settleCatalog(tester);
-      expect(wire.requests.last.path, '/discovery/search');
-      expect(wire.requests.last.queryParameters['q'], 'rare');
+      expect(asked(wire).last.path, '/discovery/search');
+      expect(asked(wire).last.queryParameters['q'], 'rare');
       expect(find.text('Back to catalog'), findsOneWidget);
     });
   }
@@ -407,7 +413,7 @@ void main() {
     final wire = CatalogWire((o) => jsonReply({}, 503));
     await discover(tester, wire);
     await type(tester, 'rare');
-    expect(wire.requests.map((o) => o.path),
+    expect(asked(wire).map((o) => o.path),
         ['/catalog/releases', '/me/discovery/picks', '/catalog/search']);
     expect(find.text('Catalog unavailable'), findsOneWidget);
     expect(find.text('Other uploads'), findsOneWidget);
@@ -427,7 +433,7 @@ void main() {
           });
       await discover(tester, wire);
       await type(tester, 'rare');
-      expect(wire.requests.map((o) => o.path),
+      expect(asked(wire).map((o) => o.path),
           ['/catalog/releases', '/me/discovery/picks', '/catalog/search']);
       expect(find.text('Catalog unavailable'), findsOneWidget);
       expect(find.text('Other uploads'), findsOneWidget);
@@ -438,7 +444,7 @@ void main() {
 
   Future<void> expectSongChoice(
       WidgetTester tester, CatalogWire wire, String sessionId) async {
-    final choices = wire.requests.where((r) => r.path == '/source-selections');
+    final choices = asked(wire).where((r) => r.path == '/source-selections');
     expect(choices, isEmpty);
     await tester.tap(find.byIcon(Icons.queue_music));
     await settleCatalog(tester);
@@ -456,6 +462,7 @@ void main() {
       var attempts = 0;
       final wire = CatalogWire((o) {
         if (o.path == '/me/discovery/picks') return oldCatalogRoute();
+        if (o.path == '/downloads') return jsonReply({'jobs': []});
         if (o.path.startsWith('/catalog/')) {
           return jsonReply({'code': 'CATALOG_NOT_PUBLISHED'}, 404);
         }
@@ -509,8 +516,8 @@ void main() {
         await tester.tap(find.text('Retry'));
         await settleCatalog(tester);
         expect(attempts, attempt);
-        expect(wire.requests.last.path, '/discovery/search');
-        expect(wire.requests.last.queryParameters,
+        expect(asked(wire).last.path, '/discovery/search');
+        expect(asked(wire).last.queryParameters,
             {'q': 'rare', 'limit': 12, 'providers': 'musicbrainz'});
       }
       expect(find.text(tab == 'album' ? 'Rare edition' : 'No artist matches'),
@@ -569,6 +576,7 @@ void main() {
     var attempts = 0;
     final wire = CatalogWire((o) {
       if (o.path == '/me/discovery/picks') return oldCatalogRoute();
+      if (o.path == '/downloads') return jsonReply({'jobs': []});
       if (o.path.startsWith('/catalog/')) {
         return jsonReply({'code': 'CATALOG_NOT_PUBLISHED'}, 404);
       }
@@ -616,7 +624,7 @@ void main() {
       await tester.tap(find.text('Retry'));
       await settleCatalog(tester);
       expect(attempts, attempt);
-      expect(wire.requests.last.queryParameters,
+      expect(asked(wire).last.queryParameters,
           {'q': 'rare', 'limit': 12, 'providers': 'youtube'});
     }
     expect(find.text('Rare recording'), findsOneWidget);
@@ -636,6 +644,7 @@ void main() {
       var failed = false;
       final wire = CatalogWire((o) {
         if (o.path == '/me/discovery/picks') return oldCatalogRoute();
+        if (o.path == '/downloads') return jsonReply({'jobs': []});
         if (o.path.startsWith('/catalog/')) {
           return jsonReply({'code': 'CATALOG_NOT_PUBLISHED'}, 404);
         }
@@ -653,8 +662,8 @@ void main() {
       expect(find.text('No results'), findsNothing);
       await tester.tap(find.text('Retry'));
       await settleCatalog(tester);
-      expect(
-          wire.requests.last.queryParameters, wire.requests[3].queryParameters);
+      expect(asked(wire).last.queryParameters,
+          asked(wire).elementAt(3).queryParameters);
       expect(find.text('Retry'), findsNothing);
       expect(find.text('No results'), findsOneWidget);
     });
@@ -672,13 +681,13 @@ void main() {
     await type(tester, 'old');
     expect(find.text('External search · No local catalog'), findsOneWidget);
     expect(find.textContaining('Catalog unavailable'), findsNothing);
-    expect(wire.requests.last.path, '/discovery/search');
+    expect(asked(wire).last.path, '/discovery/search');
     indexed = true;
     await type(tester, 'new');
     expect(find.textContaining('External search'), findsNothing);
     expect(find.text('Signal · Live'), findsOneWidget);
-    expect(wire.requests.where((r) => r.path == '/discovery/search'),
-        hasLength(1));
+    expect(
+        asked(wire).where((r) => r.path == '/discovery/search'), hasLength(1));
   });
   testWidgets(
       'normal and compact media cells touch at full height with a single square artwork column',

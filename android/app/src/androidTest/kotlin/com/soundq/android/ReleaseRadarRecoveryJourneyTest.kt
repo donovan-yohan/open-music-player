@@ -145,7 +145,7 @@ class ReleaseRadarRecoveryJourneyTest {
             val model=signIn();val queue=model.playback.value.queue;discover()
             compose.waitUntil(10000){app.graph.discovery.radar.value.page!=null}
             val page=app.graph.discovery.radar.value.page!!;val count=reads()
-            compose.onNodeWithContentDescription("Music search query").performTextReplacement("held source search")
+            compose.onNodeWithContentDescription("Search music").performTextReplacement("held source search")
             awaitEntry(searchEntered)
             val revision=app.graph.discovery.radarInvalidation.value
             compose.runOnIdle {model.refine(LibraryQuery())}

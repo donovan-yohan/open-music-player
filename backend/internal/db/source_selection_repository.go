@@ -248,6 +248,10 @@ func (r *SourceSelectionRepository) CreateDiscoveryDecision(ctx context.Context,
 // a resolved direct URL or an explicit playlist item, neither of which has a
 // discovery-session snapshot. Do not use it for discovery selections.
 func (r *SourceSelectionRepository) CreateTrustedSourceSelectionDecision(ctx context.Context, userID uuid.UUID, origin string, candidate TrustedSourceSelectionCandidate, reason string) (*SourceSelectionDecision, error) {
+	return createTrustedDecision(ctx, r.db, userID, origin, candidate, reason)
+}
+
+func createTrustedDecision(ctx context.Context, q trackQueryRower, userID uuid.UUID, origin string, candidate TrustedSourceSelectionCandidate, reason string) (*SourceSelectionDecision, error) {
 	reason = strings.TrimSpace(reason)
 	if userID == uuid.Nil || !validTrustedOrigin(origin) || !validReason(reason) {
 		return nil, fmt.Errorf("%w: trusted decision fields", ErrInvalidSourceSelection)
@@ -257,7 +261,7 @@ func (r *SourceSelectionRepository) CreateTrustedSourceSelectionDecision(ctx con
 		return nil, err
 	}
 	decision := &SourceSelectionDecision{ID: uuid.New()}
-	err = r.db.QueryRowContext(ctx, `
+	err = q.QueryRowContext(ctx, `
 		INSERT INTO source_selection_decisions
 			(id, user_id, selected_candidate_id, recommended_candidate_id, action, origin, reason, selected_candidate, source_quality)
 		VALUES ($1, $2, $3, $3, $4, $5, NULLIF($6, ''), $7::jsonb, $8::jsonb)

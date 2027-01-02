@@ -1,9 +1,11 @@
 package com.soundq.android.product
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -15,8 +17,28 @@ import com.soundq.android.playback.PlaybackSource
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collect
 
+/** Where a control says that what the listener just did failed: always here, never as text in the layout. */
+internal class FailureToasts(private val feedback:PlayerFailureFeedback,private val sync:()->Unit) {
+    /** Call the result once, with whether the seek failed. See [PlayerFailureFeedback.seekStarted]. */
+    fun seekStarted():(Boolean)->Unit {
+        val ended=feedback.seekStarted()
+        // The selection may have moved since the last delivery. Read the live owner first.
+        return {failed->sync();ended(failed)}
+    }
+}
+internal val LocalFailureToasts=staticCompositionLocalOf<FailureToasts?> {null}
+
+/** A control mounted without the app root still says it in a toast of its own. */
+@Composable internal fun failureToasts():FailureToasts {
+    val context=LocalContext.current.applicationContext
+    return LocalFailureToasts.current ?: remember(context) {
+        val feedback=PlayerFailureFeedback(context)
+        FailureToasts(feedback) {feedback.observe(context,0,null,true)}
+    }
+}
+
 /** One consumer above every destination and Player/Queue panel; no per-panel delivery state. */
-@Composable internal fun PlayerFailureToasts(model:ProductViewModel) {
+@Composable internal fun PlayerFailureToasts(model:ProductViewModel,content:@Composable ()->Unit) {
     val context=LocalContext.current.applicationContext
     val lifecycle=LocalLifecycleOwner.current.lifecycle
     val feedback=remember(model,lifecycle,context){PlayerFailureFeedback(context)}
@@ -49,4 +71,5 @@ import kotlinx.coroutines.flow.collect
         combine(model.playback,model.graph.session.scopeRevision,model.graph.session.state,model.graph.phoneAudio.state) {_,_,_,_->Unit}
             .collect {sync()}
     }
+    CompositionLocalProvider(LocalFailureToasts provides remember(feedback) {FailureToasts(feedback,::sync)},content=content)
 }

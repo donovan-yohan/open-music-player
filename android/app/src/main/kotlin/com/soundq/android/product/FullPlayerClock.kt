@@ -22,7 +22,6 @@ private class ClockSeekReceipt(origin:PlaybackProjection,private val mode:Player
     private var active=true
     var pending by mutableStateOf(true)
     var loading by mutableStateOf(false)
-    var failure by mutableStateOf(false)
     fun accepts(p:PlaybackProjection,currentMode:PlayerClockMode):Boolean {
         active=active&&currentMode==mode&&custody.accepts(p)
         return active
@@ -48,6 +47,7 @@ private class ClockSeekReceipt(origin:PlaybackProjection,private val mode:Player
     var chosenMode by rememberSaveable(p.accountEpoch,p.arrangementService) {mutableStateOf(PlayerClockMode.Song)}
     val mode=if(songContent==null)chosenMode else PlayerClockMode.Song
     val latestMode by rememberUpdatedState(mode)
+    val failures=failureToasts()
     val live=remember {java.util.concurrent.atomic.AtomicBoolean(true)}
     DisposableEffect(live){onDispose {live.set(false)}}
     val clock=remember(p,mode) {projectPlayerClock(p,mode)}
@@ -75,7 +75,6 @@ private class ClockSeekReceipt(origin:PlaybackProjection,private val mode:Player
             if(receipt===pendingReceipt&&pendingReceipt.pending&&currentRoute())pendingReceipt.loading=true
         }
     }
-    val failure=receipt?.failure==true
     // A queue append or duration correction must not move the pending thumb.
     val total=pendingReceipt?.totalMs ?: clock.totalMs
     val seekable=clock.destination(0)!=null
@@ -91,7 +90,12 @@ private class ClockSeekReceipt(origin:PlaybackProjection,private val mode:Player
         receipt=admitted
         val valid={live.get()&&routeCurrent()&&(songContent==null||currentIdentity==identity)&&receipt===admitted&&admitted.accepts(currentProjection,latestMode)}
         // The controller publishes the acknowledged position before delivering success.
-        seek(p,mode,position,valid,request) {ok->if(valid()){admitted.pending=false;admitted.failure=!ok}}
+        val ended=failures.seekStarted()
+        seek(p,mode,position,valid,request) {ok->
+            val current=valid()
+            if(current)admitted.pending=false
+            ended(current&&!ok)
+        }
     }
     if(songContent==null)Row(Modifier.selectableGroup().testTag("player-clock-choice"),verticalAlignment=Alignment.CenterVertically) {
         PlayerClockMode.entries.forEach {choice->
@@ -127,6 +131,4 @@ private class ClockSeekReceipt(origin:PlaybackProjection,private val mode:Player
         modifier=slider,clockModifier=Modifier.fillMaxWidth().testTag("player-clock-time"),canScrub=canScrub,
         seekPending=pending,seekLoading=loading,previewTrack=preview,
         songStartsMs=pendingReceipt?.songStartsMs ?: clock.songStartsMs)
-    val status=when {pending->null;failure->"Seek not confirmed. Try again.";clock.elapsedMs==null->if(mode==PlayerClockMode.Queue)"Queue clock unavailable" else "Song clock unavailable";total==null->"Duration unavailable";else->null}
-    if(status!=null)Text(status,Modifier.semantics {liveRegion=LiveRegionMode.Polite},style=SoundQ.typography.caption,color=if(failure)SoundQ.colors.error else SoundQ.colors.muted)
 }

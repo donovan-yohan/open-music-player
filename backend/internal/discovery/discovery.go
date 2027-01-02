@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -74,6 +75,8 @@ type ProviderSummary struct {
 	ResultCount int            `json:"resultCount"`
 	ElapsedMs   int64          `json:"elapsedMs"`
 	Error       *ProviderError `json:"error,omitempty"`
+
+	refused bool // The provider turned this server away for part of the search.
 }
 
 type SearchResponse struct {
@@ -414,6 +417,7 @@ func (s *Service) searchSourcesWithContext(ctx context.Context, query string, so
 		err      error
 		elapsed  time.Duration
 		partial  bool
+		refused  bool
 	}
 	ch := make(chan result, len(sourceProviders))
 	var wg sync.WaitGroup
@@ -439,7 +443,7 @@ func (s *Service) searchSourcesWithContext(ctx context.Context, query string, so
 			defer providerCancel()
 			res := result{provider: p.Name()}
 			if combined, ok := p.(*combinedProvider); ok {
-				res.items, res.partial, res.err = combined.searchSurfaces(providerCtx, query, limit)
+				res.items, res.partial, res.refused, res.err = combined.searchSurfaces(providerCtx, query, limit)
 			} else {
 				res.items, res.err = p.Search(providerCtx, query, limit)
 			}
@@ -456,7 +460,7 @@ func (s *Service) searchSourcesWithContext(ctx context.Context, query string, so
 	providerItems := make(map[string][]Candidate, len(sourceProviders))
 	for res := range ch {
 		resp.partial = resp.partial || res.partial || res.err != nil
-		summary := ProviderSummary{Provider: res.provider, ResultCount: len(res.items), ElapsedMs: res.elapsed.Milliseconds()}
+		summary := ProviderSummary{Provider: res.provider, ResultCount: len(res.items), ElapsedMs: res.elapsed.Milliseconds(), refused: res.refused}
 		if res.err != nil {
 			summary.Status = ProviderStatusFailed
 			code := ErrProviderUnavailable
@@ -909,7 +913,8 @@ type YTDLPProvider struct {
 type ytdlpCommandRunner func(ctx context.Context, args []string) ([]byte, error)
 
 func NewYTDLPProvider(name, prefix, urlPrefix string) *YTDLPProvider {
-	return &YTDLPProvider{name: name, prefix: prefix, urlPrefix: urlPrefix}
+	return &YTDLPProvider{name: name, prefix: prefix, urlPrefix: urlPrefix,
+		metadataEnrichmentSlots: make(chan struct{}, DefaultYouTubeMusicMetadataEnrichmentConcurrency)}
 }
 
 // NewYouTubeMusicProvider queries yt-dlp's YouTube Music songs surface. It
@@ -968,7 +973,7 @@ func (p *YTDLPProvider) Search(ctx context.Context, query string, limit int) ([]
 	if !p.music {
 		return items, nil
 	}
-	return p.enrichYouTubeMusicCandidates(ctx, items), nil
+	return p.enrichYouTubeMusicCandidates(ctx, items)
 }
 
 func (p *YTDLPProvider) runCommand(ctx context.Context, args []string) ([]byte, error) {
@@ -979,8 +984,20 @@ func (p *YTDLPProvider) runCommand(ctx context.Context, args []string) ([]byte, 
 	// CommandContext kills yt-dlp when its budget expires. WaitDelay also bounds
 	// pipe cleanup when a helper process inherited stdout and outlives yt-dlp.
 	cmd.WaitDelay = defaultYTDLPCommandWaitDelay
-	return cmd.Output()
+	out, err := cmd.Output()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && botRefusal.Match(exit.Stderr) {
+		err = fmt.Errorf("%w: %w", errProviderRefused, err)
+	}
+	return out, err
 }
+
+// errProviderRefused means YouTube takes this server for a bot. That is an
+// outage: it says nothing about the upload or about what a search would find.
+var (
+	errProviderRefused = errors.New("the provider refused this server as a bot")
+	botRefusal         = regexp.MustCompile(`(?m)^ERROR: .*Sign in to confirm you.{1,3}re not a bot`)
+)
 
 func (p *YTDLPProvider) metadataCommandArgs(sourceURL string) []string {
 	return []string{"--no-playlist", "--dump-single-json", "--skip-download", "--", sourceURL}
@@ -988,10 +1005,11 @@ func (p *YTDLPProvider) metadataCommandArgs(sourceURL string) []string {
 
 // enrichYouTubeMusicCandidates fills in detail omitted by --flat-playlist.
 // This is deliberately best-effort: each failed or canceled detail process
-// leaves that exact flat candidate in its original result position.
-func (p *YTDLPProvider) enrichYouTubeMusicCandidates(ctx context.Context, candidates []Candidate) []Candidate {
+// leaves that exact flat candidate in its original result position. If YouTube
+// refused a read, the candidates come with errProviderRefused.
+func (p *YTDLPProvider) enrichYouTubeMusicCandidates(ctx context.Context, candidates []Candidate) ([]Candidate, error) {
 	if len(candidates) == 0 || ctx.Err() != nil {
-		return candidates
+		return candidates, nil
 	}
 	budget := p.metadataEnrichmentTimeout
 	if budget <= 0 {
@@ -1012,6 +1030,7 @@ func (p *YTDLPProvider) enrichYouTubeMusicCandidates(ctx context.Context, candid
 	}
 	var wg sync.WaitGroup
 	var ownedSlots atomic.Int32
+	var refused atomic.Bool
 launchCandidates:
 	for index := range items {
 		if enrichmentCtx.Err() != nil {
@@ -1053,13 +1072,19 @@ launchCandidates:
 				<-semaphore
 				ownedSlots.Add(-1)
 			}()
-			if enriched, err := p.enrichYouTubeMusicCandidate(enrichmentCtx, items[index]); err == nil {
+			enriched, err := p.enrichYouTubeMusicCandidate(enrichmentCtx, items[index])
+			if err == nil {
 				items[index] = enriched
+			} else if errors.Is(err, errProviderRefused) {
+				refused.Store(true)
 			}
 		}(index)
 	}
 	wg.Wait()
-	return items
+	if refused.Load() {
+		return items, errProviderRefused
+	}
+	return items, nil
 }
 
 func (p *YTDLPProvider) enrichYouTubeMusicCandidate(ctx context.Context, candidate Candidate) (Candidate, error) {
@@ -1246,11 +1271,13 @@ func newCombinedProvider(name string, providers []Provider) *combinedProvider {
 func (p *combinedProvider) Name() string { return p.name }
 
 func (p *combinedProvider) Search(ctx context.Context, query string, limit int) ([]Candidate, error) {
-	items, _, err := p.searchSurfaces(ctx, query, limit)
+	items, _, _, err := p.searchSurfaces(ctx, query, limit)
 	return items, err
 }
 
-func (p *combinedProvider) searchSurfaces(ctx context.Context, query string, limit int) ([]Candidate, bool, error) {
+// searchSurfaces reports partial when a surface returned nothing but an error, and
+// refused when the provider turned this server away for any part of the search.
+func (p *combinedProvider) searchSurfaces(ctx context.Context, query string, limit int) (items []Candidate, partial, refused bool, err error) {
 	type result struct {
 		items []Candidate
 		err   error
@@ -1267,11 +1294,12 @@ func (p *combinedProvider) searchSurfaces(ctx context.Context, query string, lim
 	}
 	wg.Wait()
 
-	items := make([]Candidate, 0, limit*len(p.providers))
+	items = make([]Candidate, 0, limit*len(p.providers))
 	seen := make(map[string]int)
 	var errs []string
 	for _, result := range results {
-		if result.err != nil {
+		refused = refused || errors.Is(result.err, errProviderRefused)
+		if result.err != nil && len(result.items) == 0 {
 			errs = append(errs, result.err.Error())
 			continue
 		}
@@ -1289,9 +1317,9 @@ func (p *combinedProvider) searchSurfaces(ctx context.Context, query string, lim
 		}
 	}
 	if len(items) == 0 && len(errs) > 0 {
-		return nil, true, &providerFailure{code: ErrProviderBadResponse, status: ProviderStatusFailed, err: fmt.Errorf("all %s search surfaces failed: %s", p.name, strings.Join(errs, "; "))}
+		return nil, true, refused, &providerFailure{code: ErrProviderBadResponse, status: ProviderStatusFailed, err: fmt.Errorf("all %s search surfaces failed: %s", p.name, strings.Join(errs, "; "))}
 	}
-	return items, len(errs) > 0, nil
+	return items, len(errs) > 0, refused, nil
 }
 
 // mergeDuplicateCandidate keeps first-seen ordering and stable source identity,
