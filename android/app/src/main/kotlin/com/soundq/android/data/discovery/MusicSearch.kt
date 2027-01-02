@@ -112,6 +112,12 @@ internal class MusicReads(private val api: SoundQApi) {
         return MusicJson.uploads(reply, recording)
     }
 
+    /** Whether this server has Discover's music at all. It refuses an empty question before looking anything up. */
+    fun served(scope: AccountScope, calls: DiscoveryCalls, valid: () -> Boolean): Boolean =
+        try { api.musicExchange(scope, "/discover/music", calls = calls, valid = valid); true }
+        catch (_: MusicRefused) { true }
+        catch (_: MusicRouteMissing) { false }
+
     /** Sends only identity and, when the listener chose one, the upload. [dispatch] admits exactly one send. */
     fun add(scope: AccountScope, recording: RecordingMbid, upload: ImportSource?, edition: ReleaseMbid?, index: IndexRef?,
         dispatch: () -> Boolean, valid: () -> Boolean): AddReceipt {

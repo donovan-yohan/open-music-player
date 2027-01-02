@@ -430,7 +430,10 @@ private class MusicPageEntry(val current:()->Boolean,val older:()->Unit,val open
                         val query = listOf(song.artist, song.title, song.version).filter(String::isNotBlank).joinToString(" ")
                         editor = TextFieldValue(query)
                         search()
-                    })
+                    }) { song, key, current ->
+                        // Only its album names a cover here. The reference finds the song while MusicBrainz is busy.
+                        if (musicHost != null) MusicSongRow(remember(song) { song.song(song.group) }, musicHost, SongPlace(current) { scroll.shows(key) })
+                    }
             }
             if(!showRadarCollection)item {
                 val openAll={changeRadarCollection(true);focus.clearFocus()}
@@ -594,7 +597,10 @@ private class MusicPageEntry(val current:()->Boolean,val older:()->Unit,val open
     }
 
     if (songs != null && musicHost != null) {
-        songs.olderAdd = { target, place -> (target.key as? RadarSong)?.let { song -> if (view != null && intake != null) rows.addRecording(view, intake, song, place.current) } }
+        songs.olderAdd = { target, place -> when (val song = target.key) {
+            is RadarSong -> if (view != null && intake != null) rows.addRecording(view, intake, song, place.current)
+            is CatalogEntry -> if (view != null) { repository.missingMusic(view); personal?.older(repository.personalInvalidation.value) }
+        } }
         // New releases also come from older servers, which keep their own artist and album pages.
         fun openPage(older: DiscoveryEntity, page: () -> EntityDestination) {
             val route = view ?: return

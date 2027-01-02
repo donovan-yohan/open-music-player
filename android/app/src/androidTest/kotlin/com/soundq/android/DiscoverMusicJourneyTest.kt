@@ -85,14 +85,17 @@ class DiscoverMusicJourneyTest {
     private fun names(tag: String) = compose.onAllNodes(hasAnyAncestor(hasTestTag(tag)) and hasClickAction()).fetchSemanticsNodes()
         .mapNotNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull() }
     /** How much of it is this colour. */
-    private fun painted(tag: String, color: Int): Float {
+    private fun painted(tag: String, color: Int?): Float {
         val art = compose.onAllNodesWithTag(tag, useUnmergedTree = true)
         if (art.fetchSemanticsNodes().isEmpty()) return 0f
+        if (color == null) return 1f // A real cover placed on the device for a local capture.
         val image = art[0].captureToImage()
         val pixels = IntArray(image.width * image.height).also { image.readPixels(it) }
         return pixels.count { it == color } / pixels.size.toFloat()
     }
-    private fun paintedOnScreen(color: Int): Float {
+    private fun paintedOnScreen(color: Int?): Float {
+        // A real cover has no one colour to look for. Frames only move with the test's own clock, so let a few pass.
+        if (color == null) { repeat(5) { Thread.sleep(300); compose.waitForIdle() }; return 1f }
         val image = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return 0f
         val pixels = IntArray(image.width * image.height)
         image.copy(android.graphics.Bitmap.Config.ARGB_8888, false).getPixels(pixels, 0, image.width, 0, 0, image.width, image.height)
@@ -415,6 +418,115 @@ class DiscoverMusicJourneyTest {
         until("the next step", 10_000) { compose.onAllNodes(isSelectable() and isSelected() and hasContentDescription("Pop Off Pop Off, KiiiKiii", substring = true)).fetchSemanticsNodes().size == 1 }
         compose.onNodeWithContentDescription("Use this source, adds to Library").assertIsEnabled()
         capture("choose-source-link")
+    }
+
+    /** Only a new visit asks for the landing page again. */
+    private fun visitDiscover() {
+        compose.onAllNodesWithText("Home").filterToOne(hasClickAction()).performClick()
+        compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
+    }
+    private val popOffPick get() = hasContentDescription("Pop Off Pop Off, KiiiKiii, WhyKiiiKiii, 2 minutes 21 seconds") and hasClickAction()
+    private val nextPick get() = hasContentDescription("Love, Lana Del Rey, Lust for Life, 4 minutes 32 seconds") and hasClickAction()
+
+    private val goOn get() = server.rows("kiiikiii").let { rows -> (0 until rows.length()).map(rows::getJSONObject).first { it.optString("title") == "Go On" } }
+
+    /** The first thing in Discover. Its songs look and act like search results, and nothing moves while one is added. */
+    @Test fun theLandingPagesSongsAreAddedWhereTheyStand() {
+        server.picks = true
+        server.finishImports = false
+        visitDiscover()
+        waitFor(popOffPick)
+        assertTrue(shown(hasText("For you") and isHeading()))
+        until("the first song shows its album's cover") { painted("media-artwork", covers.tint(server.rows("nirvana").getJSONObject(0).getString("albumMbid"))) > .3f }
+        for (old in listOf("Local index", "Find sources", "2026-08-10")) assertFalse(old, shown(hasText(old, substring = true)))
+        assertTrue("An unknown server is asked one empty question, and a known one nothing", server.sent("/discover/music").let { it.size <= 1 && it.all { asked -> asked.query.isEmpty() } })
+        capture("landing")
+        val lists = server.sent("/me/discovery/picks").size
+        val place = compose.onNode(nextPick).getUnclippedBoundsInRoot()
+
+        server.automatic = server.uploads().getJSONObject(0).getString("url")
+        tap(popOffAdd)
+        waitFor(hasContentDescription("Adding to Library: Pop Off Pop Off"))
+        assertEquals(setOf("indexRef"), server.adds().single().body!!.keys().asSequence().toSet())
+        capture("landing-adding")
+        val reads = server.sent("/library").size
+        server.finishImports = true
+        waitFor(hasContentDescription("In Library: Pop Off Pop Off"))
+        until("the Library is read again") { server.sent("/library").size > reads }
+        Thread.sleep(2_000)
+        assertTrue("The saved song keeps its row", shown(hasContentDescription("In Library: Pop Off Pop Off")))
+        assertEquals("Nothing moves under the finger", place, compose.onNode(nextPick).getUnclippedBoundsInRoot())
+        assertEquals("The list is read once in a visit", lists, server.sent("/me/discovery/picks").size)
+        capture("landing-saved")
+
+        scrollTo("discover-list", hasContentDescription("View all recommendations") and hasClickAction()).performClick()
+        scrollTo("discover-list", hasContentDescription("Love, Keyshia Cole, The Way It Is, 4 minutes 15 seconds"))
+        scrollTo("discover-list", hasText("Release radar") and isHeading())
+        until("a row that just came into view shows its cover") { paintedOnScreen(covers.tint(goOn.getString("albumMbid"))) > .005f }
+        capture("landing-radar")
+
+        visitDiscover()
+        waitFor(nextPick)
+        assertFalse("The next visit leaves the saved song out", shown(popOffPick))
+        assertEquals("Nothing is added again", 1, server.adds().size)
+        assertTrue("A server seen once is not asked again", server.sent("/discover/music").size <= 1)
+    }
+
+    @Test fun aLandingSongWithoutASourceAsksForOneAndAnAccountChangeForgetsIt() {
+        server.picks = true
+        server.finishImports = false
+        visitDiscover()
+        tap(popOffPick)
+        waitFor(sheet)
+        assertEquals("The index reference finds the song while MusicBrainz is busy", setOf("indexRef"), server.uploadReads().single().query.keys)
+        assertTrue("Listening saves nothing", server.adds().isEmpty())
+        capture("landing-choose-source")
+        compose.onNodeWithContentDescription("Close").performClick()
+        until("the sheet closes") { !shown(sheet) }
+        waitFor(hasContentDescription("Needs a source", substring = true))
+
+        tap(popOffAdd)
+        waitFor(sheet)
+        tap(hasContentDescription("KiiiKiii 키키 'Pop Off Pop Off' MV, STARSHIP and KiiiKiii, YouTube", substring = true) and isSelectable())
+        compose.onNodeWithContentDescription("Use this source, adds to Library").performClick()
+        waitFor(hasContentDescription("Adding to Library: Pop Off Pop Off"))
+        until("the sheet closes") { !shown(sheet) }
+        assertEquals(setOf("url", "indexRef"), server.adds().single().body!!.keys().asSequence().toSet())
+
+        tap(named("More for Pop Off Pop Off, KiiiKiii"))
+        see("Open album")
+        val vm = model
+        compose.runOnIdle { vm.logout() }
+        until("the other account starts with nothing") { app.graph.musicAdds.state.value.isEmpty() && !shown(hasText("Open album")) && !shown(popOffPick) }
+    }
+
+    /** The phone remembers a newer server, which has since gone back. */
+    @Test fun aServerThatLostItsMusicGetsTheOlderLandingRowsBack() {
+        server.picks = true
+        visitDiscover()
+        waitFor(popOffPick)
+        server.older = true
+        tap(popOffAdd)
+        waitFor(named("Find sources for Pop Off Pop Off"))
+        assertFalse(shown(popOffAdd))
+        assertEquals("Asked for once, and never replayed", 1, server.sent("/catalog/recordings/04894c82-6127-463c-85d2-e3ef9965c513/add").size)
+        assertTrue(app.graph.musicAdds.state.value.values.none { it.busy || it.track != null })
+    }
+
+    @Test fun anOlderServerKeepsItsOwnLandingRows() {
+        server.older = true
+        server.picks = true
+        // It says so itself, even to a phone that last saw a newer one.
+        search("kiiikiii")
+        until("the older search takes over") { !app.graph.discovery.state.value.musicFirst }
+        compose.onNodeWithContentDescription("Clear search").performClick()
+        visitDiscover()
+        waitFor(named("Find sources for Pop Off Pop Off"))
+        assertTrue(shown(hasText("Local index · Dec 29, 2026")))
+        assertTrue(shown(hasText("2026-08-10 · Find sources", substring = true)))
+        assertFalse(shown(popOffAdd))
+        capture("landing-older")
+        assertTrue(server.uploadReads().isEmpty() && server.adds().isEmpty())
     }
 
     /** What is saved here is checked after any Library change, once for all of it, and the check is not a change itself. */

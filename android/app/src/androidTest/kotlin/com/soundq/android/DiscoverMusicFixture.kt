@@ -47,6 +47,10 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
     val held = ConcurrentHashMap<String, CountDownLatch>()
     @Volatile var musicDown = false
     @Volatile var musicBrainzBusy = false
+    /** The landing page's songs, as the live index answers them. Off keeps the older fixture's answer. */
+    @Volatile var picks = false
+    /** A server from before Discover's music answers Go's own 404 for every new route. */
+    @Volatile var older = false
     /** Release pages the server already holds, so they open while MusicBrainz is busy. */
     @Volatile var cached: Set<String> = emptySet()
     @Volatile var automatic: String? = null
@@ -85,13 +89,17 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
         routes.merge("${request.method} ${path.replace(Regex("[0-9a-f]{8}-[0-9a-f-]{27}|(?<=/)[0-9]+"), "{id}")}", 1, Int::plus)
         val query = request.url.queryParameterNames.associateWith { request.url.queryParameter(it).orEmpty() }
         val reads = Regex("/catalog/recordings/([0-9a-f-]{36})/(uploads|add)").matchEntire(path)
-        val mine = path == "/discover/music" || path.startsWith("/discover/releases/") || reads != null || path == "/discovery/preview" ||
+        val mine = path == "/me/discovery/picks" && picks || path == "/discover/music" || path.startsWith("/discover/releases/") || reads != null || path == "/discovery/preview" ||
             path == "/discovery/search" || path == "/source-selections" || path == "/queue/items" && request.method == "POST" || path == "/discovery/podcasts" || path.startsWith("/downloads/") && path.removePrefix("/downloads/").let { jobs.containsKey(it) || it == UPLOAD_JOB } || path == "/library"
         if (!mine) return fallback.dispatch(request)
         val body = request.body?.takeIf { it.size > 0 }?.let { JSONObject(it.utf8()) }
         sent += Sent(request.method, path, query, body)
         held[path]?.await(20, TimeUnit.SECONDS)
+        if (older && (path.startsWith("/discover/") || reads != null)) return fallback.dispatch(request)
         return when {
+            path == "/me/discovery/picks" -> landing()
+            // Refused before anything is looked up. It only shows that the route is there.
+            path == "/discover/music" && query.isEmpty() -> refusal("INVALID_REQUEST", 400)
             path == "/discover/music" -> music(query)
             path.startsWith("/discover/releases/") -> release(path.substringAfterLast('/'), query["edition"])
             reads != null && reads.groupValues[2] == "uploads" -> uploads(request, reads.groupValues[1], query)
@@ -105,6 +113,22 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
             path == "/library" -> if (library.isEmpty()) fallback.dispatch(request) else library(query)
             else -> job(path.removePrefix("/downloads/"))
         }
+    }
+
+    /** Songs this account does not have, without covers of their own: only the album names one. */
+    private fun landing(): MockResponse {
+        fun song(list: String, title: String, artist: String) = rows(list).objects().first { it.getString("kind") == "song" && it.getString("title") == title && it.getString("artist") == artist }
+        val refs = JSONObject()
+        fun shelf(rows: List<JSONObject>) = rows.filterNot { saved.containsKey(it.getString("mbid")) }.map { row ->
+            refs.put(row.getString("mbid"), row.getString("indexRef"))
+            JSONObject().also { pick -> listOf("kind", "mbid", "title", "artist", "artistMbids", "album", "albumMbid", "version", "durationMs", "releaseDate").forEach { pick.put(it, row.get(it)) } }
+                .put("canSave", false).put("reason", "similar_artist")
+        }.json()
+        val songs = shelf(listOf(song("nirvana", "About a Girl", "Nirvana"), song("kiiikiii", "Pop Off Pop Off", "KiiiKiii"), song("love", "Love", "Lana Del Rey"),
+            song("love", "Love", "John Lennon"), song("sabbath", "Black Sabbath", "Black Sabbath"), song("love", "Love Story", "Taylor Swift"), song("love", "Love", "Keyshia Cole")))
+        val releases = shelf(listOf("Hey Hi", "SWEET SOUR", "Go On", "Ever2Late!", "Blue Hour", "Dizzy").map { song("kiiikiii", it, "KiiiKiii") })
+        return json(JSONObject().put("revision", "123e4567-e89b-12d3-a456-426614174060").put("status", "ready").put("source", "index").put("indexAsOf", "2026-12-29T00:25:59Z")
+            .put("songs", songs).put("releases", releases).put("indexRefs", refs)).newBuilder().addHeader("Cache-Control", "private, no-store").build()
     }
 
     private fun music(query: Map<String, String>): MockResponse {
@@ -275,14 +299,15 @@ internal class CoverFixture(client: OkHttpClient) : AutoCloseable {
     private fun local(id: String) = File(InstrumentationRegistry.getInstrumentation().targetContext.getExternalFilesDir(null), "covers/$id.jpg")
     private fun hue(id: String) = (java.security.MessageDigest.getInstance("SHA-256").digest(id.toByteArray())[0].toInt() and 255) * 360f / 256
     /** The generated cover's own colour, to tell its pixels from every other. */
-    fun tint(id: String): Int = Color.HSVToColor(floatArrayOf(hue(id), .45f, .75f))
+    fun tint(id: String): Int? = if (local(id).isFile) null else flat(id)
+    private fun flat(id: String): Int = Color.HSVToColor(floatArrayOf(hue(id), .45f, .75f))
     /** A flat generated cover, or a file placed on the device for a local capture. Neither is in the repository. */
     private fun art(id: String): ByteArray {
         local(id).takeIf { it.isFile }?.let { return it.readBytes() }
         val hue = hue(id)
         val bitmap = Bitmap.createBitmap(250, 250, Bitmap.Config.ARGB_8888)
         Canvas(bitmap).apply {
-            drawColor(tint(id))
+            drawColor(flat(id))
             drawCircle(125f, 125f, 70f, Paint().apply { color = Color.HSVToColor(floatArrayOf((hue + 150) % 360, .6f, .5f)) })
         }
         return ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it); bitmap.recycle() }.toByteArray()
