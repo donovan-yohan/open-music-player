@@ -15,6 +15,9 @@ import 'playback_media_item_source.dart';
 import 'queue_persistence.dart';
 import 'signed_audio_url_service.dart';
 
+/// The copy of a song that the Library keeps where it kept another one.
+typedef NewCopy = ({int trackId, int? durationMs});
+
 /// Builds the [MediaItem] queue for playback, preferring validated local
 /// offline artifacts over signed remote URLs.
 ///
@@ -38,6 +41,9 @@ class PlaybackSourceResolver {
   final PlaybackCacheManager? _cacheManager;
   final Future<String?> Function()? _accountIdProvider;
 
+  /// Finds the copies that took the place of tracks the Library no longer has.
+  final Future<Map<int, NewCopy>> Function(Set<int> gone)? _replacedCopies;
+
   /// Upper bound on how many remote misses a single resolve speculatively warms
   /// into the cache, so a large queue does not trigger a download per track.
   /// Selected and upcoming tracks take priority over the playlist prefix.
@@ -48,11 +54,13 @@ class PlaybackSourceResolver {
     LocalAudioArtifactResolver? localResolver,
     PlaybackCacheManager? cacheManager,
     Future<String?> Function()? accountIdProvider,
+    Future<Map<int, NewCopy>> Function(Set<int> gone)? replacedCopies,
     this.cachePrefetchLimit = 3,
   })  : _signedAudioUrlService = signedAudioUrlService,
         _localResolver = localResolver,
         _cacheManager = cacheManager,
-        _accountIdProvider = accountIdProvider;
+        _accountIdProvider = accountIdProvider,
+        _replacedCopies = replacedCopies;
 
   final _replaced = <int, Map<String, dynamic>>{};
 
@@ -90,6 +98,32 @@ class PlaybackSourceResolver {
               savedPlaylistDownloadDurations: savedPlaylistDownloadDurations))
           .items;
 
+  /// The listening queue as it was saved. While every row plays this asks for
+  /// nothing else. A track the account no longer has may have given way to
+  /// another copy when nobody was looking, and then that one takes its rows.
+  Future<List<MediaItem>> resolveSavedQueue(
+    List<Map<String, dynamic>> tracks, {
+    required int startIndex,
+    required bool Function() stillCurrent,
+    Map<int, Duration> savedPlaylistDownloadDurations = const {},
+  }) async {
+    try {
+      return await resolveQueue(tracks,
+          startIndex: startIndex,
+          stillCurrent: stillCurrent,
+          savedPlaylistDownloadDurations: savedPlaylistDownloadDurations);
+    } on SignedAudioUrlException catch (error) {
+      if (!error.isTrackRefusal || !stillCurrent()) rethrow;
+      final resolved = await _resolveQueue(tracks,
+          startIndex: startIndex,
+          stillCurrent: stillCurrent,
+          savedQueue: true,
+          savedPlaylistDownloadDurations: savedPlaylistDownloadDurations);
+      if (resolved.items.length != tracks.length) rethrow;
+      return resolved.items;
+    }
+  }
+
   /// Ordinary playlist Play may omit unavailable occurrences. Return the
   /// remapped start together with the queue so the caller cannot use a stale
   /// index or select the first copy of a repeated track by ID.
@@ -104,15 +138,60 @@ class PlaybackSourceResolver {
           stillCurrent: stillCurrent,
           onSplitEntered: onSplitEntered);
 
+  /// Gives each of these [tracks] that the account no longer has the copy that
+  /// took its place. Says whether there was any.
+  Future<bool> _followReplaced(List<Map<String, dynamic>> tracks, Set<int> gone,
+      {required bool Function() stillCurrent}) async {
+    final find = _replacedCopies;
+    if (find == null || gone.isEmpty) return false;
+    final Map<int, NewCopy> copies;
+    try {
+      copies = await find(gone).timeout(const Duration(seconds: 10));
+    } catch (_) {
+      return false; // Not knowing is not a replacement.
+    }
+    // It is true of the account that was asked about.
+    if (!stillCurrent()) return false;
+    var found = false;
+    for (final track in tracks) {
+      final id = readTrackId(track);
+      final copy = copies[id];
+      if (copy == null || copy.trackId == id || !gone.contains(id)) continue;
+      replaceTrack(id, _fromCopy(track, copy));
+      found = true;
+    }
+    return found;
+  }
+
+  /// The same song from another file. Its words, cover and heart stay. What was
+  /// known of the old file is not true of this one.
+  static Map<String, dynamic> _fromCopy(
+          Map<String, dynamic> track, NewCopy copy) =>
+      {
+        for (final key in const [
+          'title',
+          'artist',
+          'album',
+          'artwork_url',
+          'artwork_kind',
+          'isLiked'
+        ])
+          if (track[key] != null) key: track[key],
+        'id': copy.trackId,
+        'duration': (copy.durationMs ?? 0) ~/ 1000,
+      };
+
   Future<({List<MediaItem> items, int startIndex})> _resolveQueue(
     List<Map<String, dynamic>> requested, {
     required int startIndex,
     required bool Function()? stillCurrent,
     void Function()? onSplitEntered,
+    bool savedQueue = false,
+    bool followReplaced = true,
     bool keepUnavailableClips = false,
     Map<int, Duration> savedPlaylistDownloadDurations = const {},
   }) async {
-    final playlist = onSplitEntered != null;
+    final playlist = onSplitEntered != null || savedQueue;
     final authoredScope = keepUnavailableClips
         ? _signedAudioUrlService.captureRequestScope()
         : null;
@@ -149,11 +228,14 @@ class PlaybackSourceResolver {
     ];
 
     Map<int, SignedAudioDescriptor> descriptors = const {};
+    final gone = <int>{};
     if (!allowed()) return empty;
     if (remoteIds.isNotEmpty) {
       descriptors = playlist
           ? await _signedAudioUrlService.resolvePlaylistDescriptors(remoteIds,
-              stillCurrent: allowed, onSplitEntered: onSplitEntered)
+              stillCurrent: allowed,
+              onSplitEntered: onSplitEntered,
+              onRefused: gone.add)
           : keepUnavailableClips
               ? await _signedAudioUrlService.availableDescriptors(remoteIds,
                   stillCurrent: allowed, scope: authoredScope)
@@ -164,6 +246,17 @@ class PlaybackSourceResolver {
             code: 'AUDIO_UNAVAILABLE',
             message: 'None of the arrangement clips have available audio.');
       }
+    }
+    if (savedQueue &&
+        followReplaced &&
+        allowed() &&
+        await _followReplaced(tracks, gone, stillCurrent: allowed)) {
+      return _resolveQueue(requested,
+          startIndex: startIndex,
+          stillCurrent: stillCurrent,
+          savedQueue: true,
+          followReplaced: false,
+          savedPlaylistDownloadDurations: savedPlaylistDownloadDurations);
     }
     if (!allowed()) return empty;
 
@@ -252,7 +345,10 @@ class PlaybackSourceResolver {
         // checkpoint marker. Neither survives a different source tier.
         final hint = resolution.tier == AudioSourceResolutionTier.download
             ? playlistQueueDurationHint(track) ??
-                savedPlaylistDownloadDurations[i]
+                // Of the file that was saved, not of another copy.
+                (identical(track, requested[i])
+                    ? savedPlaylistDownloadDurations[i]
+                    : null)
             : null;
         items.add(
             hint == null ? item : withPlaylistDownloadDuration(item, hint));

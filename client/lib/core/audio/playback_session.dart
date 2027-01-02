@@ -485,6 +485,21 @@ class MixSession {
     );
   }
 
+  /// This session with another copy of the same song in the rows [copies], as
+  /// [items] has them. Rows keep their identity, and the ones that simply follow
+  /// a copy move with its end.
+  MixSession withCopies(
+      List<MediaItem> items, Set<int> copies, List<int>? playOrder) {
+    if (copies.isEmpty) return this;
+    return normalizedForQueue(items,
+            replacedSourceIndices: copies, newCopies: true)
+        .reflowDefaultTransitionsFrom(
+            playOrder?.indexWhere(copies.contains) ??
+                copies.reduce((a, b) => a < b ? a : b),
+            playOrder: playOrder,
+            placementBaseline: this);
+  }
+
   /// Reflow from a position in [playOrder] without changing the physical clip
   /// indices that bind the session to the Queue. When metadata changed, use
   /// the prior session to distinguish its defaults from authored placements.

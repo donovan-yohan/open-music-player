@@ -202,6 +202,48 @@ class QueueSnapshot {
         accountId: value,
       );
 
+  /// This queue as [items] can play it now. A row whose track is another one
+  /// than it was saved with plays another copy of its song.
+  QueueSnapshot playableAs(List<MediaItem> items) {
+    final saved = [for (final track in tracks) '${track['id']}'];
+    final copies = {
+      for (final (i, item) in items.indexed)
+        if (item.id != saved[i]) i
+    };
+    if (copies.isEmpty) return this;
+    final order = shuffleEnabled
+        ? checkpointShuffleOrder(shuffleTraversal, session, saved)
+        : null;
+    final playable = session?.clips.length == tracks.length
+        ? session!.withCopies(items, copies, order)
+        : null;
+    // A shorter copy has no such place, and its end would skip the song.
+    final length = playable?.clips[currentIndex].selectedDurationMs ??
+        items[currentIndex].duration?.inMilliseconds ??
+        0;
+    return QueueSnapshot(
+      tracks: [
+        for (final (i, track) in tracks.indexed)
+          copies.contains(i)
+              ? {
+                  ...mediaItemToPlaybackJson(items[i]),
+                  if (track['itemOrigin'] != null)
+                    'itemOrigin': track['itemOrigin'],
+                }
+              : track
+      ],
+      currentIndex: currentIndex,
+      positionMs: copies.contains(currentIndex) && positionMs >= length
+          ? 0
+          : positionMs,
+      shuffleEnabled: shuffleEnabled,
+      shuffleTraversal: shuffleTraversal,
+      loopMode: loopMode,
+      session: playable,
+      accountId: accountId,
+    );
+  }
+
   /// JSON string form for storage.
   String encode() => jsonEncode(toJson());
 

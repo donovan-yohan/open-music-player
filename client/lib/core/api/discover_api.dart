@@ -260,6 +260,7 @@ final class RecordingDownload {
       this.trackId,
       this.url,
       this.at,
+      this.completedAt,
       this.mbid,
       this.title,
       this.artist,
@@ -280,6 +281,7 @@ final class RecordingDownload {
           job['track_id'] == null ? null : _id(job['track_id']),
           song['chosen'] == 'listener' ? _some(job['url']) : null,
           DateTime.parse(_text(job['created_at'])),
+          DateTime.tryParse(_some(job['completed_at']) ?? ''),
           _uuidOf(song['mbid']),
           _text(song['title']),
           _some(song['artist']),
@@ -295,6 +297,7 @@ final class RecordingDownload {
   final String jobId, status, mbid, title;
   final int? trackId, durationMs;
   final DateTime at;
+  final DateTime? completedAt;
   final String? artist, album, coverUrl;
   final EditionId? edition;
 
@@ -306,6 +309,44 @@ final class RecordingDownload {
   /// The server lists jobs in no order, and times have whole seconds.
   bool replaces(RecordingDownload other) =>
       at.isAfter(other.at) || at == other.at && other.failed && !failed;
+}
+
+/// What the account's downloads say about its catalog songs.
+final class RecordingDownloads {
+  RecordingDownloads._(List<RecordingDownload> jobs) {
+    final finished = <String, List<RecordingDownload>>{};
+    final songs = <int, Set<String>>{};
+    for (final job in jobs) {
+      final other = newest[job.mbid];
+      if (other == null || job.replaces(other)) newest[job.mbid] = job;
+      if (job.trackId case final track? when job.complete) {
+        finished.putIfAbsent(job.mbid, () => []).add(job);
+        songs.putIfAbsent(track, () => {}).add(job.mbid);
+      }
+    }
+    for (final copies in finished.values) {
+      final last = copies.reduce((a, b) => _finishedLater(a, b) ? a : b);
+      for (final copy in copies) {
+        // An upload that was saved as two songs does not say which one is meant.
+        if (copy.trackId != last.trackId && songs[copy.trackId]!.length == 1) {
+          replaced[copy.trackId!] = last;
+        }
+      }
+    }
+  }
+
+  /// The newest download of each song.
+  final newest = <String, RecordingDownload>{};
+
+  /// For a track that another copy of its song was downloaded after, that copy.
+  /// Only a track the Library no longer has was really replaced.
+  final replaced = <int, RecordingDownload>{};
+
+  static bool _finishedLater(RecordingDownload a, RecordingDownload b) {
+    final never = DateTime.utc(0);
+    final order = (a.completedAt ?? never).compareTo(b.completedAt ?? never);
+    return order == 0 ? a.at.isAfter(b.at) : order > 0;
+  }
 }
 
 /// The music questions of Discover. The server owns the lookup order and every
@@ -496,20 +537,16 @@ extension DiscoverMusicApi on CatalogApi {
         return AddReceipt._(track == null ? _text(json['jobId']) : null, track);
       });
 
-  /// The newest download of each catalog song.
-  Future<Map<String, RecordingDownload>> recordingDownloads(
+  /// The downloads of catalog songs.
+  Future<RecordingDownloads> recordingDownloads(
           {required bool Function() current}) =>
       _discover(() async {
         final json =
             await _json('/downloads', accepts: const {200}, current: current);
-        final newest = <String, RecordingDownload>{};
-        for (final row in json['jobs'] as List? ?? const []) {
-          final job = RecordingDownload._parse(row);
-          if (job == null) continue;
-          final other = newest[job.mbid];
-          if (other == null || job.replaces(other)) newest[job.mbid] = job;
-        }
-        return newest;
+        return RecordingDownloads._((json['jobs'] as List? ?? const [])
+            .map(RecordingDownload._parse)
+            .nonNulls
+            .toList());
       });
 
   /// The Library's own copy of a song that no page has named yet.

@@ -1539,6 +1539,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     // Supply the same authenticated storage owner as the app, not a new
     // credential store. A missing binding never falls back to track metadata.
     SecureStorage? signedQueuePlayedAuth,
+    Future<Map<int, NewCopy>> Function(Set<int> gone)? replacedCopies,
     QueueContinuationSource? continuationSource,
     int continuationBatchSize = defaultQueueContinuationBatchSize,
     Duration continuationTimeout = const Duration(seconds: 15),
@@ -1564,6 +1565,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           localResolver: localResolver,
           cacheManager: cacheManager,
           accountIdProvider: accountIdProvider,
+          replacedCopies: replacedCopies,
         ) {
     _playedAuthScope = _signedQueuePlayedAuth?.captureSession();
     _signedQueuePlayedAuth?.sessionChanges.addListener(_playedAuthChanged);
@@ -3761,7 +3763,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     try {
       await accountRetirement;
       if (!current()) return;
-      final snapshot = await store.load();
+      var snapshot = await store.load();
       if (!current() || snapshot.isEmpty) return;
       final authored = snapshot.session?.continuationAllowed == false;
       final scope =
@@ -3774,15 +3776,32 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           if (savedPlaylistDownloadDuration(track) case final Duration duration)
             i: duration,
       };
+      // An arrangement was made for the audio it names. Only a plain queue can
+      // go on with another copy of a song.
+      final plain = !prepared && !authored;
       final resolved = prepared
           ? await _preparedMediaItems(snapshot.tracks)
-          : await _sourceResolver.resolveQueue(snapshot.tracks,
-              startIndex: snapshot.currentIndex,
-              keepUnavailableClips: authored,
-              stillCurrent: restoreCurrent,
-              savedPlaylistDownloadDurations: savedDownloadDurations);
+          : plain
+              ? await _sourceResolver.resolveSavedQueue(snapshot.tracks,
+                  startIndex: snapshot.currentIndex,
+                  stillCurrent: restoreCurrent,
+                  savedPlaylistDownloadDurations: savedDownloadDurations)
+              : await _sourceResolver.resolveQueue(snapshot.tracks,
+                  startIndex: snapshot.currentIndex,
+                  keepUnavailableClips: authored,
+                  stillCurrent: restoreCurrent,
+                  savedPlaylistDownloadDurations: savedDownloadDurations);
       if (!restoreCurrent() || resolved.length != snapshot.tracks.length) {
         return;
+      }
+      if (plain) {
+        final playable = snapshot.playableAs(resolved);
+        for (final (i, track) in playable.tracks.indexed) {
+          if (!identical(track, snapshot.tracks[i])) {
+            savedDownloadDurations.remove(i);
+          }
+        }
+        snapshot = playable;
       }
       MediaItem restoreRow(int index) {
         var row = resolved[index];

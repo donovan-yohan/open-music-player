@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../../core/api/catalog_api.dart';
+import '../../core/audio/playback_source_resolver.dart' show NewCopy;
 import 'discover_song.dart';
 
 enum AddPhase { adding, needsSource, failed, added }
@@ -53,6 +54,7 @@ class DiscoverAdds extends ChangeNotifier {
   Timer? _poll, _askAgain;
   bool _restored = false, _restoring = false;
   int _restores = 0;
+  Future<RecordingDownloads>? _firstRead;
 
   /// The newest download known for each song, to tell a new one from it.
   final _lastJob = <String, String>{};
@@ -145,13 +147,42 @@ class DiscoverAdds extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// The downloads as the app finds them at its start. One read serves all who
+  /// ask, and only a failed one is made again.
+  Future<RecordingDownloads> _atStart() {
+    final read =
+        _firstRead ??= api.recordingDownloads(current: () => api.isCurrent);
+    unawaited(read.then<void>((_) {}, onError: (_) {
+      if (identical(_firstRead, read)) _firstRead = null;
+    }));
+    return read;
+  }
+
+  /// The copies that took the place of [gone] tracks while the app was closed.
+  /// The caller knows that the Library has none of those any more.
+  Future<Map<int, NewCopy>> copiesFor(Set<int> gone) async {
+    final replaced = (await _atStart()).replaced;
+    final copies = {
+      for (final track in gone)
+        if (replaced[track] case final copy?) track: copy
+    };
+    await measure(copies.values.map((copy) => copy.trackId!));
+    return {
+      for (final MapEntry(key: track, value: copy) in copies.entries)
+        track: (
+          trackId: copy.trackId!,
+          durationMs: lengthOf(copy.trackId, copy.durationMs)
+        )
+    };
+  }
+
   /// Takes up what the server went on adding while the app was away. Ordinary
   /// links have no song and stay as they are.
   Future<void> _restore() async {
     if (_restored || _restoring || !api.isCurrent) return;
     _restoring = true;
     try {
-      final jobs = await api.recordingDownloads(current: () => api.isCurrent);
+      final jobs = (await _atStart()).newest;
       _restored = true;
       final found = <SongAdd>[];
       for (final job in jobs.values.toList()
@@ -207,8 +238,8 @@ class DiscoverAdds extends ChangeNotifier {
   /// download then.
   Future<bool> _wasAccepted(SongAdd add) async {
     try {
-      final job = (await api.recordingDownloads(
-          current: () => api.isCurrent))[add.song.mbid];
+      final job = (await api.recordingDownloads(current: () => api.isCurrent))
+          .newest[add.song.mbid];
       if (job == null ||
           job.jobId == _lastJob[add.song.mbid] ||
           job.failed ||
