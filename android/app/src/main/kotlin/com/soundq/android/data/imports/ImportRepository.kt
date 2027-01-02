@@ -41,6 +41,16 @@ class ImportRepository(private val session:AccountSession,private val api:SoundQ
     private val rowOrigins=MutableStateFlow<Map<String,RowImportOrigin>>(emptyMap())
     internal val rows:StateFlow<Map<String,RowImportOrigin>> = rowOrigins
     internal val jobs:StateFlow<Map<String,ImportStatus?>> = progressObservation.jobs
+    /** Discover's Add has its own request and receipt. Its accepted job is watched like any other import. */
+    internal fun follow(scope:AccountScope,job:ImportJobId):ImportStatus? {
+        progressObservation.follow(job)
+        if(job.value !in jobs.value)return null
+        val known=runCatching {api.importJob(scope,job) {session.previewOwnerCurrent(scope)}}.getOrNull() ?: return null
+        progressObservation.observed(scope,listOf(known))
+        return known.status
+    }
+    /** A newer choice took this job's place. Neither its progress nor its failure is shown any more. */
+    internal fun unfollow(job:ImportJobId)=progressObservation.unfollow(job)
     private fun begin(row:String,post:ImportSubmission) {rowOrigins.value=rowOrigins.value+(row to RowImportOrigin(post))}
     /** Only the submission that still owns a row may settle it. */
     private fun settle(post:ImportSubmission?,job:ImportJobId?=null,outcome:RowImport?=null) {

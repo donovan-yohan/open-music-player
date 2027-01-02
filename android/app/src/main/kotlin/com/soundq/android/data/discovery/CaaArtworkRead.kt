@@ -46,6 +46,9 @@ internal class CaaArtworkRead(
         // Each manual allowlisted hop gets a new owner; a hidden repeat never reaches HTTP.
         fun admit()=valid()&&sent.compareAndSet(false,true)
     }
+    /** The archive said there is no such cover. Nothing else, including a timeout, means that. */
+    @Volatile var missing=false
+        private set
     private var closed=false
     private var call:Call?=null
     private var loading=false
@@ -90,7 +93,7 @@ internal class CaaArtworkRead(
                 work.execute().use {response->
                     if(!eligible())return null
                     val redirect=response.code in setOf(301,302,303,307,308)
-                    if(!redirect&&response.code!=200)return null
+                    if(!redirect&&response.code!=200){missing=response.code==404;return null}
                     val cap=minOf(SourceArtworkRead.MAX_BYTES-consumed,if(redirect)MAX_REDIRECT_BYTES else SourceArtworkRead.MAX_BYTES.toLong())
                     if(cap<0||response.body.contentLength()>cap)return null
                     val source=response.body.source()

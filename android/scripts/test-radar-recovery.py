@@ -85,9 +85,17 @@ import androidx.lifecycle.*
 import com.soundq.android.data.discovery.*
 import com.soundq.android.product.*
 private class RadarArtworkRoute {fun retire(){}}
-private class RowActions {val surface:RadarArtworkRoute?=null;fun renew(){}}
+private class RowActions {val surface:RadarArtworkRoute?=null;var notesOnRows=false;fun renew(){};fun importing(song:RadarSong,state:SoundQRowImport)=state}
+// Song taps have their own mounted journeys. Here they only share the page's lifetime.
+private enum class SoundQRowImport {Idle}
+private class MusicSong(val key:Any)
+private class MusicSongActions {var olderState:(MusicSong)->SoundQRowImport={SoundQRowImport.Idle};fun clear(){}}
+private fun rememberMusicSongActions(model:ProductViewModel,scope:com.soundq.android.data.AccountScope,view:DiscoveryView,root:RadarArtworkRoute,shown:Boolean)=MusicSongActions()
+private fun recordingImportRow(recording:Any)=recording
+private fun rowImport(origin:Any?,jobs:Map<String,Any?>)=SoundQRowImport.Idle
 private fun rememberDiscoveryRowActions(model:ProductViewModel,view:DiscoveryView?,root:RadarArtworkRoute,shown:Boolean)=RowActions()
-fun bind(model:ProductViewModel,view:DiscoveryView?,catalogDetails:Any?=null,radarVisible:()->Boolean={true}) {
+fun bind(model:ProductViewModel,view:DiscoveryView?,catalogDetails:Any?=null,musicPage:Any?=null,selection:Any?=null,radarVisible:()->Boolean={true}) {
+ val importRows=emptyMap<Any,Any>();val importJobs=emptyMap<String,Any?>()
  val repository=model.graph.discovery
  val state=repository.state.value
  val radar=repository.radar.value
@@ -134,6 +142,8 @@ class Fixture {
  val job=SupervisorJob();val model=ProductViewModel(Graph(repo),CoroutineScope(job))
  val view=repo.open()!!;val owner=Owner();var shown=true;var catalog:Any?=null
  val discovery get()=repo
+ /** Discover's adds also look again after a Library change. Their own tests cover that. */
+ private object musicAdds {fun recheck(scope:AccountScope) {}}
  init {Slots.reset();LocalLifecycleOwner.current=owner;api.libraryOwnershipReadback=CALLBACK}
  fun render(times:Int=4){repeat(times){Slots.index=0;bind(model,view,catalogDetails=catalog,radarVisible={shown})}}
  fun readback(){check(api.trackDetailsSnapshot(session.capture()!!,TrackId(1)){true}!!.track.id==TrackId(1))}

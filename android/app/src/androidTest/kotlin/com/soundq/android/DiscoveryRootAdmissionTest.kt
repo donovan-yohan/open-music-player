@@ -42,7 +42,7 @@ class DiscoveryRootAdmissionTest {
             compose.signInThroughSettings("admission@example.test","test-only-password"){graph.session.capture()!=null}
             compose.waitUntil(10000){graph.library.state.value.rows.isNotEmpty()}
             compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
-            compose.onNodeWithContentDescription("Music search query").performTextInput("admission")
+            compose.onNodeWithContentDescription("Search music").performTextInput("admission")
 
             compose.waitUntil(10000){graph.discovery.state.value.results?.rows?.size==1}
             val rootNode=if(openImports)compose.onNodeWithContentDescription("Imports",useUnmergedTree=true) else compose.onAllNodesWithText("Library").filterToOne(hasClickAction())

@@ -62,7 +62,7 @@ class PlaylistOwnerRestorationTest {
         }
         fun openTools() {
             compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
-            compose.onNodeWithContentDescription("Discover options").performClick()
+            compose.onNodeWithContentDescription("More for Discover").performClick()
             compose.onNodeWithText("Server tools").performClick()
         }
         val fixture=ProductTransportFixture.server

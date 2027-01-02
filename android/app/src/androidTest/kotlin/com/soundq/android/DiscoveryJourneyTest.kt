@@ -71,12 +71,12 @@ class DiscoveryJourneyTest {
             compose.signInThroughSettings("held-preview-save@example.test","fixture-only-password"){app.graph.session.capture()!=null}
             val model=compose.runOnIdle {ViewModelProvider(compose.activity)[ProductViewModel::class.java]}
             compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
-            compose.onNodeWithContentDescription("Music search query").performTextInput(query)
+            compose.onNodeWithContentDescription("Search music").performTextInput(query)
             compose.waitUntil(8000){app.graph.discovery.state.value.results?.batches?.size==2}
             val before=model.playback.value
             val scope=checkNotNull(app.graph.session.capture())
             compose.onNode(hasText(title) and hasClickAction()).performClick()
-            val spinner=hasContentDescription("Loading preview for $title")
+            val spinner=hasContentDescription("Loading $title")
             compose.waitUntil(8000){enteredSave.count==0L&&compose.onAllNodes(spinner,useUnmergedTree=true).fetchSemanticsNodes().isNotEmpty()}
             compose.onNode(spinner,useUnmergedTree=true).assertIsDisplayed().assertHasNoClickAction()
             compose.onNodeWithText("Source details").assertDoesNotExist()
@@ -120,7 +120,7 @@ class DiscoveryJourneyTest {
             }
         }
         fun assertBadge(title:String,provider:String,wire:String) {
-            val mark=hasContentDescription("Source: $provider")
+            val mark=hasContentDescription(provider)
             compose.onNode(mark and hasAnyAncestor(hasTestTag("media-artwork")),useUnmergedTree=true)
                 .assertIsDisplayed().assertHasNoClickAction()
             compose.onNode(hasText(title) and mark and hasClickAction()).assertIsDisplayed()
@@ -132,7 +132,7 @@ class DiscoveryJourneyTest {
         try {
             compose.signInThroughSettings("provider-badge@example.test","fixture-only-password"){app.graph.session.capture()!=null}
             compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
-            val editor=compose.onNodeWithContentDescription("Music search query")
+            val editor=compose.onNodeWithContentDescription("Search music")
             editor.performTextInput(query)
             editor.performImeAction()
             compose.waitUntil(8000){compose.onAllNodesWithText("Cloud song").fetchSemanticsNodes().isNotEmpty()}
@@ -183,13 +183,13 @@ class DiscoveryJourneyTest {
         try {
             compose.signInThroughSettings("auto-discover@example.test","fixture-only-password"){app.graph.session.capture()!=null}
             compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
-            val editor=compose.onNodeWithContentDescription("Music search query")
+            val editor=compose.onNodeWithContentDescription("Search music")
             editor.performTextInput(query)
             val loading=compose.onNodeWithContentDescription("Loading search results")
             compose.waitUntil(8000){searches.get()==2&&compose.onAllNodesWithContentDescription("Loading search results").fetchSemanticsNodes().isNotEmpty()}
             loading.assertIsDisplayed().assertHasNoClickAction()
             compose.onNodeWithText("Searching").assertDoesNotExist()
-            compose.onNodeWithContentDescription("Search music",useUnmergedTree=true).assertDoesNotExist()
+            compose.onNode(hasContentDescription("Search music") and !hasSetTextAction(),useUnmergedTree=true).assertDoesNotExist()
             editor.performImeAction()
             assertEquals(2,searches.get())
             capture("loading")
@@ -240,7 +240,7 @@ class DiscoveryJourneyTest {
         try {
             compose.signInThroughSettings("cover@example.test","fixture-only-password"){app.graph.session.capture()!=null}
             compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
-            val editor=compose.onNodeWithContentDescription("Music search query")
+            val editor=compose.onNodeWithContentDescription("Search music")
             editor.performTextInput(query);editor.performImeAction()
             compose.waitUntil(8000){compose.onAllNodesWithText("Covered song").fetchSemanticsNodes().isNotEmpty()}
             val model=compose.runOnIdle {ViewModelProvider(compose.activity)[ProductViewModel::class.java]}
@@ -309,14 +309,14 @@ class DiscoveryJourneyTest {
         try {
             compose.signInThroughSettings("held-discover@example.test","fixture-only-password"){app.graph.session.capture()!=null}
             compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
-            val editor=compose.onNodeWithContentDescription("Music search query")
+            val editor=compose.onNodeWithContentDescription("Search music")
             editor.performTextInput(query)
             editor.performImeAction()
             compose.waitUntil(8000){entered.count==0L&&compose.onAllNodesWithText("First source fixture").fetchSemanticsNodes().isNotEmpty()}
             compose.onNodeWithContentDescription("Loading search results").assertDoesNotExist()
             compose.onNodeWithText("Late source fixture").assertDoesNotExist()
             compose.onNodeWithText("First source fixture").assertIsDisplayed().performClick()
-            val spinner=hasContentDescription("Loading preview for First source fixture")
+            val spinner=hasContentDescription("Loading First source fixture")
             compose.waitUntil(8000){first.prefixSent.count==0L&&compose.onAllNodes(spinner,useUnmergedTree=true).fetchSemanticsNodes().isNotEmpty()}
             compose.onNodeWithContentDescription("Add to Library: First source fixture").performClick()
             val plan=app.graph.imports.state.value.sourcePlan!!
@@ -380,7 +380,7 @@ class DiscoveryJourneyTest {
         try {
             compose.signInThroughSettings("slow-source@example.test","fixture-only-password"){app.graph.session.capture()!=null}
             compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
-            val editor=compose.onNodeWithContentDescription("Music search query")
+            val editor=compose.onNodeWithContentDescription("Search music")
             editor.performTextInput(query)
             editor.performImeAction()
             compose.waitUntil(8000){compose.onAllNodesWithContentDescription("Loading search results").fetchSemanticsNodes().isNotEmpty()}
@@ -423,11 +423,11 @@ class DiscoveryJourneyTest {
             val queue=model.playback.value.queue;val selected=model.playback.value.selectedOccurrence
             assertTrue(queue.isNotEmpty())
             compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
-            compose.onNodeWithContentDescription("Music search query").performTextInput("Source fixture")
+            compose.onNodeWithContentDescription("Search music").performTextInput("Source fixture")
             assertEquals(0,fixture.decisions.get())
             compose.waitUntil(10000){compose.onAllNodesWithText("Found source fixture").fetchSemanticsNodes().isNotEmpty()}
             compose.onNodeWithText("Found source fixture").performScrollTo().performClick()
-            val loading=hasContentDescription("Loading preview for Found source fixture")
+            val loading=hasContentDescription("Loading Found source fixture")
             compose.waitUntil(10000){fixture.previews.get()==1&&compose.onAllNodes(loading,useUnmergedTree=true).fetchSemanticsNodes().isNotEmpty()}
             compose.onNode(loading,useUnmergedTree=true).assertIsDisplayed().assertHasNoClickAction()
             compose.onNodeWithContentDescription("Play preview for Found source fixture",useUnmergedTree=true).assertDoesNotExist()
@@ -497,7 +497,7 @@ class DiscoveryJourneyTest {
             compose.waitUntil(10000){model.playback.value.let {it.isPlaying&&it.positionMs>0}}
             val playing=model.playback.value
             compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
-            compose.onNodeWithContentDescription("Music search query").performTextInput(query)
+            compose.onNodeWithContentDescription("Search music").performTextInput(query)
             compose.waitUntil(10000){app.graph.discovery.state.value.results?.query==query}
             // SoundCloud's empty page can arrive first, so wait for the rows themselves.
             compose.waitUntil(10000){app.graph.discovery.state.value.results?.rows?.size==2}
@@ -506,7 +506,7 @@ class DiscoveryJourneyTest {
                 compose.onNodeWithTag("discover-list").performScrollToNode(hasText("Preview $name"))
                 compose.onNodeWithText("Preview $name").performClick()
             }
-            fun loading(name:String)=compose.onNodeWithContentDescription("Loading preview for Preview $name",useUnmergedTree=true)
+            fun loading(name:String)=compose.onNodeWithContentDescription("Loading Preview $name",useUnmergedTree=true)
             tap("alpha")
             compose.waitUntil(10000){first.prefixSent.count==0L && model.playback.value.positionMs>playing.positionMs}
             loading("alpha").assertIsDisplayed()

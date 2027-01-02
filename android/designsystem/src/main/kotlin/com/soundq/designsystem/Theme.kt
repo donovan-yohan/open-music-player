@@ -65,6 +65,8 @@ object SoundQTypography {
     private val technical = FontFamily(Font(R.font.plex_regular))
     val body = TextStyle(fontFamily = display, fontSize = T.SEMANTIC_FONT_SIZE_BODY, lineHeight = T.SEMANTIC_FONT_SIZE_BODY * T.SEMANTIC_LINE_HEIGHT_BODY)
     val heading = body.copy(fontSize = T.SEMANTIC_FONT_SIZE_H1, lineHeight = T.SEMANTIC_FONT_SIZE_H1 * T.SEMANTIC_LINE_HEIGHT_HEADING, letterSpacing = T.SEMANTIC_LETTER_SPACING_HEADING, fontWeight = T.SEMANTIC_FONT_WEIGHT_SEMIBOLD)
+    /** One release or song named at the top of its own page. */
+    val pageTitle = body.copy(fontSize = T.SEMANTIC_FONT_SIZE_H2, lineHeight = T.SEMANTIC_FONT_SIZE_H2 * T.SEMANTIC_LINE_HEIGHT_SUBHEADING, fontWeight = T.SEMANTIC_FONT_WEIGHT_SEMIBOLD)
     val title = body.copy(fontSize = T.SEMANTIC_FONT_SIZE_TITLE, lineHeight = T.SEMANTIC_FONT_SIZE_TITLE * T.SEMANTIC_LINE_HEIGHT_TITLE, fontWeight = T.SEMANTIC_FONT_WEIGHT_SEMIBOLD)
     val caption = body.copy(fontSize = T.SEMANTIC_FONT_SIZE_ARTIST, lineHeight = T.SEMANTIC_FONT_SIZE_ARTIST * T.SEMANTIC_LINE_HEIGHT_BODY)
     /** Names a group of rows. Deliberately quieter than any row title, so it never reads as an item. */

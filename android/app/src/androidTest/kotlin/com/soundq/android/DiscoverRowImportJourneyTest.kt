@@ -62,7 +62,7 @@ class DiscoverRowImportJourneyTest {
         try {
             compose.signInThroughSettings("row-import@example.test","fixture-only-password"){app.graph.session.capture()!=null}
             compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
-            val editor=compose.onNodeWithContentDescription("Music search query")
+            val editor=compose.onNodeWithContentDescription("Search music")
             editor.performTextInput(query);editor.performImeAction()
             compose.waitUntil(10000){compose.onAllNodesWithText("Row bravo").fetchSemanticsNodes().isNotEmpty()}
             add("alpha")
@@ -73,7 +73,7 @@ class DiscoverRowImportJourneyTest {
             compose.waitUntil(10000){shown("Adding to Library: Row bravo")}
             assertEquals(listOf("alpha","bravo"),chosen.toList())
             finished.set(true)
-            try {compose.waitUntil(20000){shown("Added to Library: Row alpha")}}
+            try {compose.waitUntil(20000){shown("In Library: Row alpha")}}
             catch(failure:ComposeTimeoutException) {
                 captureListeningStage("row-import-stuck")
                 throw AssertionError("rows=${app.graph.imports.rows.value} jobs=${app.graph.imports.jobs.value} batch=${app.graph.imports.progress.value} " +

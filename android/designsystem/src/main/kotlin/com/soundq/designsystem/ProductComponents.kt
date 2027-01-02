@@ -82,7 +82,9 @@ enum class FeedbackKind {Loading,Empty,Error,Notice}
 @Composable fun SoundQSearchStrip(value:TextFieldValue,onValueChange:(TextFieldValue)->Unit,placeholder:String,
     queryLabel:String,searchLabel:String,clearLabel:String,onSubmit:(()->Unit)?,onClear:()->Unit,
     modifier:Modifier=Modifier,editorModifier:Modifier=Modifier,enabled:Boolean=true,submitEnabled:Boolean=enabled,
-    clearEnabled:Boolean=enabled&&value.text.isNotEmpty(),compact:Boolean=false,trailing:(@Composable RowScope.()->Unit)?=null) {
+    clearEnabled:Boolean=enabled&&value.text.isNotEmpty(),compact:Boolean=false,
+    /** Off where an empty field should offer nothing to clear. */
+    clearWhenEmpty:Boolean=true,trailing:(@Composable RowScope.()->Unit)?=null) {
     val colors=SoundQ.colors
     val minimumHeight = if (compact) 48.dp else 64.dp
     Column(modifier.fillMaxWidth()) {
@@ -100,7 +102,7 @@ enum class FeedbackKind {Loading,Empty,Error,Notice}
                     if(value.text.isEmpty())Text(placeholder,Modifier.clearAndSetSemantics {testTag="search-placeholder:$queryLabel"},style=SoundQ.typography.body,color=colors.muted)
                     editor()
                 }})
-            SoundQIconButton(SoundQIcon.Close,clearLabel,onClear,Modifier.heightIn(min=minimumHeight),enabled=clearEnabled,outlined=false)
+            if(clearWhenEmpty||value.text.isNotEmpty())SoundQIconButton(SoundQIcon.Close,clearLabel,onClear,Modifier.heightIn(min=minimumHeight),enabled=clearEnabled,outlined=false)
             trailing?.invoke(this)
         }
         SoundQDivider()
@@ -113,7 +115,9 @@ enum class SoundQTabsTreatment { Existing, MainPageCells }
     SoundQTabs(labels,selected,Modifier,SoundQTabsTreatment.Existing,onSelect=onSelect)
 
 @Composable fun SoundQTabs(labels:List<String>,selected:Int,modifier:Modifier,treatment:SoundQTabsTreatment,
-    bottomRule:Boolean=true,onSelect:(Int)->Unit) {
+    bottomRule:Boolean=true,
+    /** Spoken names of the tabs that carry an alert mark, by index. */
+    alerts:Map<Int,String> = emptyMap(),onSelect:(Int)->Unit) {
     if(treatment==SoundQTabsTreatment.Existing) {
         Row(modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup()) {
             labels.forEachIndexed {index,label ->
@@ -138,8 +142,14 @@ enum class SoundQTabsTreatment { Existing, MainPageCells }
                         .cellRule(start=index>0)
                         .soundQCellFocus(focused)
                         .selectable(active,interactionSource=interactions,indication=LocalIndication.current,role=Role.Tab,onClick={onSelect(index)})
+                        .then(alerts[index]?.let {name->Modifier.semantics {contentDescription=name}} ?: Modifier)
                         .padding(horizontal=SoundQ.spacing.gutter,vertical=SoundQ.spacing.small),contentAlignment=Alignment.Center) {
-                        Text(label,style=SoundQ.typography.caption,color=if(active)SoundQ.colors.text else SoundQ.colors.muted,maxLines=1,softWrap=false)
+                        val ink=if(active)SoundQ.colors.text else SoundQ.colors.muted
+                        @Composable fun Label()=Text(label,style=SoundQ.typography.caption,color=ink,maxLines=1,softWrap=false)
+                        if(index in alerts)Row(Modifier,horizontalArrangement=Arrangement.spacedBy(6.dp),verticalAlignment=Alignment.CenterVertically) {
+                            Label()
+                            SoundQIcon(SoundQIcon.Alert,null,Modifier.size(16.dp),tint=ink)
+                        } else Label()
                     }
                 }
             }
@@ -246,35 +256,41 @@ val LocalMediaRowCompactMetadata=staticCompositionLocalOf {false}
 
 /** The import this row started. Idle and Failed offer Add; Unknown offers the caller's check. */
 enum class SoundQRowImport(val label:String?) {
-    Idle(null),Active("Adding to Library"),Complete("Added to Library"),Failed("Import failed"),Unknown("Import status unknown")
+    Idle(null),Active("Adding to Library"),Complete("In Library"),Failed("Couldn’t add"),Unknown("Import status unknown")
 }
+/** Add, then one more cell: the song's menu, or the upload itself when [onOpen] is given. A tap on the row plays. */
 class SoundQMediaPreviewActions(val pending:Boolean,val addEnabled:Boolean,val importing:SoundQRowImport=SoundQRowImport.Idle,
-    val onCheckImport:()->Unit={},val onAdd:()->Unit)
+    val onCheckImport:()->Unit={},
+    /** The title with whatever separates it from another row of the same name, such as its version. */
+    val spoken:String?=null,val onOpen:(()->Unit)?=null,val openLabel:String="",val onAdd:()->Unit)
 
 /** compactSupporting retains dense facts; supportingMaxLines > 1 opts into natural-height event facts. */
-@Composable fun SoundQMediaRow(title:String,subtitle:String,current:Boolean,onActivate:()->Unit,onMore:(()->Unit)?,modifier:Modifier=Modifier,artwork:(@Composable ()->Unit)?=null,supporting:String?=null,metadata:(@Composable ()->Unit)?=null,enabled:Boolean=true,compactSupporting:String?=supporting,supportingMaxLines:Int=1,preview:SoundQMediaPreviewActions?=null,activateLabel:String?=null) {
+@Composable fun SoundQMediaRow(title:String,subtitle:String,current:Boolean,onActivate:()->Unit,onMore:(()->Unit)?,modifier:Modifier=Modifier,artwork:(@Composable ()->Unit)?=null,supporting:String?=null,metadata:(@Composable ()->Unit)?=null,enabled:Boolean=true,compactSupporting:String?=supporting,supportingMaxLines:Int=1,preview:SoundQMediaPreviewActions?=null,activateLabel:String?=null,
+    /** Keeps three separate lines at any text size. The row and its cover grow with the text. */
+    stacked:Boolean=false,description:String?=null,opens:Boolean=false) {
     require(supportingMaxLines>0)
     val colors=SoundQ.colors
     val multiline=supportingMaxLines>1
-    val enlarged=LocalDensity.current.fontScale>=1.3f
+    val largeText=LocalDensity.current.fontScale>=1.3f
+    val enlarged=largeText&&!stacked
     // Normal geometry stays fixed; enlarged text reserves title, artist/duration, then analysis.
-    val rowHeight=if(enlarged&&metadata!=null)106.dp else SoundQ.sizes.mediaRow
+    val rowHeight=if(enlarged&&metadata!=null)106.dp else if(stacked&&largeText)mediaRowStackedHeight() else SoundQ.sizes.mediaRow
     val compactFact=compactSupporting?.takeIf {it.isNotBlank()} ?: supporting
     val density=LocalDensity.current
     val titleStyle=if(enlarged&&!multiline)SoundQ.typography.title.copy(lineHeight=with(density){38.dp.toSp()}) else SoundQ.typography.title
     val artistStyle=if(enlarged&&!multiline)SoundQ.typography.caption.copy(lineHeight=with(density){34.dp.toSp()}) else SoundQ.typography.caption
     val identity=listOf(LocalMediaMarqueeIdentity.current,title,subtitle)
-    Box(modifier.fillMaxWidth().then(if(multiline)Modifier.heightIn(min=SoundQ.sizes.mediaRow)else Modifier.height(rowHeight))
+    Box(modifier.fillMaxWidth().then(if(multiline)Modifier.heightIn(min=rowHeight)else Modifier.height(rowHeight))
         .background(mediaRowBackground(current))
         .mediaRowBottomRule()
         .semantics(mergeDescendants=true) {
             selected=current;if(current)stateDescription="Current track"
             // A metadata content description must not eclipse the song's accessible identity.
-            contentDescription=listOfNotNull(title,subtitle,supporting ?: compactFact).joinToString(", ")
+            contentDescription=description ?: listOfNotNull(title,subtitle,supporting ?: compactFact).joinToString(", ")
         }
-        .clickable(enabled=enabled&&preview?.pending!=true,role=Role.Button,onClickLabel=if(preview!=null)"Play preview" else activateLabel,onClick=onActivate)) {
-        Row(if(multiline)Modifier.fillMaxWidth().height(IntrinsicSize.Min).heightIn(min=SoundQ.sizes.mediaRow)else Modifier.fillMaxSize(),verticalAlignment=Alignment.CenterVertically) {
-            SoundQArtworkSlot(Modifier.testTag("media-artwork"),size=if(multiline)SoundQ.sizes.mediaRow else rowHeight,artwork=artwork)
+        .clickable(enabled=enabled&&preview?.pending!=true,role=Role.Button,onClickLabel=activateLabel ?: if(preview!=null)"Play preview" else null,onClick=onActivate)) {
+        Row(if(multiline)Modifier.fillMaxWidth().height(IntrinsicSize.Min).heightIn(min=rowHeight)else Modifier.fillMaxSize(),verticalAlignment=Alignment.CenterVertically) {
+            SoundQArtworkSlot(Modifier.testTag("media-artwork"),size=rowHeight,artwork=artwork)
             Column(Modifier.weight(1f).then(if(multiline)Modifier else Modifier.fillMaxHeight()).padding(horizontal=if(enlarged&&metadata!=null&&!multiline)4.dp else 8.dp),verticalArrangement=Arrangement.Center) {
                 SoundQMediaIdentityText(title,current,identity,modifier=(if(multiline)Modifier.fillMaxWidth() else if(enlarged)Modifier.height(38.dp) else Modifier).testTag("media-title"),
                     style=titleStyle,color=if(current)colors.primary else colors.text)
@@ -310,16 +326,31 @@ class SoundQMediaPreviewActions(val pending:Boolean,val addEnabled:Boolean,val i
                     }
                 }
             }
-            if(preview!=null) {
-                if(preview.pending)Box(Modifier.width(48.dp).fillMaxHeight(),contentAlignment=Alignment.Center) {
-                    CircularProgressIndicator(Modifier.size(20.dp).semantics {
-                        contentDescription="Loading preview for $title"
-                        liveRegion=LiveRegionMode.Polite
-                    },color=colors.primary,strokeWidth=2.dp)
-                } else CellIcon(SoundQIcon.Play,"Play preview for $title",onActivate,Modifier.width(48.dp).fillMaxHeight(),enabled=enabled)
-                SoundQRowImportCell(title,preview,Modifier.width(48.dp).fillMaxHeight())
-            } else if(onMore!=null)CellIcon(SoundQIcon.More,"More for $title",onMore,Modifier.width(48.dp).fillMaxHeight())
+            val cell=Modifier.width(48.dp).fillMaxHeight()
+            if(preview!=null)SoundQMediaRowActions(title,preview,onMore,enabled,cell)
+            else if(onMore!=null)CellIcon(SoundQIcon.More,"More for $title",onMore,cell)
+            else if(opens)Box(cell,contentAlignment=Alignment.Center) {SoundQIcon(SoundQIcon.Arrow,null,mirrored(),tint=colors.text)}
         }
+    }
+}
+/** Room for a title and two caption lines at the current text size, as tall as the cover beside them. */
+@Composable fun mediaRowStackedHeight():Dp {
+    val text=with(LocalDensity.current) {SoundQ.typography.title.lineHeight.toDp()+SoundQ.typography.caption.lineHeight.toDp()*2}
+    return (text+14.dp).coerceAtLeast(SoundQ.sizes.mediaRow)
+}
+/** The two cells a song or upload ends with, on covers and on numbered tracks alike. */
+@Composable fun SoundQMediaRowActions(title:String,actions:SoundQMediaPreviewActions,onMore:(()->Unit)?,enabled:Boolean=true,modifier:Modifier=Modifier) {
+    val open=actions.onOpen
+    SoundQRowImportCell(title,actions,modifier)
+    if(actions.pending)Box(modifier.sizeIn(minWidth=SoundQ.sizes.target,minHeight=SoundQ.sizes.target),contentAlignment=Alignment.Center) {
+        CircularProgressIndicator(Modifier.size(20.dp).semantics {
+            contentDescription="Loading $title"
+            liveRegion=LiveRegionMode.Polite
+        },color=SoundQ.colors.primary,strokeWidth=2.dp)
+    } else if(onMore!=null)CellIcon(SoundQIcon.More,"More for ${actions.spoken ?: title}",onMore,modifier,enabled=enabled)
+    else if(open!=null)Box(modifier.sizeIn(minWidth=SoundQ.sizes.target,minHeight=SoundQ.sizes.target)
+        .semantics {contentDescription=actions.openLabel}.clickable(enabled=enabled,role=Role.Button,onClick=open),contentAlignment=Alignment.Center) {
+        SoundQIcon(SoundQPlayerIcon.Open,null,tint=if(enabled)SoundQ.colors.text else SoundQ.colors.disabled)
     }
 }
 /** Shared in compact and full surfaces; no media/service types in visual module. */
@@ -458,8 +489,8 @@ class CompactPlayerSwipe(val owner:Any,val canNext:Boolean,val canPrevious:Boole
 @Composable fun SoundQRowImportCell(title:String,actions:SoundQMediaPreviewActions,modifier:Modifier=Modifier) {
     val cell=modifier.sizeIn(minWidth=SoundQ.sizes.target,minHeight=SoundQ.sizes.target)
     when(actions.importing) {
-        SoundQRowImport.Idle->CellIcon(SoundQIcon.Plus,"Add to Library: $title",actions.onAdd,cell,enabled=actions.addEnabled)
-        SoundQRowImport.Failed->CellIcon(SoundQIcon.Retry,"Try adding again: $title",actions.onAdd,cell,enabled=actions.addEnabled)
+        // After a failure Add is its own retry; the row says what happened.
+        SoundQRowImport.Idle,SoundQRowImport.Failed->CellIcon(SoundQIcon.Plus,"Add to Library: ${actions.spoken ?: title}",actions.onAdd,cell,enabled=actions.addEnabled)
         SoundQRowImport.Unknown->CellIcon(SoundQIcon.Info,"Check import: $title",actions.onCheckImport,cell)
         SoundQRowImport.Active->Box(cell,contentAlignment=Alignment.Center) {
             CircularProgressIndicator(Modifier.size(20.dp).semantics {
@@ -468,7 +499,7 @@ class CompactPlayerSwipe(val owner:Any,val canNext:Boolean,val canPrevious:Boole
             },color=SoundQ.colors.primary,strokeWidth=2.dp)
         }
         SoundQRowImport.Complete->Box(cell.semantics {
-            contentDescription="Added to Library: $title"
+            contentDescription="In Library: $title"
             liveRegion=LiveRegionMode.Polite
         },contentAlignment=Alignment.Center) {SoundQIcon(SoundQIcon.Check,null,tint=SoundQ.colors.primary)}
     }
@@ -506,29 +537,39 @@ class CompactPlayerSwipe(val owner:Any,val canNext:Boolean,val canPrevious:Boole
 
 /** Viewport host for Queue/editor. The caller owns exactly one weighted content region. */
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable fun SoundQWorkspaceSheet(title:String,onDismiss:()->Unit,queueGesture:QueueGestureState?=null,actions:@Composable RowScope.()->Unit={},content:@Composable ColumnScope.()->Unit) {
+@Composable fun SoundQWorkspaceSheet(title:String,onDismiss:()->Unit,queueGesture:QueueGestureState?=null,
+    /** Spoken name of the whole sheet when its title alone does not say what it is for. */
+    description:String?=null,closeLabel:String="Close $title",titleStyle:androidx.compose.ui.text.TextStyle=SoundQ.typography.title,
+    /** False when the caller puts [SoundQWorkspaceTitle] inside its own list, to give large text more room. */
+    fixedTitle:Boolean=true,container:Color=SoundQ.colors.sheet,actions:@Composable RowScope.()->Unit={},content:@Composable ColumnScope.()->Unit) {
     val dismiss by rememberUpdatedState(onDismiss)
     val requestDismiss:()->Unit={if(queueGesture?.cancel()!=true)dismiss()}
     val state=rememberModalBottomSheetState(skipPartiallyExpanded=true,confirmValueChange={value->value!=SheetValue.Hidden||queueGesture?.cancel()!=true})
     val worker=rememberCoroutineScope()
     val handleDismiss:()->Unit={worker.launch {state.hide();if(!state.isVisible)dismiss()};Unit}
     ModalBottomSheet(onDismissRequest={if(!state.isVisible)dismiss()},sheetState=state,sheetGesturesEnabled=false,
-        modifier=Modifier.fillMaxHeight().onPreviewKeyEvent {
+        modifier=Modifier.fillMaxHeight().then(if(description==null)Modifier else Modifier.semantics {paneTitle=description}).onPreviewKeyEvent {
             if(queueGesture?.onKey(it)==true)true
             else if(it.key==Key.Escape&&it.type==KeyEventType.KeyUp){requestDismiss();true}else false
-        },dragHandle=null,shape=RectangleShape,containerColor=SoundQ.colors.sheet,
+        },dragHandle=null,shape=RectangleShape,containerColor=container,
         scrimColor=SoundQ.colors.scrim.copy(alpha=soundq.design.generated.SoundQComposeTokens.MOTION_SCRIM_OPACITY)) {
         Column(Modifier.fillMaxWidth().fillMaxHeight().imePadding()) {
             SoundQSheetDragHandle(title,handleDismiss)
-            Row(Modifier.fillMaxWidth().heightIn(min=56.dp),verticalAlignment=Alignment.CenterVertically) {
-                Text(title,Modifier.weight(1f).padding(horizontal=SoundQ.spacing.gutter).semantics {heading()},style=SoundQ.typography.title)
-                actions()
-                CellIcon(SoundQIcon.Close,"Close $title",requestDismiss,Modifier.heightIn(min=56.dp))
-            }
-            SoundQDivider()
+            if(fixedTitle)SoundQWorkspaceTitle(title,requestDismiss,closeLabel,titleStyle,actions)
             Column(Modifier.weight(1f).fillMaxWidth(),content=content)
         }
     }
+}
+
+/** Title, caller actions and Close on one line, ruled off from the content under it. */
+@Composable fun SoundQWorkspaceTitle(title:String,onClose:()->Unit,closeLabel:String="Close $title",style:androidx.compose.ui.text.TextStyle=SoundQ.typography.title,
+    actions:@Composable RowScope.()->Unit={}) {
+    Row(Modifier.fillMaxWidth().heightIn(min=56.dp),verticalAlignment=Alignment.CenterVertically) {
+        Text(title,Modifier.weight(1f).padding(horizontal=SoundQ.spacing.gutter).semantics {heading()},style=style)
+        actions()
+        CellIcon(SoundQIcon.Close,closeLabel,onClose,Modifier.heightIn(min=56.dp))
+    }
+    SoundQDivider()
 }
 
 @Composable fun SoundQSeek(position:Long,duration:Long,identity:String?,onSeek:(Long)->Unit) {
@@ -585,7 +626,9 @@ class CompactPlayerSwipe(val owner:Any,val canNext:Boolean,val canPrevious:Boole
 /** Actions opt into a flush list; existing editors retain their form spacing and palette. */
 enum class SoundQSheetPresentation { Form, Actions }
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable fun SoundQSheet(title:String,onDismiss:()->Unit,queueGesture:QueueGestureState?=null,dismissAdmission:()->Boolean={true},scrollState:ScrollState=rememberScrollState(),onEscape:(()->Unit)?=null,presentation:SoundQSheetPresentation=SoundQSheetPresentation.Form,content:@Composable ColumnScope.()->Unit) {
+@Composable fun SoundQSheet(title:String,onDismiss:()->Unit,queueGesture:QueueGestureState?=null,dismissAdmission:()->Boolean={true},scrollState:ScrollState=rememberScrollState(),onEscape:(()->Unit)?=null,presentation:SoundQSheetPresentation=SoundQSheetPresentation.Form,
+    /** Replaces the title line, for a sheet about one song. It receives the sheet's own close action. */
+    header:(@Composable (()->Unit)->Unit)?=null,content:@Composable ColumnScope.()->Unit) {
     val admit by rememberUpdatedState(dismissAdmission)
     val dismiss by rememberUpdatedState(onDismiss)
     val requestDismiss:()->Unit={if(queueGesture?.cancel()!=true&&admit())dismiss()}
@@ -602,7 +645,8 @@ enum class SoundQSheetPresentation { Form, Actions }
         SoundQSheetDragHandle(title,handleDismiss)
         val actions=presentation==SoundQSheetPresentation.Actions
         Column(Modifier.fillMaxWidth().imePadding().verticalScroll(scrollState).padding(if(actions)0.dp else SoundQ.spacing.gutter),verticalArrangement=Arrangement.spacedBy(if(actions)0.dp else SoundQ.spacing.medium)) {
-            Row(Modifier.padding(if(actions)SoundQ.spacing.gutter else 0.dp),verticalAlignment=Alignment.CenterVertically) {Text(title,Modifier.weight(1f).semantics {heading()},style=SoundQ.typography.heading);SoundQIconButton(SoundQIcon.Close,"Close $title",requestDismiss)}
+            if(header!=null)header(requestDismiss)
+            else Row(Modifier.padding(if(actions)SoundQ.spacing.gutter else 0.dp),verticalAlignment=Alignment.CenterVertically) {Text(title,Modifier.weight(1f).semantics {heading()},style=SoundQ.typography.heading);SoundQIconButton(SoundQIcon.Close,"Close $title",requestDismiss)}
             content()
         }
     }

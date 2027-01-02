@@ -50,3 +50,7 @@ internal fun singletonSongBody(body: String, provider: String): String {
 internal fun HttpsFixture.takeSongRequests(): List<RecordedRequest> = List(2) { checkNotNull(server.takeRequest(3, SECONDS)) }.also { requests ->
     check(requests.map { it.url.queryParameter("providers") }.toSet() == setOf("youtube", "soundcloud"))
 }
+
+/** What Go's ServeMux answers for a path this server does not have. */
+internal fun goRouteMiss(): MockResponse = MockResponse.Builder().code(404).addHeader("Content-Type", "text/plain; charset=utf-8")
+    .addHeader("X-Request-ID", "router").body("404 page not found\n").build()

@@ -83,7 +83,12 @@ object UI {
 fun Column(modifier:Modifier,body:()->Unit)=UI.node(Node("column",modifier),body)
 @DslMarker annotation class LayoutScopeMarker
 @LayoutScopeMarker object RowScope
-fun Row(modifier:Modifier,verticalAlignment:Int=0,body:RowScope.()->Unit)=UI.node(Node("row",modifier)){RowScope.body()}
+object Arrangement {fun spacedBy(space:Int)=space}
+fun Modifier.then(other:Modifier)=Modifier(ops+other.ops,select,selected)
+class Semantics {var contentDescription=""}
+fun Modifier.semantics(block:Semantics.()->Unit)=add("name:"+Semantics().apply(block).contentDescription)
+fun Modifier.size(value:Int)=add("size:$value")
+fun Row(modifier:Modifier,horizontalArrangement:Int=0,verticalAlignment:Int=0,body:RowScope.()->Unit)=UI.node(Node("row",modifier)){RowScope.body()}
 @LayoutScopeMarker class Constraints {val maxWidth get()=UI.width}
 fun BoxWithConstraints(modifier:Modifier,body:Constraints.()->Unit)=UI.node(Node("constraints",modifier)){Constraints().body()}
 fun Box(modifier:Modifier,contentAlignment:Int=0,body:()->Unit={})=UI.node(Node("box",modifier,alignment=contentAlignment),body)
@@ -94,7 +99,8 @@ object LocalIndication {val current=Any()}
 fun Modifier.soundQCellFocus(focused:Boolean)=add("focus")
 fun Modifier.selectable(selected:Boolean,interactionSource:Any,indication:Any,role:Role,onClick:()->Unit)=selectable(selected,role,onClick)
 fun Text(text:String,modifier:Modifier=Modifier,style:Int,color:Int=0,maxLines:Int=Int.MAX_VALUE,softWrap:Boolean=true)=UI.node(Node("text",modifier,text))
-enum class SoundQIcon {Filter}
+enum class SoundQIcon {Filter,Alert}
+fun SoundQIcon(icon:SoundQIcon,label:String?,modifier:Modifier,tint:Int)=UI.node(Node("mark",modifier,label.orEmpty()))
 fun LibraryIconCell(icon:SoundQIcon,label:String,onClick:()->Unit,modifier:Modifier)=UI.node(Node("icon",modifier,label,click=onClick))
 fun SoundQDivider()=UI.node(Node("divider"))
 '''

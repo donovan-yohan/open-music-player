@@ -17,7 +17,9 @@ import kotlinx.coroutines.sync.withLock
 import java.time.Instant
 
 /** Owns source reads and disposable inspection capabilities, never an intake/player. */
-class DiscoveryRepository(private val session:AccountSession,private val api:SoundQApi,historyDirectory:java.io.File?=null,private val now:()->Instant={Instant.now()},private val radarAdmitted:Boolean=false,private val unifiedSearch:Boolean=false,private val indexedSearch:Boolean=false) {
+class DiscoveryRepository(private val session:AccountSession,private val api:SoundQApi,historyDirectory:java.io.File?=null,private val now:()->Instant={Instant.now()},private val radarAdmitted:Boolean=false,private val unifiedSearch:Boolean=false,private val indexedSearch:Boolean=false,private val musicSearch:Boolean=false) {
+    // Learned from Go's own 404 for this Discover visit, so an older server is asked only once.
+    private var musicMissing=false
     private val radarMutable=MutableStateFlow(RadarState(if(radarAdmitted)RadarPhase.Idle else RadarPhase.Held))
     val radar:StateFlow<RadarState> = radarMutable
     private val radarInvalidationMutable=MutableStateFlow(0L)
@@ -56,14 +58,18 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
         val restartIndex: Boolean = false,
         val catalog:Map<DiscoveryResultType,DiscoveryCatalogStatus> = emptyMap(),
         val catalogOffsets:Map<DiscoveryResultType,Int> = emptyMap(),
-        val catalogRetries:Map<DiscoveryResultType,DiscoverySearchRequest> = emptyMap()
+        val catalogRetries:Map<DiscoveryResultType,DiscoverySearchRequest> = emptyMap(),
+        val newerRequest:DiscoverySearchRequest?=null,
+        val newer:NewerMusic=NewerMusic.Idle,
+        val newerAsked:Boolean=false
     ) {
         val active get()=request!=null||catalogRetries.isNotEmpty()
-        fun cancelReads() {request?.calls?.cancel();catalogRetries.values.forEach {it.calls.cancel()}}
+        fun cancelReads() {request?.calls?.cancel();newerRequest?.calls?.cancel();catalogRetries.values.forEach {it.calls.cancel()}}
         fun hasPrimaryCatalogWork(statuses:Map<DiscoveryResultType,DiscoveryCatalogStatus> = catalog)=
             statuses.any {(type,status)->status==DiscoveryCatalogStatus.Loading&&type !in catalogRetries}
         fun afterCancellation(keepRetries:Boolean=false):SearchLane {
-            if(catalog.isEmpty())return if(phase==DiscoveryPhase.Ready)copy(request=null,pendingProviders=false) else SearchLane()
+            if(catalog.isEmpty())return if(phase!=DiscoveryPhase.Ready)SearchLane() else if(keepRetries)copy(request=null,pendingProviders=false)
+                else copy(request=null,pendingProviders=false,newerRequest=null,newer=if(newer==NewerMusic.Looking)NewerMusic.Idle else newer)
             if(!active)return this
             val retainedRetries=if(keepRetries)catalogRetries else emptyMap()
             if(results==null&&retainedRetries.isEmpty())return SearchLane()
@@ -80,13 +86,15 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
     private val history=mutableListOf<PriorSearch>()
     private val recentHistory=DiscoveryHistory(historyDirectory)
     private fun selected(state: DiscoveryState = mutable.value) = when {
+        state.musicFirst && state.draft.source != null -> SearchFamily.Link
         state.uploadsOnly -> SearchFamily.Song
         state.catalogFirst -> SearchFamily.entries.single { it.indexed == state.resultType }
         else -> state.draft.family(state.resultType, unifiedSearch)
     }
     private fun project(state:DiscoveryState=mutable.value) {
         val lane=lanes[selected(state)] ?: SearchLane()
-        val next=state.copy(phase=lane.phase,results=lane.results,error=lane.error,pendingProviders=lane.pendingProviders,catalog=lane.catalog,searchActive=lane.active)
+        val next=state.copy(phase=lane.phase,results=lane.results,error=lane.error,pendingProviders=lane.pendingProviders,catalog=lane.catalog,searchActive=lane.active,
+            newer=lane.newer,newerAsked=lane.newerAsked)
         mutable.value=if(lane.catalog.isEmpty()||state.resultType==DiscoveryResultType.Song)next else {
             val all=state.resultType==DiscoveryResultType.All
             val families=if(all)lane.catalog.values else listOfNotNull(lane.catalog[state.resultType])
@@ -114,7 +122,7 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
     @Synchronized fun open():DiscoveryView? {
         val scope=session.capture() ?: run {retire();return null}
         if(owner?.let(session::discoveryCurrent)!=true)retire()
-        owner=scope;detailsIncarnation=Any();cancelRadar();radarLanding=null;radarVisitRead=null
+        owner=scope;detailsIncarnation=Any();musicMissing=false;cancelRadar();radarLanding=null;radarVisitRead=null
         radarMutable.value=radarMutable.value.copy(visibleCount=5)
         suspendSearches()
         mutable.value=mutable.value.copy(recent=recentHistory.load(session.endpoint.identity,scope.accountId))
@@ -126,12 +134,16 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
     private fun ownsSearch(request:DiscoverySearchRequest)=
         view===request.view&&mutable.value.draft===request.draft&&lanes[request.family]?.let {lane->
             val retry=request.catalogRetry
-            (if(retry==null)lane.request else lane.catalogRetries[retry])===request
+            (if(request.live)lane.newerRequest else if(retry==null)lane.request else lane.catalogRetries[retry])===request
         }==true
     @Synchronized internal fun abandonSearch(request:DiscoverySearchRequest) {
         if(!ownsSearch(request))return
         request.calls.cancel()
         val lane=lanes.getValue(request.family)
+        if(request.live) {
+            put(request.family,lane.copy(newerRequest=null,newer=NewerMusic.Idle,newerAsked=false))
+            return
+        }
         val retry=request.catalogRetry
         if(retry!=null) {
             put(request.family,lane.copy(catalog=lane.catalog+(retry to DiscoveryCatalogStatus.Unavailable()),catalogRetries=lane.catalogRetries-retry))
@@ -148,8 +160,14 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
         if(unifiedSearch&&mutable.value.draft.text==text)return
         cancelRadar(); cancelSearches(); detailsIncarnation = Any()
         val draft = DiscoveryDraft(text)
-        mutable.value = DiscoveryState(draft = draft, resultType = if (unifiedSearch) defaultType else mutable.value.resultType,
-            canBack = history.isNotEmpty(), recent = mutable.value.recent, catalogFirst = indexedSearch && draft.source == null)
+        val prior = mutable.value
+        val music = musicSearch && !musicMissing
+        // The listener picked that tab, so new words stay in it. An empty field starts over.
+        val keepsTab = music && prior.musicFirst && text.isNotBlank()
+        mutable.value = DiscoveryState(draft = draft,
+            resultType = if (keepsTab) prior.resultType else if (unifiedSearch) defaultType else prior.resultType,
+            canBack = history.isNotEmpty(), recent = prior.recent, catalogFirst = (indexedSearch || music) && draft.source == null,
+            musicFirst = music, uploadsOnly = music && (draft.source != null || keepsTab && prior.uploadsOnly))
     }
     @Synchronized fun claimSearch(candidate:DiscoveryView,expected:DiscoveryDraft,retry:Boolean=false):DiscoverySearchRequest? {
         val state=mutable.value
@@ -159,7 +177,7 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
         if(state.phase==DiscoveryPhase.Loading||unifiedSearch&&lanes[selected()]?.let {it.active||!retry&&it.phase!=DiscoveryPhase.Idle}==true)return null
         val q=expected.text.trim()
         val historyEligible = q.toByteArray().size <= 512
-        if (q.isEmpty() || (if (state.catalogFirst) q.codePointCount(0, q.length) > 160 else !historyEligible)) {
+        if (q.isEmpty() || (if (state.catalogFirst && !state.uploadsOnly) q.codePointCount(0, q.length) > 160 else !historyEligible)) {
             mutable.value = state.copy(invalidQuery = true); return null
         }
         val recent = if (historyEligible) recentHistory.add(session.endpoint.identity, candidate.scope.accountId, q) else state.recent
@@ -197,6 +215,92 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
         put(SearchFamily.Unified,lane.copy(request=request))
         return request
     }
+    @Synchronized internal fun moreMusic(view: DiscoveryView, state: DiscoveryState): DiscoverySearchRequest? {
+        val offset = state.music?.next ?: return null
+        if (!current(view) || state !== mutable.value || state.searchActive) return null
+        val family = selected(state)
+        val lane = lanes[family] ?: return null
+        val request = DiscoverySearchRequest(view, state.draft, family, catalogOffset = offset)
+        put(family, lane.copy(request = request, error = null))
+        return request
+    }
+
+    /** One MusicBrainz question for this list. Its rows join after the last one. */
+    @Synchronized internal fun newerMusic(view: DiscoveryView, state: DiscoveryState, asked: Boolean): DiscoverySearchRequest? {
+        if (!current(view) || state !== mutable.value || state.music?.liveAvailable != true ||
+            (if (asked) state.newer !in setOf(NewerMusic.Idle, NewerMusic.Failed) else !state.asksNewer)) return null
+        val family = selected(state)
+        val lane = lanes[family] ?: return null
+        val request = DiscoverySearchRequest(view, state.draft, family, live = true)
+        put(family, lane.copy(newerRequest = request, newer = NewerMusic.Looking, newerAsked = asked))
+        return request
+    }
+
+    /** False once this server showed it has no music pages of its own. */
+    @get:Synchronized internal val musicAvailable get() = musicSearch && !musicMissing
+    @Synchronized internal fun missingMusic(view: DiscoveryView) { if (current(view)) musicMissing = true }
+
+    /** Opening this tab is what first sends the words to YouTube and SoundCloud. */
+    @Synchronized internal fun openUploads(view: DiscoveryView): DiscoverySearchRequest? {
+        val state = mutable.value
+        if (!current(view) || !state.musicFirst || state.uploadsOnly) return null
+        detailsIncarnation = Any()
+        val query = state.draft.text.trim()
+        val tooLong = query.toByteArray().size > 512
+        val next = state.copy(uploadsOnly = true, inspected = null, expired = false, invalidQuery = tooLong)
+        if (query.isNotEmpty() && !tooLong && selected(next) !in lanes) return startSearch(view, next)
+        project(next)
+        return null
+    }
+
+    @Synchronized internal fun retryUploads(view: DiscoveryView, state: DiscoveryState, provider: SourceProvider): DiscoverySearchRequest? {
+        if (!current(view) || state !== mutable.value || !state.uploadsOnly || state.searchActive ||
+            state.results?.providers?.any { it.provider.wire == provider.wire && it.status != "ok" } != true) return null
+        val family = selected(state)
+        val lane = lanes[family]?.takeIf { family == SearchFamily.Song } ?: return null
+        val request = DiscoverySearchRequest(view, state.draft, family, provider = provider)
+        put(family, lane.copy(request = request, pendingProviders = true, error = null, providerFailure = null))
+        return request
+    }
+
+    @Synchronized private fun olderServer(request: DiscoverySearchRequest): DiscoverySearchRequest? {
+        if (!ownsSearch(request) || !current(request.view) || request.family != selected() ||
+            lanes.values.any { it.results?.music != null }) return null
+        musicMissing = true
+        cancelSearches()
+        return startSearch(request.view, mutable.value.copy(musicFirst = false, catalogFirst = indexedSearch))
+    }
+
+    private suspend fun searchMusic(request: DiscoverySearchRequest, job: Job, valid: () -> Boolean) {
+        val query = request.draft.text.trim()
+        val response = searchResult { searchCall(request) {
+            api.musicReads.search(request.view.scope, query, requireNotNull(request.family.indexed), request.catalogOffset,
+                live = request.live, calls = request.calls, valid = valid)
+        } }
+        // Only a missing route leads to the older path. An outage must never turn uploads into music.
+        if (response.exceptionOrNull() is MusicRouteMissing && !request.live && valid()) {
+            olderServer(request)?.let { search(it); return }
+        }
+        settleSearch(request, job) { lane ->
+            val page = response.getOrNull()
+            val prior = lane.results?.music
+            fun show(music: MusicResults, lane: SearchLane) = lane.copy(results = DiscoveryResults(emptyList(),
+                lane.results?.identity ?: Any(), query, emptyList(), music = music))
+            when {
+                request.live && page != null && prior != null -> {
+                    val joined = prior.newer(page)
+                    show(joined, lane.copy(newerRequest = null,
+                        newer = if (joined.results.size > prior.results.size) NewerMusic.Found else NewerMusic.Nothing))
+                }
+                request.live -> lane.copy(newerRequest = null, newer = NewerMusic.Failed)
+                page == null -> lane.copy(request = null, phase = if (prior == null) DiscoveryPhase.Failed else DiscoveryPhase.Ready,
+                    error = response.exceptionOrNull()?.let(::searchFailure) ?: SafeFailure.Reason.ServiceUnavailable)
+                request.catalogOffset > 0 && prior != null -> show(prior.more(page), lane.copy(request = null))
+                else -> show(MusicResults(page), SearchLane(phase = DiscoveryPhase.Ready))
+            }
+        }
+    }
+
     @Synchronized internal fun moreIndexed(view: DiscoveryView, state: DiscoveryState): DiscoverySearchRequest? {
         val page = state.results?.indexed ?: return null
         val offset = page.next ?: return null
@@ -268,7 +372,8 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
             val query=request.draft.text.trim()
             fun emptyResults()=if(request.family==SearchFamily.Unified)DiscoveryResults.unified(query) else DiscoveryResults(emptyList(),query=query)
             when(request.family) {
-                SearchFamily.Ranked, SearchFamily.Songs, SearchFamily.Albums, SearchFamily.Artists -> searchIndex(request, job, ::valid)
+                SearchFamily.Ranked, SearchFamily.Songs, SearchFamily.Albums, SearchFamily.Artists ->
+                    if (synchronized(this) { mutable.value.musicFirst }) searchMusic(request, job, ::valid) else searchIndex(request, job, ::valid)
                 SearchFamily.Link,SearchFamily.Grouped -> {
                     val response=searchResult {
                         searchCall(request) {
@@ -294,13 +399,13 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
                             searchCall(request) {api.legacyDiscoveryCatalog(scope,query,request.calls,::valid)}
                         }.also {legacyRead=it}
                     }
-                    if(request.catalogOnly==null)for(provider in SourceProvider.entries)launch(Dispatchers.IO) {
+                    if(request.catalogOnly==null)for(provider in request.provider?.let(::listOf) ?: SourceProvider.entries)launch(Dispatchers.IO) {
                         val worker=currentCoroutineContext()[Job]!!
                         val response=searchResult {
                             searchCall(request) {api.discoverySearch(scope,query,::valid,provider=provider,calls=request.calls)}
                         }
                         settleSearch(request,worker,response) {lane->
-                            val previous=lane.results
+                            val previous=if(request.provider==null)lane.results else lane.results?.withoutFailure(provider)
                             val received=response.getOrNull()
                             val duplicateSession=received?.selection?.id?.let {id->previous?.batches?.any {it.selection?.id==id}}==true
                             val batch=if(received!=null&&!duplicateSession)received else
@@ -360,7 +465,8 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
     private inline fun <T> searchResult(load:()->T):Result<T> = try {Result.success(load())}
         catch(e:CancellationException){throw e}
         catch(e:Exception){Result.failure(e)}
-    private fun searchFailure(error:Throwable)=(error as? SafeFailure)?.reason ?: SafeFailure.Reason.Network
+    private fun searchFailure(error:Throwable)=(error as? SafeFailure)?.reason
+        ?: if(error is MusicRefused||error is MusicRouteMissing)SafeFailure.Reason.ServiceUnavailable else SafeFailure.Reason.Network
 
     private fun settleSearch(request:DiscoverySearchRequest,job:Job,response:Result<SourceResults>?=null,prepare:(SearchLane)->SearchLane) {
         val scope=request.view.scope
@@ -416,8 +522,10 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
         if(continuation.isActive)continuation.resumeWith(runCatching(load))
     }
     @Synchronized fun selectType(candidate:DiscoveryView,type:DiscoveryResultType):DiscoverySearchRequest? {
-        if(!current(candidate)||type==mutable.value.resultType||mutable.value.uploadsOnly||unifiedSearch&&mutable.value.draft.source!=null)return null
-        val next=mutable.value.copy(resultType=type,inspected=null,expired=false)
+        val state=mutable.value
+        if(!current(candidate)||type==state.resultType&&!(state.musicFirst&&state.uploadsOnly)||!state.musicFirst&&state.uploadsOnly||
+            unifiedSearch&&state.draft.source!=null)return null
+        val next=state.copy(resultType=type,uploadsOnly=false,inspected=null,expired=false)
         detailsIncarnation=Any()
         // A tab change neither re-records the query nor replaces another lane's work.
         if ((!unifiedSearch || next.catalogFirst) && lanes.isNotEmpty() && selected(next) !in lanes) return startSearch(candidate,next)
@@ -480,7 +588,7 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
         val incarnation=detailsIncarnation
         return {synchronized(this) {
             view===candidate&&(if(preview)session.previewOwnerCurrent(candidate.scope) else session.discoveryCurrent(candidate.scope))&&detailsIncarnation===incarnation&&
-                mutable.value.let {it.phase==DiscoveryPhase.Ready&&it.resultType in setOf(DiscoveryResultType.All,DiscoveryResultType.Song)&&it.results?.batches?.any {batch->batch===results}==true}&&
+                mutable.value.let {it.phase==DiscoveryPhase.Ready&&(it.uploadsOnly||it.resultType in setOf(DiscoveryResultType.All,DiscoveryResultType.Song))&&it.results?.batches?.any {batch->batch===results}==true}&&
                 results.rows.any {it===row}
         }}
     }
@@ -494,6 +602,8 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
     // The resolver canonicalizes hosts and tracking parameters, so match the row's exact link, preview key or provider ID.
     private fun sameSource(row:SourceCandidate,resolved:SourceCandidate)=resolved.source.url==row.source.url||
         resolved.source.url==row.previewSource?.url||row.sourceId.isNotBlank()&&resolved.sourceId==row.sourceId
+    /** A link session that ran out is renewed by the row's own exact address, without searching again. */
+    internal fun expired(results:SourceResults)=results.selection?.expires?.isAfter(now())==false
     /** A search session records one choice. Another row from that search needs its own exact-link session. */
     internal fun freshRowChoice(candidate:DiscoveryView,results:SourceResults,row:SourceCandidate,valid:()->Boolean):SourceChoice? {
         val exact=sourceRowGuard(candidate,results,row)
@@ -545,7 +655,8 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
             view === candidate && session.previewOwnerCurrent(candidate.scope) && detailsIncarnation === incarnation &&
                 mutable.value.draft === draft && if (draft.text.isBlank()) {
                     radarMutable.value.releases?.results?.any { it === row } == true && radarMutable.value.phase != RadarPhase.Failed
-                } else mutable.value.results?.identity === identity && mutable.value.results?.indexed?.results?.any { it === row } == true
+                } else mutable.value.results?.identity === identity &&
+                    mutable.value.results?.let { it.music?.results ?: it.indexed?.results }?.any { it === row } == true
         } }
     }
 

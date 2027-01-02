@@ -24,6 +24,9 @@ class CatalogEntry internal constructor(
     val reason: String = "", val artists: List<ArtistMbid> = emptyList(), val group: ReleaseGroupMbid? = null,
     internal val observedAt: Long = observations.incrementAndGet(),
     internal val indexRef: IndexRef? = null,
+    internal val cover: ReleaseGroupMbid? = null, internal val releaseType: ReleaseType? = null,
+    /** The server says this account can play [trackId], which may be an upload the listener chose. */
+    internal val accountCopy: Boolean = false, internal val published: Boolean = true,
 ) {
     // Public sequence numbers do not version personal Library membership or source decisions.
     private companion object { val observations = java.util.concurrent.atomic.AtomicLong() }
@@ -42,9 +45,11 @@ class CatalogEntry internal constructor(
     internal val key = "${kind.name}:$mbid"
     internal fun entity() = DiscoveryEntity(kind, mbid, title, version, artist, releaseDate, indexed = this)
     internal fun withoutPlayback() = CatalogEntry(kind, mbid, title, artist, album, version, releaseDate,
-        durationMs, reason = reason, artists = artists, group = group, observedAt = observedAt, indexRef = indexRef)
+        durationMs, reason = reason, artists = artists, group = group, observedAt = observedAt, indexRef = indexRef,
+        cover = cover, releaseType = releaseType, accountCopy = accountCopy, published = published)
     internal fun withSource(source: CatalogSource) = CatalogEntry(kind, mbid, title, artist, album, version, releaseDate,
-        durationMs, source.trackId, source.copy.sourceId, source.canSave, reason, artists, group, observedAt, indexRef).also {
+        durationMs, source.trackId, source.copy.sourceId, source.canSave, reason, artists, group, observedAt, indexRef,
+        cover, releaseType, published = published).also {
         require(source.copy.recording == recording && source.link == null)
     }
 }
@@ -188,4 +193,7 @@ internal class MusicCatalog(private val api: SoundQApi) {
 
     fun owned(scope: AccountScope, id: TrackId, recording: RecordingMbid, valid: () -> Boolean): Track? =
         api.trackDetailsSnapshot(scope, id, valid)?.takeIf { it.verified && it.recording?.value == recording.value }?.track
+
+    /** An upload this listener chose is theirs to play without being proof of the recording for anyone else. */
+    fun accountCopy(scope: AccountScope, id: TrackId, valid: () -> Boolean): Track? = api.trackDetailsSnapshot(scope, id, valid)?.track
 }
