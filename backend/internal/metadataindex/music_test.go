@@ -1,0 +1,153 @@
+package metadataindex_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/openmusicplayer/backend/internal/catalog"
+)
+
+func id(kind string, n int) string {
+	return fmt.Sprintf("%s0000000-0000-4000-8000-%012d", map[string]string{"artist": "a", "album": "b", "song": "c"}[kind], n)
+}
+
+func row(kind string, n int, title, by string, weight int, credits ...string) catalog.Record {
+	return catalog.Record{Identity: catalog.Identity{Kind: kind, MBID: id(kind, n), Title: title, Artist: by, ArtistMBIDs: credits}, Weight: weight}
+}
+
+func musicRows() []catalog.Record {
+	lanterns, namesake := id("artist", 1), id("artist", 2)
+	return []catalog.Record{
+		row("artist", 1, "The Lanterns", "", 30), row("artist", 2, "The Lanterns", "", 1), row("artist", 3, "Low Tide", "", 4),
+		row("album", 1, "Harbour Road", "The Lanterns", 40, lanterns), row("album", 2, "Harbour Rose", "Somebody", 2, id("artist", 9)),
+		row("song", 1, "Low Tide", "The Lanterns", 80, lanterns), row("song", 2, "Undertow", "The Lanterns & Guest", 50, id("artist", 8), lanterns),
+		row("song", 3, "Low Tide", "The Lanterns", 5, namesake), row("song", 4, "Harbour Road", "The Lanterns", 9, lanterns),
+		row("song", 5, "!!!", "Marks", 3, id("artist", 7)),
+		row("song", 6, "Why no Lantersn here", "Somebody", 1, id("artist", 9)),
+	}
+}
+
+func TestMusicAcrossKinds(t *testing.T) {
+	_, idx := snapshot(t, musicRows())
+	for _, tc := range []struct {
+		kind, text, match string
+		first             []string
+	}{
+		{"all", "low tide", "strong", []string{id("song", 1)}},
+		{"", "The Lanterns", "strong", []string{id("artist", 1), id("song", 1), id("album", 1)}},
+		{"song", "the lanterns", "strong", []string{id("song", 1), id("song", 4)}},
+		{"album", "lanterns", "strong", []string{id("album", 1)}},
+		{"artist", "lanterns", "strong", []string{id("artist", 1), id("artist", 2)}},
+		{"all", "harbour road lanterns", "strong", []string{id("album", 1), id("song", 4)}},
+		{"all", "harbour ro", "strong", []string{id("album", 1)}},     // the start of a title
+		{"all", "lanterns und", "strong", []string{id("song", 2)}},    // a credit and the start of a title
+		{"all", "lant", "strong", []string{id("artist", 1)}},          // inside a name
+		{"song", "the lant", "strong", []string{id("song", 1)}},       // songs of a half-typed name
+		{"all", "lanetrns", "weak", []string{id("artist", 1)}},        // one slip
+		{"all", "lantersn", "weak", []string{id("artist", 1)}},        // also when one odd title has the slip
+		{"song", "harbour raod", "weak", []string{id("song", 4)}},     // in a title
+		{"all", "tide lanterns low", "weak", []string{id("song", 1)}}, // scattered words
+		{"all", "!!!", "strong", []string{id("song", 5)}},             // no words at all
+		{"all", `low" OR "swundertow`, "none", nil},                   // data, not syntax
+		{"all", "lanterns official video", "none", nil},               // an upload's title
+		{"all", strings.Repeat("o ", 80)[:159], "none", nil},          // 160 characters is a valid search
+		{"all", strings.Repeat("\U0001f3b5", 160), "none", nil},       // at any width
+	} {
+		found, err := idx.Music(t.Context(), catalog.Search{Kind: tc.kind, Text: tc.text, Limit: 20})
+		var got []string
+		for _, r := range found.Rows {
+			got = append(got, r.MBID)
+			if tc.kind != "" && tc.kind != "all" && r.Kind != tc.kind {
+				t.Errorf("%s %q returned a %s", tc.kind, tc.text, r.Kind)
+			}
+		}
+		if err != nil || found.Match != tc.match || len(got) < len(tc.first) || !slices.Equal(got[:len(tc.first)], tc.first) || (tc.match == "none") != (len(got) == 0) {
+			t.Errorf("%s %.40q: %s %v, %v; want %s %v", tc.kind, tc.text, found.Match, got, err, tc.match, tc.first)
+		}
+	}
+	for _, bad := range []catalog.Search{
+		{Limit: 20}, {Text: "a", Limit: 51}, {Text: "a", Limit: 1, Offset: 201}, {Text: strings.Repeat("a", 161), Limit: 1}, {Text: "a\x00b", Limit: 1},
+		{Text: "a", Limit: 1, Kind: "upload"}, {Text: "a", Limit: 1, ArtistMBID: id("artist", 1)}, {Limit: 1, Kind: "artist", ArtistMBID: id("artist", 1)},
+		{Limit: 1, Kind: "song", ArtistMBID: "The Lanterns"}, {Limit: 1, AlbumMBID: id("album", 1)},
+	} {
+		if _, err := idx.Music(t.Context(), bad); !errors.Is(err, catalog.ErrInvalid) {
+			t.Errorf("accepted %+v: %v", bad, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := idx.Music(ctx, catalog.Search{Text: "low tide", Limit: 1}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost cancellation: %v", err)
+	}
+}
+
+// One artist's work is found by the credited ID, whatever the name says.
+func TestMusicByArtist(t *testing.T) {
+	_, idx := snapshot(t, musicRows())
+	lanterns := id("artist", 1)
+	for _, tc := range []struct {
+		kind, artist, text string
+		want               []string
+	}{
+		{"song", lanterns, "", []string{id("song", 1), id("song", 2), id("song", 4)}},
+		{"album", lanterns, "", []string{id("album", 1)}},
+		{"song", id("artist", 2), "", []string{id("song", 3)}},
+		{"song", lanterns, "low", []string{id("song", 1)}},
+		{"song", lanterns, "harbour ro", []string{id("song", 4)}},
+		{"song", lanterns, "lanterns", nil}, // a credit is not a title
+		{"song", id("artist", 6), "", nil},
+	} {
+		found, err := idx.Music(t.Context(), catalog.Search{Kind: tc.kind, ArtistMBID: tc.artist, Text: tc.text, Limit: 20})
+		var got []string
+		for _, r := range found.Rows {
+			got = append(got, r.MBID)
+		}
+		if err != nil || !slices.Equal(got, tc.want) || found.More || (found.Match == "none") != (len(tc.want) == 0) {
+			t.Errorf("%s by %s %q: %v %s, %v; want %v", tc.kind, tc.artist[:1], tc.text, got, found.Match, err, tc.want)
+		}
+	}
+}
+
+// A page is a cut from one list, so any page size walks the same rows once.
+func TestMusicPagesNeverRepeatOrReorder(t *testing.T) {
+	artist := id("artist", 1)
+	data := []catalog.Record{row("artist", 1, "Echo", "", 20)}
+	for i := range 400 {
+		kind := []string{"song", "album", "song"}[i%3]
+		// Equal weights and repeated names leave the order to the tie-breaks.
+		data = append(data, row(kind, i+10, []string{"Echo", "Echo Park", "Other"}[i%3], "Echo", i%4, artist))
+	}
+	_, idx := snapshot(t, data)
+	for _, s := range []catalog.Search{{Text: "echo"}, {Text: "echo", Kind: "song"}, {Text: "ech"}, {Kind: "song", ArtistMBID: artist}, {Kind: "song", ArtistMBID: artist, Text: "echo"}} {
+		var whole []string
+		for _, size := range []int{50, 7} {
+			var got []string
+			for s.Offset, s.Limit = 0, size; ; s.Offset += size {
+				found, err := idx.Music(t.Context(), s)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, r := range found.Rows {
+					got = append(got, r.Kind+r.MBID)
+				}
+				if !found.More {
+					break
+				}
+			}
+			unique := slices.Clone(got)
+			slices.Sort(unique)
+			if len(slices.Compact(unique)) != len(got) || len(got) < 60 {
+				t.Fatalf("%+v: %d rows, repeats among them", s, len(got))
+			}
+			if size == 50 {
+				whole = got
+			} else if n := min(len(whole), len(got)); !slices.Equal(whole[:n], got[:n]) {
+				t.Fatalf("%+v: page size changed the order", s)
+			}
+		}
+	}
+}

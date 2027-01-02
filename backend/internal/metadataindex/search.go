@@ -197,10 +197,26 @@ func (idx *Index) find(ctx context.Context, kind, text, artist string, limit, of
 }
 
 func (idx *Index) search(ctx context.Context, q, exact string, ids map[string]int64) ([]catalog.Hit, error) {
-	rows, err := idx.db.QueryContext(ctx, `WITH candidates AS (
-  SELECT rowid FROM (SELECT rowid FROM terms WHERE terms MATCH ? ORDER BY rowid LIMIT 500)
-  UNION SELECT rowid FROM (SELECT rowid FROM terms WHERE terms MATCH ? ORDER BY rowid LIMIT 64)
-) SELECT `+fields+` FROM candidates c JOIN entity e ON e.id=c.rowid`, q, exact)
+	return idx.lanes(ctx, ids, lane{q, 500}, lane{exact, 64})
+}
+
+// A lane is one text match and how many of its best-attested rows to read.
+type lane struct {
+	match string
+	limit int
+}
+
+// One statement reads every lane, so several kinds cost one wait for the
+// connection. A row found by more than one lane is returned once.
+func (idx *Index) lanes(ctx context.Context, ids map[string]int64, lanes ...lane) ([]catalog.Hit, error) {
+	var parts []string
+	var args []any
+	for _, l := range lanes {
+		parts = append(parts, `SELECT rowid FROM (SELECT rowid FROM terms WHERE terms MATCH ? ORDER BY rowid LIMIT ?)`)
+		args = append(args, l.match, l.limit)
+	}
+	rows, err := idx.db.QueryContext(ctx, `WITH candidates(rowid) AS (`+strings.Join(parts, " UNION ")+`)
+SELECT `+fields+` FROM candidates c JOIN entity e ON e.id=c.rowid`, args...)
 	if err != nil {
 		return nil, err
 	}

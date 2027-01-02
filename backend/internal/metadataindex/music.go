@@ -1,0 +1,206 @@
+package metadataindex
+
+import (
+	"context"
+	"slices"
+	"strings"
+
+	"github.com/openmusicplayer/backend/internal/catalog"
+	"github.com/openmusicplayer/backend/internal/textfold"
+)
+
+// Music answers a listener typing in Discover, so unlike Search it reads every
+// kind in one pass, finishes a partly typed word and grades the best match.
+// The pool depends on the words alone, never the page, so pages don't shift.
+func (idx *Index) Music(ctx context.Context, s catalog.Search) (catalog.Found, error) {
+	query, err := s.Query()
+	if err != nil || s.AlbumMBID != "" || s.Releases || s.ArtistMBID != "" && s.Kind != catalog.Song && s.Kind != catalog.Album {
+		return catalog.Found{}, catalog.ErrInvalid
+	}
+	key := query.Key
+	var hits []catalog.Hit
+	switch {
+	case key == "":
+		// Most widely issued first, which is already the builder's row order.
+		var rows []catalog.Record
+		rows, err = idx.postings(ctx, artistToken(prefix(s.Kind), s.ArtistMBID), s.Offset+s.Limit+1, nil)
+		for _, r := range rows {
+			hits = append(hits, catalog.Hit{Record: r, Entry: catalog.Entry{Identity: r.Identity}})
+		}
+	case s.ArtistMBID != "":
+		hits, err = idx.artistTitles(ctx, s.Kind, s.ArtistMBID, key)
+	default:
+		hits, err = idx.music(ctx, s.Kind, key)
+	}
+	if err != nil {
+		return catalog.Found{}, err
+	}
+	rows, match := catalog.Leading(hits, s.Kind, key)
+	found := catalog.Found{Match: match}
+	end := min(s.Offset+s.Limit, len(rows))
+	for _, h := range rows[min(s.Offset, len(rows)):end] {
+		found.Rows = append(found.Rows, h.Record)
+	}
+	found.More = end < len(rows) && end <= catalog.MaxOffset
+	return found, ctx.Err()
+}
+
+// Every tab ranks the same rows, so Songs agrees with All. 200 per kind is
+// enough to fill the last page a client can ask for.
+const shortlist = 200
+
+// The index has no prefix postings: finding every word that starts with "ro"
+// takes seconds. Titles are single tokens, so the start of a title is cheap.
+func titlePrefix(p, key string) string { return `"` + titleToken(p, key) + `"*` }
+
+// typed reports whether every word is there, allowing for an unfinished last one.
+func typed(key string, texts ...string) bool {
+	words := strings.Fields(key)
+	for i, word := range words {
+		if i < len(words)-1 {
+			word += " "
+		}
+		if !slices.ContainsFunc(texts, func(s string) bool { return strings.Contains(" "+textfold.Words(s)+" ", " "+word) }) {
+			return false
+		}
+	}
+	return true
+}
+
+func (idx *Index) music(ctx context.Context, kind, key string) ([]catalog.Hit, error) {
+	// Every search reads all kinds, then shows the one asked for: "aespa" in
+	// Songs means the songs by aespa, not songs that happen to be called that.
+	kinds := []string{catalog.Artist, catalog.Album, catalog.Song}
+	if kind == catalog.Artist {
+		kinds = kinds[:1]
+	}
+	var hits []catalog.Hit
+	seen := make(map[string]bool)
+	read := func(keep func(catalog.Record) bool, lanes ...lane) (int, error) {
+		found, err := idx.lanes(ctx, nil, lanes...)
+		added := len(hits)
+		for _, h := range found {
+			if id := h.Record.Kind + h.Record.MBID; !seen[id] && (keep == nil || keep(h.Record)) {
+				seen[id] = true
+				hits = append(hits, h)
+			}
+		}
+		return added, err
+	}
+
+	var lanes []lane
+	for _, k := range kinds {
+		p := prefix(k)
+		lanes = append(lanes, lane{`"` + titleToken(p, key) + `"`, 64})
+		if q := match(p, key, false); q != "" {
+			lanes = append(lanes, lane{q, shortlist})
+		}
+	}
+	if _, err := read(nil, lanes...); err != nil {
+		return nil, err
+	}
+	catalog.Rank(hits, key)
+
+	// Whole words found a title or a title and its artist. Otherwise the last
+	// word is probably unfinished: "abbey ro", "taylor swif".
+	if folded := textfold.Words(key); folded != "" && (len(hits) == 0 || !hits[0].Answers(key)) {
+		lanes = lanes[:0]
+		rest, last := "", folded
+		if i := strings.LastIndexByte(folded, ' '); i >= 0 {
+			rest, last = folded[:i], folded[i+1:]
+		}
+		for _, k := range kinds {
+			p := prefix(k)
+			// Three letters can start half a million titles. Two Hangul or
+			// Han characters are already a name, so count bytes.
+			if len(folded) > 3 {
+				lanes = append(lanes, lane{titlePrefix(p, folded), shortlist})
+			}
+			if k == catalog.Artist && len(last) > 2 {
+				// Few enough names to look inside them: "beatl".
+				lanes = append(lanes, lane{match(p, folded, true), 64})
+			}
+			if k != catalog.Artist && rest != "" {
+				lanes = append(lanes, lane{match(p, rest, false), shortlist})
+			}
+		}
+		if len(lanes) > 0 {
+			if _, err := read(func(r catalog.Record) bool {
+				return typed(folded, append([]string{r.Title, r.Artist, r.Version}, r.Aliases...)...)
+			}, lanes...); err != nil {
+				return nil, err
+			}
+			catalog.Rank(hits, key)
+		}
+	}
+
+	// One slipped key. Rank by the corrected name, so "radiohaed" lists
+	// Radiohead's music, but let the caller grade what was really typed.
+	if (len(hits) == 0 || !hits[0].Starts(key)) && len([]rune(key)) <= 48 {
+		near := (catalog.Phrase{Key: key, Terms: key}).NearTitles()
+		lanes = lanes[:0]
+		for _, k := range kinds {
+			if textfold.Words(key) == "" || len(near) == 0 {
+				break
+			}
+			var names []string
+			for _, title := range near {
+				names = append(names, `"`+titleToken(prefix(k), title)+`"`)
+				if k == catalog.Artist {
+					names = append(names, `"`+titleToken(prefix(k), "the "+title)+`"`)
+				}
+			}
+			lanes = append(lanes, lane{strings.Join(names, " OR "), 64})
+		}
+		if len(lanes) > 0 {
+			from, err := read(nil, lanes...)
+			if err != nil {
+				return nil, err
+			}
+			best := 0
+			for i := from; i < len(hits); i++ {
+				if i == 0 || hits[i].Record.Weight > hits[best].Record.Weight {
+					best = i
+				}
+			}
+			if best >= from && len(hits) > from {
+				key = textfold.Words(hits[best].Record.Title)
+				catalog.Rank(hits, key)
+			}
+		}
+	}
+
+	// The words may have found an artist by another name, or too few of their
+	// songs. Their own work is a short read by identity.
+	if _, match := catalog.Leading(hits, "", key); match == catalog.Strong && hits[0].Entry.Kind == catalog.Artist && len(kinds) > 1 {
+		lanes = lanes[:0]
+		for _, k := range kinds[1:] {
+			lanes = append(lanes, lane{`"` + artistToken(prefix(k), hits[0].Entry.MBID) + `"`, shortlist})
+		}
+		if _, err := read(nil, lanes...); err != nil {
+			return nil, err
+		}
+		catalog.Rank(hits, key)
+	}
+	return hits, nil
+}
+
+// artistTitles searches one artist's titles. Only the credited ID puts a row
+// in scope, and a word in the credit is not a word in the title.
+func (idx *Index) artistTitles(ctx context.Context, kind, artist, key string) ([]catalog.Hit, error) {
+	p := prefix(kind)
+	scope := `"` + artistToken(p, artist) + `"`
+	lanes := []lane{{scope, maxResults}, {scope + ` AND "` + titleToken(p, key) + `"`, 64}}
+	if q := match(p, key, false); q != "" {
+		lanes = append(lanes, lane{scope + " AND (" + q + ")", maxResults})
+	}
+	hits, err := idx.lanes(ctx, nil, lanes...)
+	hits = slices.DeleteFunc(hits, func(h catalog.Hit) bool {
+		return !slices.Contains(h.Record.ArtistMBIDs, artist) ||
+			!slices.ContainsFunc(append(h.Record.Aliases[:len(h.Record.Aliases):len(h.Record.Aliases)], h.Record.Title), func(title string) bool {
+				return strings.Contains(" "+textfold.Words(title), " "+key) || textfold.Fold(title) == key
+			})
+	})
+	catalog.Rank(hits, key)
+	return hits, err
+}
