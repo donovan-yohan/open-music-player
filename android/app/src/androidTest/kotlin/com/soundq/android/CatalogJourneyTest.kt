@@ -33,7 +33,9 @@ class CatalogJourneyTest {
         try {
             val prepared=io.submit<AppGraph> {
                 server.dispatcher=object:Dispatcher(){override fun dispatch(request:RecordedRequest):MockResponse {
-                    val path=request.url.encodedPath;requests.add(path)
+                    val path=request.url.encodedPath
+                    // Signing in looks once for adds that are still running. That starts no import.
+                    if(request.method!="GET"||path!="/api/v1/downloads")requests.add(path)
                     fun reply(body:String)=MockResponse.Builder().body(body).build()
                     return when(path) {
                         "/api/v1/library"->reply("""{"tracks":[{"id":7,"title":"Persistent Library song","artist":"Library artist","is_liked":false}],"total":1,"limit":20,"offset":0}""")

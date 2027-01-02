@@ -41,9 +41,13 @@ internal class SongPlace(val current: () -> Boolean, val onScreen: () -> Boolean
 
 internal enum class SourceIntent { Play, Add }
 /** One Choose source visit. Its song never changes, whatever upload is picked. */
-internal class SourceRequest(val song: SongFacts, val intent: SourceIntent, val place: SongPlace, val first: UploadPage? = null,
+internal class SourceRequest(val row: MusicSong, val intent: SourceIntent, val place: SongPlace, val first: UploadPage? = null,
     /** An upload that already failed for this song, and what to say on its row. */
-    val marked: Pair<ImportSource, String>? = null, val automatic: ImportSource? = null)
+    val marked: Pair<ImportSource, String>? = null, val automatic: ImportSource? = null) {
+    val song get() = row.facts
+    /** What the sheet has found and what is typed in it. It lasts as long as the sheet is open, whoever draws it. */
+    val search by lazy { SourceSearch(this) }
+}
 
 internal class SongRow(val trackId: TrackId?, val lengthMs: Long?, val adding: SoundQRowImport, val preparing: Boolean, val note: String?,
     val playing: Boolean)
@@ -56,7 +60,7 @@ internal enum class Audition { Started, NoAudio, Failed, Retired }
  * an Add the server was already asked for.
  */
 internal class MusicSongActions(private val model: ProductViewModel, val scope: AccountScope, private val work: CoroutineScope,
-    private val root: RadarArtworkRoute) {
+    private val root: RadarArtworkRoute, private val sheet: SheetSlot = SheetSlot()) {
     private class Pending(val key: Any) { var job: Job? = null }
     private var preparing by mutableStateOf<Pending?>(null)
     private var failed by mutableStateOf<Map<Any, String>>(emptyMap())
@@ -70,7 +74,7 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
         private set
     var menu by mutableStateOf<Pair<MusicSong, SongPlace>?>(null)
         private set
-    var choosing by mutableStateOf<SourceRequest?>(null)
+    var choosing by sheet::request
         private set
     private val adds get() = model.graph.musicAdds
 
@@ -88,6 +92,8 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
         pause(); menu = null; choosing = null; failed = emptyMap()
         if (active) surface = RadarArtworkRoute(root = root)
     }
+    /** Another screen takes over. An open Choose source belongs to its page, not to this. */
+    fun leave() { pause(); menu = null }
     fun closeMenu() { menu = null }
     fun closeSource(request: SourceRequest) { if (choosing === request) choosing = null }
 
@@ -95,11 +101,12 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
         val all by adds.state.collectAsStateWithLifecycle()
         val playback by model.playback.collectAsStateWithLifecycle()
         val sounding by adds.sounding.collectAsStateWithLifecycle()
+        val changes by adds.changes.collectAsStateWithLifecycle()
         val add = all[song.recording]?.takeIf { adds.find(scope, song.recording) === it }
-        val track = song.trackId ?: add?.track
+        val track = copy(song, add, changes)
         val adding = when {
-            track != null -> SoundQRowImport.Complete
             add?.busy == true -> SoundQRowImport.Active
+            track != null -> SoundQRowImport.Complete
             add?.phase == AddPhase.Failed -> SoundQRowImport.Failed
             add?.phase == AddPhase.Unknown -> SoundQRowImport.Unknown
             else -> olderState(song)
@@ -108,10 +115,13 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
             ?: add?.takeIf { it.phase == AddPhase.Failed }?.let { it.usedBy?.let(DiscoverCopy::alreadySaved) ?: DiscoverCopy.COULD_NOT_ADD }
             ?: DiscoverCopy.NEEDS_SOURCE.takeIf { add != null && add.need != SourceNeed.None && add.pick == null }
         val playing = if (playback.source == PlaybackSource.DiscoveryPreview) sounding?.first == song.recording && playback.title == song.facts.title
-            else track != null && playback.queue.firstOrNull { it.occurrenceId == playback.selectedOccurrence }?.trackId == track.value
+            else track != null && playback.queue.firstOrNull { it.occurrenceId == playback.selectedOccurrence }?.trackId
+                ?.let { it > 0 && changes.newest(TrackId(it)) == track } == true
         return SongRow(track, add?.lengthMs ?: song.facts.lengthMs, adding, preparing?.key === song.key, note, playing)
     }
-    fun track(song: MusicSong) = song.trackId ?: adds.find(scope, song.recording)?.track
+    fun track(song: MusicSong) = copy(song, adds.find(scope, song.recording), adds.changes.value)
+    /** The server's answer is as old as the row. A copy removed since is no copy, one saved since counts, and a replaced one is the new one. */
+    private fun copy(song: MusicSong, add: SongAdd?, changes: LibraryChanges) = listOfNotNull(song.trackId, add?.track, add?.copy).firstNotNullOfOrNull(changes::copy)
 
     private fun active(place: SongPlace) = surface?.current() == true && place.current() && model.graph.session.discoveryCurrent(scope)
 
@@ -123,13 +133,16 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
         val entry = when {
             track != null -> CatalogEntry(DiscoveryResultType.Song, song.recording.value, song.facts.title, song.facts.artist,
                 song.facts.album, song.facts.version, durationMs = song.facts.lengthMs, trackId = track,
-                accountCopy = song.entry?.accountCopy != false || song.trackId == null)
-            song.entry?.copy != null -> song.entry
+                accountCopy = song.entry?.accountCopy != false || song.trackId != track)
+            song.entry?.copy != null -> song.entry.withoutTrack()
             else -> null
         }
         if (entry != null) {
             prepare(song, place) { valid ->
-                if (!model.controller.startCatalog(scope, CatalogPlay.One(entry), valid) && valid()) fail(song, DiscoverCopy.COULD_NOT_PLAY)
+                if (!model.controller.startCatalog(scope, CatalogPlay.One(entry), valid) && valid()) {
+                    // Looking for the copy can show that it was removed elsewhere. Then it plays like any song not saved.
+                    if (track != null && track(song) == null) { preparing = null; tap(song, place) } else fail(song, DiscoverCopy.COULD_NOT_PLAY)
+                }
             }
             return
         }
@@ -140,7 +153,7 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
             }
             return
         }
-        if (add != null && add.need != SourceNeed.None) { open(SourceRequest(song.facts, SourceIntent.Play, place)); return }
+        if (add != null && add.need != SourceNeed.None) { open(SourceRequest(song, SourceIntent.Play, place)); return }
         prepare(song, place) { valid -> match(song, place, valid) }
     }
 
@@ -158,7 +171,7 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
         val outcome = commanded(valid) { command ->
             fun wanted() = valid() && command()
             val found = try {
-                withContext(Dispatchers.IO) { model.graph.api.musicReads.uploads(scope, song.recording, index = song.facts.index, valid = ::wanted) }
+                withContext(Dispatchers.IO) { model.graph.api.musicReads.uploads(scope, song.recording, index = song.facts.index, edition = song.facts.edition, valid = ::wanted) }
             } catch (_: MusicRouteMissing) { return@commanded matchOlder(song, command, valid) }
             page = found
             automatic = found.uploads.firstOrNull { it.automatic }
@@ -214,14 +227,25 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
         val token = begin(song, keepPlaying = true)
         val add = adds.find(scope, song.recording)
         if (add?.busy == true) return
-        if (add != null && add.pick == null && add.need != SourceNeed.None) { open(SourceRequest(song.facts, SourceIntent.Add, place)); return }
-        val sent = adds.add(scope, song.facts, add?.pick)
+        if (add != null && add.pick == null && add.need != SourceNeed.None) { open(SourceRequest(song, SourceIntent.Add, place)); return }
+        send(song, place, token, add?.pick)
+    }
+    /** The same request again, for the same upload, whether it adds the song or replaces the copy that is there. */
+    fun retry(song: MusicSong, place: SongPlace) {
+        val add = adds.find(scope, song.recording)
+        if (add?.pick == null || track(song) == null) { add(song, place); return }
+        if (active(place) && !add.busy) send(song, place, begin(song, keepPlaying = true), add.pick)
+    }
+    private fun send(song: MusicSong, place: SongPlace, token: Any, upload: Upload?) {
+        val replaces = track(song)
+        val sent = adds.add(scope, song.facts, upload, replaces)
         announce(DiscoverCopy.adding(song.facts.title))
         work.launch {
             when (val outcome = sent.await()) {
-                AddOutcome.NeedsSource -> if (attention === token) offer(SourceRequest(song.facts, SourceIntent.Add, place))
+                AddOutcome.NeedsSource -> if (attention === token) offer(SourceRequest(song, SourceIntent.Add, place))
                     else announce(DiscoverCopy.needsSourceSpoken(song.facts.title))
-                AddOutcome.Failed -> announce(DiscoverCopy.couldNotAdd(song.facts.title))
+                AddOutcome.Failed -> announce(if (replaces != null) DiscoverCopy.couldNotReplace(song.facts.title) else DiscoverCopy.couldNotAdd(song.facts.title))
+                AddOutcome.AlreadyYours -> announce(DiscoverCopy.ALREADY_YOURS)
                 is AddOutcome.AlreadySaved -> announce(DiscoverCopy.alreadySaved(outcome.title))
                 AddOutcome.Older -> if (attention === token) olderAdd?.invoke(song, place)
                 else -> Unit
@@ -234,10 +258,11 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
         begin(song, keepPlaying = true)
         menu = song to place
     }
+    /** For a saved song too: it is how a bad copy is replaced. */
     fun choose(song: MusicSong, place: SongPlace) {
-        if (!active(place) || track(song) != null) return
+        if (!active(place)) return
         val used = adds.find(scope, song.recording)?.let { add -> add.pick?.let { pick -> add.usedBy?.let { pick.source to DiscoverCopy.alreadySaved(it) } } }
-        open(SourceRequest(song.facts, SourceIntent.Add, place, marked = used, automatic = adds.automatic(scope, song.recording)))
+        open(SourceRequest(song, SourceIntent.Add, place, marked = used, automatic = adds.automatic(scope, song.recording)))
     }
 
     private fun begin(song: MusicSong, keepPlaying: Boolean = false): Any {
@@ -264,7 +289,7 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
         if (unplayable == null) adds.needsSource(scope, song.facts,
             if (page != null && page.failed.size == SourceProvider.entries.size) SourceNeed.CouldNotSearch else SourceNeed.NotFound)
         else fail(song, DiscoverCopy.COULD_NOT_PLAY)
-        offer(SourceRequest(song.facts, intent, place, page, unplayable?.let { it to DiscoverCopy.COULD_NOT_PLAY }))
+        offer(SourceRequest(song, intent, place, page, unplayable?.let { it to DiscoverCopy.COULD_NOT_PLAY }))
     }
     /** Opens by itself only over the row that asked, and never over another sheet or the keyboard. */
     private fun offer(request: SourceRequest) {
@@ -280,11 +305,11 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
 }
 
 @Composable internal fun rememberMusicSongActions(model: ProductViewModel, scope: AccountScope, owner: Any, root: RadarArtworkRoute,
-    shown: Boolean): MusicSongActions {
+    shown: Boolean, sheet: SheetSlot? = null): MusicSongActions {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val work = rememberCoroutineScope()
     val view = LocalView.current
-    val actions = remember(model, scope, owner, root) { MusicSongActions(model, scope, work, root) }
+    val actions = remember(model, scope, owner, root, sheet) { MusicSongActions(model, scope, work, root, sheet ?: SheetSlot()) }
     actions.keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     DisposableEffect(actions, view) {
         actions.announce = { text -> @Suppress("DEPRECATION") view.announceForAccessibility(text) }
@@ -296,6 +321,6 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
         lifecycle.addObserver(observer); sync()
         onDispose { actions.setActive(false); lifecycle.removeObserver(observer) }
     }
-    DisposableEffect(actions) { onDispose { actions.clear(); actions.setActive(false) } }
+    DisposableEffect(actions) { onDispose { actions.leave() } }
     return actions
 }

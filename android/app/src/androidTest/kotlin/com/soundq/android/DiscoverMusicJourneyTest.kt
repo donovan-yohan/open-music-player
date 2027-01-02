@@ -1,5 +1,10 @@
 package com.soundq.android
 
+import android.app.Activity
+import android.app.Application
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.os.Bundle
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
@@ -26,6 +31,8 @@ class DiscoverMusicJourneyTest {
     private lateinit var fallback: Dispatcher
     private lateinit var server: DiscoverMusicFixture
     private lateinit var covers: CoverFixture
+    /** A save reads its own length, the list and every other saved song, once each. */
+    private var libraryReads = 12
 
     @Before fun start() {
         fallback = ProductTransportFixture.server.dispatcher
@@ -40,7 +47,7 @@ class DiscoverMusicJourneyTest {
         // Downloads are followed on a timer. Everything else is asked for by a tap or one change, never by an answer.
         val routes = server.routes.toSortedMap()
         android.util.Log.i("DiscoverRoutes", routes.toString())
-        val busy = routes.filter { (route, count) -> count > if (route.startsWith("GET /downloads")) 40 else 12 }
+        val busy = routes.filter { (route, count) -> count > if (route.startsWith("GET /downloads")) 40 else if (route == "GET /library") libraryReads else 12 }
         ProductTransportFixture.server.dispatcher = fallback
         covers.close()
         val vm = model
@@ -293,6 +300,13 @@ class DiscoverMusicJourneyTest {
         server.cached = setOf(WHY_KIIIKIII)
         tap(named("Retry tracklist"))
         waitFor(hasContentDescription("Track 3, Pop Off Pop Off", substring = true))
+        // An album's song has no index reference. The open edition says which song it is while MusicBrainz is busy.
+        tap(popOffTrack)
+        waitFor(sheet)
+        waitFor(isSelectable() and hasContentDescription("YouTube", substring = true) and hasContentDescription("Pop Off", substring = true))
+        assertEquals(mapOf("editionMbid" to WHY_EDITION), server.uploadReads().single().query)
+        compose.onNodeWithContentDescription("Close").performClick()
+        until("the sheet closes") { !shown(sheet) }
 
         compose.onNodeWithContentDescription("Back").performClick()
         compose.onNodeWithContentDescription("Back").performClick()
@@ -425,6 +439,12 @@ class DiscoverMusicJourneyTest {
         compose.onAllNodesWithText("Home").filterToOne(hasClickAction()).performClick()
         compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
     }
+    /** The visit that is already open asks once too, and has to be over before there is something to show. */
+    private fun visitPicks() {
+        until("the first visit has asked") { (server.routes["GET /me/discovery/picks"] ?: 0) > 0 }
+        server.picks = true
+        visitDiscover()
+    }
     private val popOffPick get() = hasContentDescription("Pop Off Pop Off, KiiiKiii, WhyKiiiKiii, 2 minutes 21 seconds") and hasClickAction()
     private val nextPick get() = hasContentDescription("Love, Lana Del Rey, Lust for Life, 4 minutes 32 seconds") and hasClickAction()
 
@@ -432,14 +452,14 @@ class DiscoverMusicJourneyTest {
 
     /** The first thing in Discover. Its songs look and act like search results, and nothing moves while one is added. */
     @Test fun theLandingPagesSongsAreAddedWhereTheyStand() {
-        server.picks = true
         server.finishImports = false
-        visitDiscover()
+        visitPicks()
         waitFor(popOffPick)
         assertTrue(shown(hasText("For you") and isHeading()))
         until("the first song shows its album's cover") { painted("media-artwork", covers.tint(server.rows("nirvana").getJSONObject(0).getString("albumMbid"))) > .3f }
         for (old in listOf("Local index", "Find sources", "2026-08-10")) assertFalse(old, shown(hasText(old, substring = true)))
-        assertTrue("An unknown server is asked one empty question, and a known one nothing", server.sent("/discover/music").let { it.size <= 1 && it.all { asked -> asked.query.isEmpty() } })
+        val asked = server.sent("/discover/music").map { it.query }
+        assertTrue("An unknown server is asked one empty question, and a known one nothing: $asked", asked.size <= 1 && asked.all { it.isEmpty() })
         capture("landing")
         val lists = server.sent("/me/discovery/picks").size
         val place = compose.onNode(nextPick).getUnclippedBoundsInRoot()
@@ -459,6 +479,13 @@ class DiscoverMusicJourneyTest {
         assertEquals("The list is read once in a visit", lists, server.sent("/me/discovery/picks").size)
         capture("landing-saved")
 
+        // Removed while it is still on the shelf, it is offered again in the same place, and can be added once more.
+        app.graph.api.trackDetailsRemove(app.graph.session.capture()!!, com.soundq.android.data.TrackId(server.saved.getValue(POP_OFF))) { true }
+        waitFor(popOffAdd)
+        assertEquals(place, compose.onNode(nextPick).getUnclippedBoundsInRoot())
+        tap(popOffAdd)
+        waitFor(hasContentDescription("In Library: Pop Off Pop Off"))
+
         scrollTo("discover-list", hasContentDescription("View all recommendations") and hasClickAction()).performClick()
         scrollTo("discover-list", hasContentDescription("Love, Keyshia Cole, The Way It Is, 4 minutes 15 seconds"))
         scrollTo("discover-list", hasText("Release radar") and isHeading())
@@ -468,14 +495,13 @@ class DiscoverMusicJourneyTest {
         visitDiscover()
         waitFor(nextPick)
         assertFalse("The next visit leaves the saved song out", shown(popOffPick))
-        assertEquals("Nothing is added again", 1, server.adds().size)
+        assertEquals("Nothing is added by itself", 2, server.adds().size)
         assertTrue("A server seen once is not asked again", server.sent("/discover/music").size <= 1)
     }
 
     @Test fun aLandingSongWithoutASourceAsksForOneAndAnAccountChangeForgetsIt() {
-        server.picks = true
         server.finishImports = false
-        visitDiscover()
+        visitPicks()
         tap(popOffPick)
         waitFor(sheet)
         assertEquals("The index reference finds the song while MusicBrainz is busy", setOf("indexRef"), server.uploadReads().single().query.keys)
@@ -502,8 +528,7 @@ class DiscoverMusicJourneyTest {
 
     /** The phone remembers a newer server, which has since gone back. */
     @Test fun aServerThatLostItsMusicGetsTheOlderLandingRowsBack() {
-        server.picks = true
-        visitDiscover()
+        visitPicks()
         waitFor(popOffPick)
         server.older = true
         tap(popOffAdd)
@@ -527,6 +552,113 @@ class DiscoverMusicJourneyTest {
         assertFalse(shown(popOffAdd))
         capture("landing-older")
         assertTrue(server.uploadReads().isEmpty() && server.adds().isEmpty())
+    }
+
+    private fun tab(name: String) = compose.onAllNodesWithText(name).filterToOne(hasClickAction()).performClick()
+    /** More offers both ways to get the song again. */
+    private fun assertOffered(more: SemanticsMatcher) {
+        tap(more)
+        see("Add to Library"); assertTrue(shown(hasText("Choose source") and hasClickAction())); assertFalse(shown(hasText("Play next")))
+        compose.onNodeWithContentDescription("Close").performClick()
+        until("the menu closes") { !shown(hasText("Add to Library") and hasClickAction()) }
+    }
+
+    /** MusicBrainz joined two entries for one album. The page opens from the old one and goes on under the new one. */
+    @Test fun aMergedAlbumKeepsTheIdItAnsweredWith() {
+        val left = "aaa11111-5555-4444-8ccc-000000000077"
+        server.merged = mapOf(WHY_KIIIKIII to left)
+        openWhyKiiiKiii()
+        tap(hasContentDescription("Edition: ", substring = true) and hasClickAction())
+        tap(isSelectable() and hasContentDescription("11 Aug 2026", substring = true))
+        waitFor(hasContentDescription("Edition: CD · South Korea · 11 Aug 2026"))
+        waitFor(hasContentDescription("Pop Off Pop Off", substring = true) and hasClickAction())
+        assertEquals(listOf("/discover/releases/$WHY_KIIIKIII" to emptySet<String>(), "/discover/releases/$left" to setOf("edition")),
+            server.sent.filter { it.path.startsWith("/discover/releases/") }.map { it.path to it.query.keys })
+    }
+
+    /** Looks from the top, in either direction. Scrolling to a node that is above the screen does not always find it. */
+    private fun find(tag: String, matcher: SemanticsMatcher): SemanticsNodeInteraction {
+        val list = compose.onNodeWithTag(tag)
+        var index = 0
+        while (runCatching { list.performScrollToIndex(index) }.isSuccess) {
+            if (shown(matcher)) {
+                // One more step lifts a row that only just came in at the bottom.
+                runCatching { list.performScrollToIndex(index + 3) }
+                if (!shown(matcher)) list.performScrollToIndex(index)
+                return compose.onNode(matcher)
+            }
+            index += 3
+        }
+        throw AssertionError("${matcher.description} is not in $tag")
+    }
+
+    /** The way to replace bad audio: take the song out of the Library, then add it from another source. */
+    @Test fun aSongRemovedFromTheLibraryIsOfferedAgainOnEveryPage() {
+        server.savedBefore(POP_OFF, 90)
+        server.savedBefore(server.rows("kiiikiii").let { rows -> (0 until rows.length()).map(rows::getJSONObject).first { it.optString("title") == "Hey Hi" } }.getString("mbid"), 91)
+        app.graph.library.refine(com.soundq.android.data.LibraryQuery()) // Signing in read it before these were there.
+        fun questions() = server.sent.count { it.path.startsWith("/discover/") }
+        search("KiiiKiii")
+        waitFor(named("KiiiKiii, Artist, South Korean girl group"))
+        find("discover-list", hasContentDescription("In Library: Pop Off Pop Off"))
+        var asked = questions()
+
+        tab("Library")
+        tap(named("More for Pop Off Pop Off"))
+        compose.onNodeWithText("Song details").performScrollTo().performClick()
+        until("the details are read") { app.graph.trackDetails.state.value.let { it.detail != null && !it.loading } }
+        compose.onNodeWithText("Remove from Library").performScrollTo().performClick()
+        compose.onNodeWithText("Confirm Library removal").performClick()
+        until("the song is removed") { app.graph.trackDetails.state.value.missing }
+        compose.onNodeWithContentDescription("Close Song details").performScrollTo().performClick()
+
+        tab("Discover")
+        find("discover-list", popOffAdd)
+        assertOffered(named("More for Pop Off Pop Off, KiiiKiii"))
+        capture("search-removed")
+        find("discover-list", hasContentDescription("In Library: Hey Hi"))
+        assertEquals("No search ran again", asked, questions())
+
+        // Now playing can open Song details over a page, so a song can also leave while its page is open.
+        find("discover-list", named("KiiiKiii, Artist, South Korean girl group")).performClick()
+        waitFor(named("WhyKiiiKiii, EP, 2026"))
+        find("music-artist", named("WhyKiiiKiii, EP, 2026")).performClick()
+        waitFor(named("Play 1 song from WhyKiiiKiii"))
+        asked = questions()
+        app.graph.api.trackDetailsRemove(app.graph.session.capture()!!, com.soundq.android.data.TrackId(91)) { true }
+        val heyHi = named("Add to Library: Hey Hi, KiiiKiii")
+        waitFor(heyHi)
+        assertFalse("Nothing here is left to play", shown(hasContentDescription("from WhyKiiiKiii", substring = true)))
+        assertOffered(named("More for Hey Hi, KiiiKiii"))
+        capture("release-removed")
+        compose.onNodeWithContentDescription("Back").performClick()
+        find("music-artist", hasText("View all songs") and hasClickAction()).performClick()
+        find("music-shelf", heyHi)
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithContentDescription("Back").performClick()
+        find("discover-list", heyHi)
+        val later = server.sent.filter { it.path.startsWith("/discover/") }.drop(asked)
+        assertTrue("Only the song list went on to its next rows: ${later.map { it.query }}", later.all { it.query["offset"].orEmpty() !in setOf("", "0") })
+
+        find("discover-list", popOffAdd)
+        // Another source, saved as the very track that was removed.
+        tap(named("More for Pop Off Pop Off, KiiiKiii")); tapText("Choose source")
+        waitFor(sheet)
+        tap(hasContentDescription("KiiiKiii 키키 'Pop Off Pop Off' MV, STARSHIP and KiiiKiii, YouTube", substring = true) and isSelectable())
+        compose.onNodeWithContentDescription("Use this source, adds to Library").performClick()
+        waitFor(hasContentDescription("In Library: Pop Off Pop Off"))
+        assertEquals(1, server.adds().size)
+
+        // Removed on another device. Nothing has told this phone yet, so a tap finds out and plays it like any unsaved song.
+        server.removeTrack(server.saved.getValue(POP_OFF))
+        server.automatic = server.uploads().getJSONObject(0).getString("url")
+        compose.onNode(hasContentDescription("Pop Off Pop Off, KiiiKiii", substring = true) and hasClickAction() and hasAnyAncestor(hasTestTag("discover-list")) and
+            SemanticsMatcher("is the row") { node -> node.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.startsWith("Pop Off") == true }).performClick()
+        val vm = model
+        until("it is auditioned", 20_000) { vm.playback.value.let { it.source == PlaybackSource.DiscoveryPreview && it.title == "Pop Off Pop Off" } }
+        waitFor(popOffAdd)
+        assertFalse(shown(hasText("Couldn’t play", substring = true)))
+        assertEquals("Listening saves nothing", 1, server.adds().size)
     }
 
     /** What is saved here is checked after any Library change, once for all of it, and the check is not a change itself. */
@@ -553,7 +685,6 @@ class DiscoverMusicJourneyTest {
         server.finishImports = false
         val video = server.uploads().getJSONObject(1)
         server.used = mapOf(video.getString("url") to "Ever2Late!")
-        fun upload(row: org.json.JSONObject) = isSelectable() and hasContentDescription("${row.getString("title")}, ${row.getString("uploader")}, ${if (row.getString("provider") == "youtube") "YouTube" else "SoundCloud"}", substring = true)
         openWhyKiiiKiii()
         tap(popOffAdd)
         waitFor(sheet)
@@ -584,6 +715,307 @@ class DiscoverMusicJourneyTest {
         server.finishImports = true
         see("Added Pop Off Pop Off")
         waitFor(hasContentDescription("In Library: Pop Off Pop Off"))
+    }
+
+    private fun upload(row: org.json.JSONObject) = isSelectable() and hasContentDescription("${row.getString("title")}, ${row.getString("uploader")}, ${if (row.getString("provider") == "youtube") "YouTube" else "SoundCloud"}", substring = true)
+    private fun chooseAgain() { tap(named("More for Pop Off Pop Off, KiiiKiii")); tapText("Choose source"); waitFor(sheet) }
+    private val replaces get() = named("Use this source, replaces your copy of Pop Off Pop Off")
+    private fun strip(text: String) = hasText(text) and hasAnySibling(hasContentDescription("Dismiss import progress"))
+
+    /** Changing your mind is never ignored, whatever finished behind the sheet, and your copy plays until the new one is there. */
+    @Test fun aChangedMindReplacesTheCopyYouHave() {
+        libraryReads = 16 // Three saves, and a fourth attempt that fails.
+        server.finishImports = false
+        fun url(index: Int) = server.uploads().getJSONObject(index).getString("url")
+        fun picked() = server.adds().mapNotNull { it.body!!.optString("url").ifEmpty { null } }
+        openWhyKiiiKiii()
+        tap(popOffAdd)
+        waitFor(sheet)
+        tap(upload(server.uploads().getJSONObject(0)))
+        compose.onNodeWithContentDescription("Use this source, adds to Library").performClick()
+        until("the sheet closes") { !shown(sheet) }
+
+        chooseAgain()
+        waitFor(upload(server.uploads().getJSONObject(2)))
+        assertTrue(shown(named("Use this source, adds to Library")))
+        server.finishImports = true
+        until("the first upload is saved behind the sheet", 20_000) { app.graph.musicAdds.state.value.values.single().track != null }
+        val old = server.saved.getValue(POP_OFF)
+        waitFor(replaces)
+        assertTrue(shown(hasText("Replaces your copy")))
+        server.finishImports = false
+        tap(upload(server.uploads().getJSONObject(2)))
+        capture("choose-source-replaces")
+        tap(replaces)
+        until("the newest pick is sent") { picked() == listOf(url(0), url(2)) }
+        until("the sheet closes") { !shown(sheet) }
+        waitFor(hasContentDescription("Adding to Library: Pop Off Pop Off"))
+        assertFalse("Nothing is replaced yet", shown(hasText("Replaced", substring = true)))
+
+        // The old copy plays meanwhile, here and further down the queue.
+        tap(hasContentDescription("Track 3, Pop Off Pop Off", substring = true) and hasClickAction())
+        val vm = model
+        fun queue() = vm.playback.value.queue.map { it.trackId }
+        until("the copy you have still plays", 20_000) { vm.playback.value.let { it.source == PlaybackSource.Queue && it.isPlaying } && queue() == listOf(old) }
+        tap(named("More for Pop Off Pop Off, KiiiKiii"))
+        assertTrue(shown(hasText("Choose source") and hasClickAction()))
+        capture("song-menu-saved")
+        tapText("Play next")
+        until("it is queued once more") { queue() == listOf(old, old) }
+
+        server.finishImports = true
+        waitFor(strip("Replaced Pop Off Pop Off"), 20)
+        val new = server.saved.getValue(POP_OFF)
+        assertNotEquals(old, new)
+        waitFor(hasContentDescription("In Library: Pop Off Pop Off"))
+        assertFalse("The old copy did not leave; it was replaced", shown(popOffAdd))
+        until("what comes later in the queue is the new copy") { queue().last() == new }
+        assertTrue("The song that is sounding is not cut off", vm.playback.value.isPlaying && queue() == listOf(old, new))
+        compose.runOnIdle { vm.controller.toggle() }
+        until("a pause is the moment to change it") { queue() == listOf(new, new) }
+        compose.runOnIdle { vm.controller.toggle() }
+        until("the new copy plays", 20_000) { vm.playback.value.isPlaying }
+        assertTrue("Nothing asks for the old one again", server.sent("/playback/urls").takeLastWhile { it.body!!.getJSONArray("trackIds").getLong(0) != old }.isNotEmpty())
+        compose.runOnIdle { vm.controller.toggle() }
+        capture("release-replaced")
+
+        // The upload you already have changes nothing, and says so.
+        chooseAgain()
+        tap(upload(server.uploads().getJSONObject(2)))
+        tap(replaces)
+        see("Already your copy")
+        assertTrue("Another upload can still be chosen", shown(sheet))
+        assertEquals(new, server.saved.getValue(POP_OFF))
+        capture("choose-source-already-yours")
+
+        // A new download that fails leaves the copy alone and offers both ways on.
+        server.failImports = true
+        tap(upload(server.uploads().getJSONObject(1)))
+        tap(replaces)
+        until("the sheet closes") { !shown(sheet) }
+        waitFor(strip("Couldn’t replace Pop Off Pop Off. Your copy is still here."), 20)
+        waitFor(hasContentDescription("In Library: Pop Off Pop Off"))
+        capture("replace-failed")
+        tap(named("Open Imports"))
+        waitFor(named("Retry Pop Off Pop Off")); assertTrue(shown(named("Choose source for Pop Off Pop Off")))
+        assertTrue(shown(hasText("Couldn’t replace Pop Off Pop Off. Your copy is still here.")))
+        capture("imports-replace-failed")
+        server.failImports = false
+        tap(named("Retry Pop Off Pop Off"))
+        until("the same upload is asked for again") { picked().takeLast(2) == listOf(url(1), url(1)) }
+        until("the retry is saved", 20_000) { server.saved.getValue(POP_OFF) !in setOf(old, new) }
+        compose.onNodeWithContentDescription("Close Imports").performClick()
+        // Back on the album Imports was opened from.
+        find("music-release", hasContentDescription("In Library: Pop Off Pop Off"))
+
+        tab("Library")
+        until("one song, the new one") { app.graph.library.state.value.rows.map { it.id.value } == listOf(server.saved.getValue(POP_OFF)) }
+    }
+
+    /** Nothing in memory, as after a restart. The server's list is what brings the adds back. */
+    @Test fun addsFromBeforeARestartKeepTheirNamesAndBothWaysForward() {
+        val picked = server.uploads().getJSONObject(1).getString("url")
+        server.broken = setOf(picked)
+        server.finishImports = false
+        server.automatic = server.uploads().getJSONObject(0).getString("url")
+        openWhyKiiiKiii()
+        tap(named("Add to Library: SWEET SOUR, KiiiKiii"))
+        waitFor(hasContentDescription("Adding to Library: SWEET SOUR"))
+        chooseAgain()
+        tap(upload(server.uploads().getJSONObject(1)))
+        compose.onNodeWithContentDescription("Use this source, adds to Library").performClick()
+        until("the download failed", 20_000) { app.graph.musicAdds.state.value.values.any { it.phase.name == "Failed" } }
+        val vm = model
+        compose.runOnIdle { vm.logout() }
+        until("nothing is remembered") { app.graph.session.capture() == null && app.graph.musicAdds.state.value.isEmpty() }
+        val before = server.sent("/downloads").size
+        tab("Library")
+        compose.signInThroughSettings("discover-music@example.test", "fixture-only-password") { app.graph.session.capture() != null }
+
+        // What still runs says so before anything is opened. What had failed waits in Imports.
+        waitFor(strip("Adding SWEET SOUR"), 20)
+        assertEquals("One question for each start", before + 1, server.sent("/downloads").size)
+        tap(named("Open Imports"))
+        waitFor(named("Retry Pop Off Pop Off")); assertTrue(shown(named("Choose source for Pop Off Pop Off")))
+        assertTrue(shown(hasText("Pop Off Pop Off")) && shown(hasText("KiiiKiii · WhyKiiiKiii")) && shown(hasText("Couldn’t add", substring = true)))
+        assertTrue(shown(hasText("SWEET SOUR")))
+        until("the song shows its cover", 20_000) { painted("media-artwork", covers.tint(WHY_EDITION)) > .3f }
+        assertEquals("Only an ordinary link is named after its provider", 1, compose.onAllNodesWithText("YouTube import").fetchSemanticsNodes().size)
+        capture("imports-after-restart")
+        tap(named("Choose source for Pop Off Pop Off"))
+        waitFor(sheet)
+        compose.onNodeWithContentDescription("Close").performClick()
+        until("the sheet closes") { !shown(sheet) }
+
+        server.broken = emptySet()
+        val sent = server.adds().size
+        tap(named("Retry Pop Off Pop Off"))
+        until("the same add is sent again") { server.adds().size == sent + 1 }
+        assertEquals(picked, server.adds().last().body!!.getString("url")); assertEquals(WHY_EDITION, server.adds().last().body!!.getString("editionMbid"))
+        server.finishImports = true
+        waitFor(hasContentDescription("In Library: Pop Off Pop Off"), 20)
+        waitFor(hasContentDescription("In Library: SWEET SOUR"), 20)
+        capture("imports-after-retry")
+    }
+
+    private val wordsField get() = hasContentDescription("Search uploads or paste a link") and hasSetTextAction()
+    private val sixthTrack get() = hasContentDescription("Track 6, Blue Hour", substring = true) and hasClickAction()
+    private fun pages() = server.sent.count { it.path.startsWith("/discover/") }
+    private fun turn(way: Int) {
+        compose.activityRule.scenario.onActivity { it.requestedOrientation = way }
+        val wanted = if (way == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
+        until("the phone is turned") { runCatching { compose.activity.resources.configuration.orientation == wanted }.getOrDefault(false) }
+        compose.waitForIdle()
+        // Android's own turning animation is over when nothing has changed for a moment.
+        InstrumentationRegistry.getInstrumentation().uiAutomation.waitForIdle(500, 10_000)
+    }
+    /** Search, one artist's songs some way down, and an album opened from there, with its sheet open and words typed in it. */
+    private fun goDeep(): Pair<String, String> {
+        search("KiiiKiii")
+        waitFor(named("KiiiKiii, Artist, South Korean girl group"))
+        val lastResult = names("discover-list").last { it.endsWith("2026") || it.contains("KiiiKiii, ") }
+        tap(named("KiiiKiii, Artist, South Korean girl group"))
+        waitFor(named("WhyKiiiKiii, EP, 2026"))
+        find("music-artist", hasText("View all songs") and hasClickAction()).performClick()
+        val far = "Pop Off Pop Off"
+        find("music-shelf", named("More for Pop Off Pop Off, KiiiKiii")).performClick()
+        tapText("Open album")
+        waitFor(popOffTrack)
+        chooseAgain()
+        compose.onNode(wordsField).performTextReplacement("pop off live stage")
+        until("the typed words are searched") { server.uploadReads().lastOrNull()?.query?.get("q") == "pop off live stage" }
+        waitFor(upload(server.uploads().getJSONObject(0)))
+        return lastResult to far
+    }
+    private fun sheetStands() {
+        waitFor(sheet, 20)
+        compose.onNode(wordsField).assertTextContains("pop off live stage")
+        waitFor(upload(server.uploads().getJSONObject(0)))
+    }
+    private fun backOut(far: String) {
+        compose.onNodeWithContentDescription("Close").performClick()
+        until("the sheet closes") { !shown(sheet) }
+        waitFor(popOffTrack)
+        compose.onNodeWithContentDescription("Back").performClick()
+        // Further down this artist's songs, where the album was opened.
+        waitFor(hasTestTag("music-shelf"))
+        waitFor(hasContentDescription("$far, ", substring = true) and hasClickAction() and hasAnyAncestor(hasTestTag("music-shelf")))
+    }
+
+    /** Turning the phone, another tab and Imports are not a reason to lose the page, the place on it or what was typed. */
+    @Test fun aTurnedPhoneAndOtherTabsKeepEverythingWhereItWas() {
+        val (_, far) = goDeep()
+        val read = pages(); val searched = server.uploadReads().size
+        turn(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)
+        sheetStands()
+        capture("turned-sheet")
+        compose.onNodeWithTag("choose-source").performTouchInput { swipeUp() }
+        compose.waitForIdle()
+        capture("turned-sheet-down")
+        fun whole() = server.uploads().let { all -> (0 until all.length()).filter { i -> compose.onAllNodes(upload(all.getJSONObject(i))).fetchSemanticsNodes().any { it.boundsInRoot.height >= it.size.height } } }
+        val turned = whole()
+        assertTrue("A phone on its side has room for uploads: $turned", turned.size >= 3)
+        turn(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+        waitFor(sheet, 20)
+        until("the same uploads are there: $turned") { whole().contains(turned.first()) }
+        compose.onNodeWithTag("choose-source").performScrollToIndex(0)
+        sheetStands()
+        assertEquals("Nothing is asked for again", read to searched, pages() to server.uploadReads().size)
+
+        // Turned while the server has the pick and has not answered. The sheet says nothing until it does.
+        val path = "/catalog/recordings/$POP_OFF/add"
+        val answer = CountDownLatch(1).also { server.held[path] = it }
+        server.finishImports = false
+        tap(upload(server.uploads().getJSONObject(0)))
+        compose.onNodeWithContentDescription("Use this source, adds to Library").performClick()
+        until("the pick is sent") { server.adds().size == 1 }
+        turn(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)
+        sheetStands()
+        assertFalse(shown(hasContentDescription("Use this source, adds to Library") and isEnabled()))
+        turn(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+        sheetStands()
+        server.held.remove(path); answer.countDown()
+        until("the answer closes the sheet") { !shown(sheet) }
+        assertEquals("It is asked once", 1, server.adds().size)
+        waitFor(hasContentDescription("Adding to Library: Pop Off Pop Off", substring = true))
+
+        compose.onNodeWithTag("music-release").performScrollToNode(sixthTrack)
+        turn(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)
+        waitFor(hasText("WhyKiiiKiii") and isHeading() or sixthTrack)
+        compose.onNodeWithTag("music-release").performScrollToNode(sixthTrack)
+        val low = compose.onNode(sixthTrack).getUnclippedBoundsInRoot()
+        for (elsewhere in listOf("Library", "Home")) {
+            tab(elsewhere); tab("Discover")
+            waitFor(sixthTrack)
+            assertEquals("The same place on the same page", low, compose.onNode(sixthTrack).getUnclippedBoundsInRoot())
+        }
+        capture("turned-album")
+        turn(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+        waitFor(sixthTrack)
+        assertEquals(read, pages())
+
+        // Back goes where it always did, to the same rows at the same place.
+        compose.onNodeWithContentDescription("Back").performClick()
+        waitFor(hasContentDescription("$far, ", substring = true) and hasClickAction() and hasAnyAncestor(hasTestTag("music-shelf")))
+        compose.onNodeWithContentDescription("Back").performClick()
+        waitFor(hasContentDescription("Search KiiiKiii’s music") and hasSetTextAction())
+        compose.onNodeWithContentDescription("Back").performClick()
+        waitFor(hasContentDescription("Search music") and hasSetTextAction())
+        field("Search music").assertTextContains("KiiiKiii")
+        tapText("Songs")
+        until("the tab is open") { shown(hasText("Songs") and isSelectable() and isSelected()) }
+        tab("Library"); tab("Discover")
+        compose.onNode(hasText("Songs") and isSelectable()).assertIsSelected()
+        field("Search music").assertTextContains("KiiiKiii")
+
+        // Another account starts at the beginning.
+        tapText("All")
+        tap(named("KiiiKiii, Artist, South Korean girl group"))
+        waitFor(hasContentDescription("Search KiiiKiii’s music") and hasSetTextAction())
+        val vm = model
+        compose.runOnIdle { vm.logout() }
+        until("signed out") { app.graph.session.capture() == null }
+        tab("Library")
+        server.account = "another-fixture-account"
+        compose.signInThroughSettings("discover-other@example.test", "fixture-only-password") { app.graph.session.capture() != null }
+        tab("Discover")
+        waitFor(hasContentDescription("Search music") and hasSetTextAction())
+        // Nor does the player bar go on with the first account's song.
+        val left = compose.onAllNodes(hasText("KiiiKiii")).fetchSemanticsNodes().map { it.config.getOrNull(SemanticsProperties.ContentDescription) }
+        assertTrue("Nothing of the first account: $left", left.isEmpty())
+    }
+
+    /** Android closes an app it needs the memory of. Only what it saved comes back: no view model, no pages and no results. */
+    @Test fun anAppTheSystemClosedComesBackToTheSamePlace() {
+        val (_, far) = goDeep()
+        val read = pages()
+        val gone = object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
+            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityResumed(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
+            override fun onActivityPostSaveInstanceState(activity: Activity, state: Bundle) {
+                (activity as MainActivity).viewModelStore.clear()
+                app.graph.discovery.retire()
+                app.graph.musicAdds.retire()
+            }
+        }
+        app.registerActivityLifecycleCallbacks(gone)
+        try { compose.activityRule.scenario.recreate() } finally { app.unregisterActivityLifecycleCallbacks(gone) }
+        sheetStands()
+        capture("restored-sheet")
+        until("the album is read again") { server.sent.drop(0).count { it.path == "/discover/releases/$WHY_KIIIKIII" } == 2 }
+        backOut(far)
+        capture("restored-shelf")
+        compose.onNodeWithContentDescription("Back").performClick()
+        waitFor(hasContentDescription("Search KiiiKiii’s music") and hasSetTextAction())
+        compose.onNodeWithContentDescription("Back").performClick()
+        waitFor(named("KiiiKiii, Artist, South Korean girl group"))
+        field("Search music").assertTextContains("KiiiKiii")
+        assertTrue(pages() > read)
     }
 
     /** A matched upload without audio is marked, and a different one plays without another tap on the song. */

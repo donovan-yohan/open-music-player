@@ -130,6 +130,7 @@ import com.soundq.android.product.preferences.*
     val catalogActions=if(destination=="Catalog" && importView==null && auth is AuthState.SignedIn) remember(model,accountVersion){model.catalogActions()} else null
     DisposableEffect(catalogActions){onDispose {catalogActions?.close()}}
     var discoveryVisit by remember {mutableStateOf(0L)}
+    val discoverPlace=rememberSaveable(saver=com.soundq.android.product.discovery.DiscoverPlace.saver(model)) {model.discoverPlace}
     // A panel can open and close before the Discover composition observes it.
     var radarArtworkRoot by remember {mutableStateOf(RadarArtworkRoute())}
     fun retireRadarArtwork() {
@@ -248,6 +249,8 @@ import com.soundq.android.product.preferences.*
     fun openAccount() {openSettings(SettingsRoute.decode(settingsRoutes)+accountEntry(auth))}
     fun navigate(next:String) {
         if(auth !is AuthState.SignedIn&&next !in setOf("Library","Downloads")){openAccount();return}
+        // Tapping Discover while it shows goes to its first page. From anywhere else it is as it was left.
+        if(next=="Discover"&&destination=="Discover"&&importView==null&&settingsRoutes.isEmpty()&&detailsRoute==null)discoverPlace.top()
         recoveryRetirement.retire() // Pagination also retires on navigation to the same destination.
         settingsReturn=null
         acquisitionReturn=emptyList()
@@ -373,6 +376,7 @@ import com.soundq.android.product.preferences.*
                     if(activeImport!=null) {
                         fun closeImports(){model.graph.imports.close(activeImport);importView=null}
                         androidx.activity.compose.BackHandler {closeImports();returnToSettings()}
+                        LaunchedEffect(activeImport) {model.arriveAtImports(activeImport)}
                         // The batch observer already reads this job. Its news refreshes the open screen without another poll.
                         val importJobs by model.graph.imports.jobs.collectAsStateWithLifecycle()
                         val shownImport=imports.selected?.id ?: imports.acknowledgement?.id
@@ -399,7 +403,7 @@ import com.soundq.android.product.preferences.*
                                 {receipt->model.recoverSourceImport(activeImport,receipt)},
                                 {receipt->model.retrySourceImport(activeImport,receipt)},{receipt->model.recoverDurableImport(activeImport,receipt)},{receipt->model.retryDurablePublication(activeImport,receipt)},
                                 onOpenPlaylist={confirmation->model.graph.imports.openPlaylistTarget(activeImport,confirmation){id->closeImports();navigate("Playlists");if(model.graph.playlistDetail.select(id)!=null)model.retryPlaylistDetail()}},
-                                songs=importedSongs.songs,songRow={importedSongs.Row(it)},
+                                songs=importedSongs.songs,songRow={importedSongs.Row(it)},namedRow={job,select->importedSongs.Named(job,select)},
                                 currentDraft={model.graph.imports.state.value.draft.text})
                         }
                     } else if(destination=="Acquisition") Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -418,7 +422,7 @@ import com.soundq.android.product.preferences.*
                         com.soundq.android.product.discovery.DiscoverScreen(model,discoveryView,discoveryIntake,{openImports()},{openSettings()},{navigate("Acquisition")},
                             onTaste = { openSettings(listOf(SettingsRoute.ListeningImports)) }, radarArtworkRoot=radarArtworkRoot,
                             addToPlaylist=::addOwnedToPlaylist,
-                            radarVisible={destination=="Discover"&&importView==null&&panel==null&&picker==null&&detailsRoute==null&&settingsRoutes.isEmpty()&&!gallery})
+                            radarVisible={destination=="Discover"&&importView==null&&panel==null&&picker==null&&detailsRoute==null&&settingsRoutes.isEmpty()&&!gallery},saved=discoverPlace)
                         com.soundq.android.product.imports.SourceImportOptions(model,discoveryIntake)
                     } else if(destination in listOf("Home","History")) Box(Modifier.weight(1f).fillMaxWidth()) {
                         HomeDestinationScreen(model,route,{navigate("Library")},{openSettings()},revealOwner,onHistory={navigate("History")})

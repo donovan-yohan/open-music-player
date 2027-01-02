@@ -7,6 +7,12 @@ import org.junit.Test
 import java.io.File
 
 class ReleaseRadarWireTest {
+ /** Words for the listener, who knows nothing of servers and events. */
+ @Test fun aNewListenerReadsThatNothingWasPlayedYet() {
+  val body=Json.parseToJsonElement(javaClass.getResource("/release-radar-wire.json")!!.readText()).jsonObject
+  val coverage=JsonObject(body.getValue("coverage").jsonObject+mapOf("serverEvents" to JsonPrimitive(0)))
+  assertEquals("Nothing played yet",radarEmptyMessage(RadarJson.page(JsonObject(body+mapOf("coverage" to coverage))).coverage))
+ }
  @Test fun actualGoWireAndMalformedControls() {
   val path=System.getProperty("soundq.radar.wire")
   val body=Json.parseToJsonElement(if(path==null)javaClass.getResource("/release-radar-wire.json")!!.readText() else File(path).readText()).jsonObject

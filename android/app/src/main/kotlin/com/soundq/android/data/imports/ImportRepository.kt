@@ -17,7 +17,7 @@ class ImportSubmission internal constructor(internal val scope:AccountScope,inte
 class ImportSourcePlan internal constructor(internal val view:ImportView,val choice:SourceChoice,internal val fromDiscovery:Boolean=false)
 enum class ImportPlaylistPhase { AwaitingImport, AwaitingLibrary, AwaitingMembership, Confirmed }
 data class ImportPlaylistConfirmation(val playlist:PlaylistId,val job:ImportJobId,val track:TrackId?,val phase:ImportPlaylistPhase)
-data class ImportsState(val draft:ImportDraft=ImportDraft(""),val pending:Boolean=false,val consumed:Boolean=false,val acknowledgement:ImportAcknowledgement?=null,val selected:ImportJob?=null,val recent:List<ImportJob> = emptyList(),val loading:Boolean=false,val error:SafeFailure.Reason?=null,val invalidLink:Boolean=false,val sourceReceipt:SourceImportReceipt?=null,val durableReceipt:com.soundq.android.data.acquisition.IntakeReceipt?=null,val sourcePlan:ImportSourcePlan?=null,val playlistChoices:List<PlaylistSummary> = emptyList(),val playlistTotal:Int?=null,val chosenPlaylist:PlaylistSummary?=null,val playlistConfirmation:ImportPlaylistConfirmation?=null)
+data class ImportsState(val draft:ImportDraft=ImportDraft(""),val pending:Boolean=false,val consumed:Boolean=false,val acknowledgement:ImportAcknowledgement?=null,val selected:ImportJob?=null,val recent:List<ImportJob> = emptyList(),val loading:Boolean=false,val error:SafeFailure.Reason?=null,val invalidLink:Boolean=false,val sourceReceipt:SourceImportReceipt?=null,val durableReceipt:com.soundq.android.data.acquisition.IntakeReceipt?=null,val sourcePlan:ImportSourcePlan?=null,val playlistChoices:List<PlaylistSummary> = emptyList(),val playlistTotal:Int?=null,val chosenPlaylist:PlaylistSummary?=null,val playlistConfirmation:ImportPlaylistConfirmation?=null,val recentFailed:Boolean=false)
 /** What one Discover row can truthfully say about the import it started this session. */
 enum class RowImport { Idle, Active, Complete, Failed, Unknown }
 /** A row's submission until it settles: an exact job, or an outcome without one. */
@@ -195,9 +195,21 @@ class ImportRepository(private val session:AccountSession,private val api:SoundQ
         }
         catch(e:Exception){finishRead(candidate,token,(e as? SafeFailure)?.reason ?: SafeFailure.Reason.Network)}
     }
+    /** Jobs that name their song go on as Discover's adds, with the song's own name and both ways forward. */
+    @Volatile internal var songs:(AccountScope,List<ImportJob>)->Unit={_,_->}
+    /** The list is there when Imports opens. It waits for nothing the listener asks for, and holds nothing up. */
+    fun arrive(candidate:ImportView) {
+        if(!current(candidate))return
+        val jobs=try {api.recentImports(candidate.scope){current(candidate)}} catch(_:Exception) {
+            synchronized(this){if(current(candidate)&&mutable.value.recent.isEmpty())mutable.value=mutable.value.copy(recentFailed=true)}
+            return
+        }
+        progressObservation.observed(candidate.scope,jobs);songs(candidate.scope,jobs)
+        synchronized(this){if(current(candidate))mutable.value=mutable.value.copy(recent=jobs,recentFailed=false)}
+    }
     fun recent(candidate:ImportView) {
         val token=beginRead(candidate) ?: return
-        try {val jobs=api.recentImports(candidate.scope){ownsRead(candidate,token)};progressObservation.observed(candidate.scope,jobs);finishRead(candidate,token){it.copy(recent=jobs)}}
+        try {val jobs=api.recentImports(candidate.scope){ownsRead(candidate,token)};progressObservation.observed(candidate.scope,jobs);songs(candidate.scope,jobs);finishRead(candidate,token){it.copy(recent=jobs,recentFailed=false)}}
         catch(e:Exception){finishRead(candidate,token,(e as? SafeFailure)?.reason ?: SafeFailure.Reason.Network)}
     }
     @Synchronized fun select(candidate:ImportView,job:ImportJob) {

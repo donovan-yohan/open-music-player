@@ -251,6 +251,7 @@ class OriginalImportRecoveryTest {
         checkButton().performClick()
         compose.waitUntil(5_000) { f.repository.state.value.entry(op)?.phase == OriginalImportPhase.Refused }
         assertEquals(wiresHeld + 1, f.peer.server.requestCount)
+        assertEquals("The same sign-in is not looked at twice", 1, f.addReads.get())
         f.assertNoRecoveryWire()
     }
 
@@ -332,6 +333,8 @@ class OriginalImportRecoveryTest {
         val refreshPosts = AtomicInteger()
         val refreshReads = AtomicInteger()
         val refreshQuery = AtomicBoolean()
+        /** Looks once, on arrival, for catalog adds that are still running. It neither sends nor checks this import. */
+        val addReads = AtomicInteger()
         private val audio = byteArrayOf(31, 15, 8, 22)
         private val hash = MessageDigest.getInstance("SHA-256").digest(audio).joinToString("") { "%02x".format(it) }
         private val source = ContentOwner(HistoryKey.Device(DeviceFileId(UUID.randomUUID())), ContentRevision(hash, audio.size.toLong()), 1)
@@ -391,6 +394,7 @@ class OriginalImportRecoveryTest {
                         statusReads.incrementAndGet()
                         peer.reply(200, """{"account_id":"${scope.accountId}","operation_id":"$operation","status":"closed"}""")
                     }
+                    "GET" to "/api/v1/downloads" -> { addReads.incrementAndGet(); peer.reply(200, """{"jobs":[]}""") }
                     else -> { unexpected.incrementAndGet(); peer.reply(500, "{}") }
                 }
             }
@@ -432,6 +436,8 @@ class OriginalImportRecoveryTest {
             compose.onNodeWithContentDescription("Library, 0 tracks").assertExists()
             assertEquals(0, graph.library.state.value.total)
             assertTrue(graph.library.state.value.rows.isEmpty())
+            // Over before requests are counted.
+            compose.waitUntil(5_000) { addReads.get() == 1 }
         }
         fun unmount() {
             val owner = model ?: return

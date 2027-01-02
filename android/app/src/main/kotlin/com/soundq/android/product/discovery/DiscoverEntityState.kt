@@ -148,6 +148,9 @@ internal class EntityTrackPage(val edition: DiscoverBrowseEdition) {
 
 internal enum class EntityShelf(val label: String) { Top("Top tracks"), Albums("Albums"), Singles("Singles & EPs") }
 internal sealed class EntityDestination(val label: String) {
+    /** What a page that outlives its screen keeps: its open sheet, and how far down its lists are. */
+    val sheet = SheetSlot()
+    open val lists: List<ListPlace> get() = emptyList()
     class Shelf(val artist: EntityArtist, val kind: EntityShelf) : EntityDestination(kind.label) { val scroll = LazyListState() }
     class Editions(val album: EntityAlbum) : EntityDestination("Editions") { val scroll = LazyListState() }
 }
@@ -160,9 +163,12 @@ internal interface ArtistDestination {
 }
 
 /** Retention is local to this nested stack. The parent retains root Discover independently. */
-internal class EntityBrowseNavigation(initial: EntityDestination, private val origin: () -> Boolean) {
-    private val stack = mutableListOf(initial)
-    var destination by mutableStateOf(initial)
+internal class EntityBrowseNavigation(initial: List<EntityDestination>, private val origin: () -> Boolean) {
+    constructor(initial: EntityDestination, origin: () -> Boolean) : this(listOf(initial), origin)
+    private val stack = initial.toMutableList()
+    /** From the first page opened to the one that shows. */
+    val trail: List<EntityDestination> get() = stack
+    var destination by mutableStateOf(initial.last())
         private set
     var visit by mutableStateOf<EntityBrowseVisit?>(null)
         private set

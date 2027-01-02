@@ -69,6 +69,10 @@ internal class Upload(val source: ImportSource, val provider: SourceProvider, va
     val durationMs: Long?, val thumbnailUrl: String?, val preview: ImportSource, val lengthDeltaMs: Long?,
     val versionWord: String?, val differs: Boolean, val automatic: Boolean) {
     override fun toString() = "Upload([redacted])"
+    companion object {
+        /** An upload the listener picked before a restart. Its address is all that is left of it. */
+        fun again(source: ImportSource) = Upload(source, SourceProvider.entries.single { it.wire == source.provider }, "", "", null, null, source, null, null, false, false)
+    }
 }
 internal class UploadPage(val query: String, val failed: Set<SourceProvider>, val uploads: List<Upload>)
 
@@ -90,25 +94,30 @@ internal class MusicReads(private val api: SoundQApi) {
         require(offset in 0..MAX_OFFSET && query.codePointCount(0, query.length) <= MAX_QUERY && (query.isNotBlank() || artist != null))
         require(!live || offset == 0)
         require(artist == null || kind == DiscoveryResultType.Song || kind == DiscoveryResultType.Album)
+        val asked = api.presence.now()
         val reply = api.musicExchange(scope, path("/discover/music", "q" to query.takeIf(String::isNotBlank),
             "kind" to kind.name.lowercase(), "artistMbid" to artist?.value, "limit" to "$PAGE", "offset" to "$offset",
             "live" to "1".takeIf { live }), calls = calls, valid = valid)
-        return MusicJson.page(reply, kind, offset, live)
+        return MusicJson.page(reply, kind, offset, live).also { page -> api.presence.saved(scope, asked, page.results.mapNotNull { it.trackId }) }
     }
 
     fun release(scope: AccountScope, group: ReleaseGroupMbid, edition: ReleaseMbid?, calls: DiscoveryCalls,
         valid: () -> Boolean): ReleasePage {
         canonicalMembershipId(group.value)
+        val asked = api.presence.now()
         val reply = api.musicExchange(scope, path("/discover/releases/${group.value}", "edition" to edition?.value), calls = calls, valid = valid)
-        return MusicJson.release(reply, group, edition)
+        return MusicJson.release(reply, edition).also { page -> api.presence.saved(scope, asked, page.tracks.mapNotNull { it.trackId }) }
     }
 
-    /** Reads both providers for one recording. Order, fit and differences are the server's answer. */
+    /**
+     * Reads both providers for one recording. Order, fit and differences are the server's answer. [index] and [edition] say
+     * which song it is when MusicBrainz is busy.
+     */
     fun uploads(scope: AccountScope, recording: RecordingMbid, query: String? = null, index: IndexRef? = null,
-        provider: SourceProvider? = null, calls: DiscoveryCalls? = null, valid: () -> Boolean): UploadPage {
+        provider: SourceProvider? = null, edition: ReleaseMbid? = null, calls: DiscoveryCalls? = null, valid: () -> Boolean): UploadPage {
         canonicalMembershipId(recording.value)
         val reply = api.musicExchange(scope, path("/catalog/recordings/${recording.value}/uploads",
-            "q" to query?.takeIf(String::isNotBlank), "provider" to provider?.wire, "indexRef" to index?.value), calls = calls, valid = valid)
+            "q" to query?.takeIf(String::isNotBlank), "provider" to provider?.wire, "editionMbid" to edition?.value, "indexRef" to index?.value), calls = calls, valid = valid)
         return MusicJson.uploads(reply, recording)
     }
 
@@ -174,8 +183,9 @@ internal object MusicJson {
             releaseType = type(o.value("releaseType")?.text()), accountCopy = true, published = origin == MusicOrigin.Catalog)
     }
 
-    fun release(o: JsonObject, group: ReleaseGroupMbid, wanted: ReleaseMbid?): ReleasePage = parse {
-        require(o.text("releaseGroupMbid") == group.value)
+    /** The album can answer under another ID than it was asked for, because MusicBrainz merged two entries. The answer's is its own. */
+    fun release(o: JsonObject, wanted: ReleaseMbid?): ReleasePage = parse {
+        val group = ReleaseGroupMbid(o.id("releaseGroupMbid"))
         fun edition(e: JsonObject) = ReleaseEdition(ReleaseMbid(e.id("releaseMbid")), e.optional("date"), e.optional("country"),
             e.value("formats")?.jsonArray?.also { require(it.size <= 256) }?.map { it.text() }.orEmpty(), e.optional("disambiguation"),
             (e.number("discCount") ?: 1L).also { require(it in 0..256) }.toInt(),

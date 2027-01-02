@@ -64,8 +64,7 @@ class AppGraph internal constructor(context: Context, val endpoint: ApiEndpoint,
     val localUnlock=com.soundq.android.localunlock.LocalUnlock(File(directory,"local-unlock.v1.json"),session)
     val temporaryAudio by lazy {com.soundq.android.data.cache.TemporaryAudioCache(File(directory,"temporary-audio"),session)}
     val api:SoundQApi=SoundQApi(session,apiClient,com.soundq.android.data.acquisition.IntakeReceipts(File(directory,"intake-receipts.v1.json")),
-        libraryOwnershipReadback={scope->discovery.libraryChanged(scope);musicAdds.recheck(scope)},originalImports={originalImports},
-        libraryAbsence={scope,track->musicAdds.removed(scope,track)})
+        libraryOwnershipReadback={scope->discovery.libraryChanged(scope);musicAdds.recheck(scope)},originalImports={originalImports})
     val timeline=com.soundq.android.data.timeline.TimelineRepository(session,File(directory,"timeline"),api::analysisWaveform)
     val arrangementSave=com.soundq.android.data.timeline.ArrangementSave(api,timeline)
     val library=LibraryRepository(session,api::library,api::like,LibrarySortStore(File(directory,"library-sort")))
@@ -98,9 +97,14 @@ class AppGraph internal constructor(context: Context, val endpoint: ApiEndpoint,
     internal val catalogEdits = com.soundq.android.data.discovery.CatalogEdits(api, io, ::refreshCatalogLibrary) { scope, copy ->
         catalogNow.value?.takeIf { it.scope.epoch == scope.epoch && it.song.copy == copy }?.let { catalogListening?.rejected(it) }
     }
-    internal val musicAdds = com.soundq.android.data.discovery.MusicAdds(api, io, imports::follow, imports::unfollow, ::refreshCatalogLibrary)
+    internal val musicAdds = com.soundq.android.data.discovery.MusicAdds(api, io, imports::follow, imports::unfollow) { scope, track, old ->
+        track?.let { rememberCatalogTrack(scope, it) }
+        refreshCatalogLibrary(scope)
+        old?.let(playlistDetail::replaced)
+    }
     init { io.launch { session.scopeRevision.collect { catalogEdits.retireObsolete(); musicAdds.retireObsolete() } } }
     init { io.launch { musicAdds.observe(imports.jobs) } }
+    init { imports.songs = musicAdds::take; imports.progressObservation.arrived = { scope -> io.launch { musicAdds.resume(scope) } } }
     internal val phoneAudio=com.soundq.android.data.device.PhoneAudioRepository(this, openPhoneAudioStore)
     internal val podcasts=com.soundq.android.data.podcast.PodcastDownloads(this)
     private val phoneImportOriginals=PhoneImportOriginals(phoneAudio,session::version)

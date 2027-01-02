@@ -63,7 +63,7 @@ for node in ast.walk(ast.parse(text)):
 class LibraryCollection''')
             value = value.replace('class SoundQApi(val session:AccountSession) {', '''class SoundQApi(val session:AccountSession) {
  var libraryOwnershipReadback:(AccountScope)->Unit={}
- var libraryAbsence:(AccountScope,TrackId)->Unit={_,_->}
+ private val presence=object {fun now()=0L;fun read(scope:AccountScope,asked:Long,tracks:Set<TrackId>,whole:Boolean){}}
  var libraryBody=LibraryPayload(listOf(com.soundq.android.data.trackdetails.TrackDetails(Track(TrackId(1),"owned","artist"))))
  private fun authorized(scope:AccountScope,path:String,valid:()->Boolean,expectedStatus:Int):LibraryPayload {
   session.checkRemote(scope);check(valid());check(path.startsWith("/library?limit=100&offset=0&"));return libraryBody
@@ -91,7 +91,8 @@ private class RowActions {val surface:RadarArtworkRoute?=null;var notesOnRows=fa
 private enum class SoundQRowImport {Idle}
 private class MusicSong(val key:Any)
 private class MusicSongActions {var olderState:(MusicSong)->SoundQRowImport={SoundQRowImport.Idle};fun clear(){}}
-private fun rememberMusicSongActions(model:ProductViewModel,scope:com.soundq.android.data.AccountScope,view:DiscoveryView,root:RadarArtworkRoute,shown:Boolean)=MusicSongActions()
+private object place {val sheet:Any?=null}
+private fun rememberMusicSongActions(model:ProductViewModel,scope:com.soundq.android.data.AccountScope,view:DiscoveryView,root:RadarArtworkRoute,shown:Boolean,sheet:Any?)=MusicSongActions()
 private fun recordingImportRow(recording:Any)=recording
 private fun rowImport(origin:Any?,jobs:Map<String,Any?>)=SoundQRowImport.Idle
 private fun rememberDiscoveryRowActions(model:ProductViewModel,view:DiscoveryView?,root:RadarArtworkRoute,shown:Boolean)=RowActions()

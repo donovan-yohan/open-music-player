@@ -45,7 +45,7 @@ class RadarRead internal constructor(internal val view:DiscoveryView,internal va
 class RadarFind internal constructor(internal val view:DiscoveryView,internal val draft:DiscoveryDraft,internal val page:RadarPage,internal val song:RadarSong,internal val token:Any){internal var dispatched=false}
 
 fun radarEmptyMessage(coverage:RadarCoverage):String=when {
- coverage.serverEvents==0->"No server listening history yet"
+ coverage.serverEvents==0->"Nothing played yet"
  coverage.seedsSelected==0&&coverage.serverEvents!=null&&coverage.serverEvents>0->"No identified listened-to artists yet"
  coverage.partial->"No releases found in this search"
  else->"No new releases found"

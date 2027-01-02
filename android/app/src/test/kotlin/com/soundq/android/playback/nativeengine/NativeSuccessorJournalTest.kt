@@ -310,6 +310,20 @@ class NativeSuccessorJournalTest {
         assertFalse(runBlocking { task.await() }); assertEquals(listOf(0, 1, 0), f.hardware.loads.map { it.first })
     }
 
+    /** A song's Library copy can be replaced while it waits in the queue. Nobody's turn changes. */
+    @Test fun aRowReplacedByAnotherKeepsEveryTurnInAShuffledQueue() = Fixture(authoredSuccessor = false, includePlayNextRow = true).use { f ->
+        f.player.setMediaItems(f.items); f.player.shuffleModeEnabled = true
+        fun turns() = f.player.currentTimeline.let { line ->
+            generateSequence(line.getFirstWindowIndex(true)) { line.getNextWindowIndex(it, Player.REPEAT_MODE_OFF, true) }.takeWhile { it >= 0 }.toList()
+        }
+        val before = turns(); assertEquals(f.items.size, before.size)
+        repeat(10) { n ->
+            val row = f.items.indices.filter { it != f.player.currentMediaItemIndex }.let { it[n % it.size] }
+            f.player.replaceMediaItem(row, f.player.getMediaItemAt(row).buildUpon().setMediaId("copy-$n").build())
+            assertEquals("copy-$n", f.player.getMediaItemAt(row).mediaId); assertEquals(before, turns())
+        }
+    }
+
     @Test fun serviceClockSeekRefusesUnrelatedInsertionAndRevokedAccount() {
         for (revoke in listOf(false, true)) Fixture(authoredSuccessor = false).use { f ->
             f.armNatural(); f.hardware.publishNaturalReceipt = false; assertTrue(f.hardware.crossNatural())
