@@ -120,8 +120,8 @@ An older snapshot can still answer ordinary searches, with its original date.
 **For you** and **Release radar** can use this file directly for a
 [reviewed YouTube Music or Spotify import](youtube-music.md) when there is no published
 catalog and no online artist link. This does not require a failed request,
-a play or permission to contact MusicBrainz. SoundQ shows the snapshot date
-and skips ambiguous artist names. Only snapshots less than seven days old
+a play or permission to contact MusicBrainz. SoundQ skips ambiguous
+artist names. Only snapshots less than seven days old
 can supply Release radar. These results have no audio or save permissions.
 
 ## Build a generation offline
