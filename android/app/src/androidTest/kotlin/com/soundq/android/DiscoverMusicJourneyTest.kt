@@ -293,6 +293,13 @@ class DiscoverMusicJourneyTest {
         server.cached = setOf(WHY_KIIIKIII)
         tap(named("Retry tracklist"))
         waitFor(hasContentDescription("Track 3, Pop Off Pop Off", substring = true))
+        // An album's song has no index reference. The open edition says which song it is while MusicBrainz is busy.
+        tap(popOffTrack)
+        waitFor(sheet)
+        waitFor(isSelectable() and hasContentDescription("YouTube", substring = true) and hasContentDescription("Pop Off", substring = true))
+        assertEquals(mapOf("editionMbid" to WHY_EDITION), server.uploadReads().single().query)
+        compose.onNodeWithContentDescription("Close").performClick()
+        until("the sheet closes") { !shown(sheet) }
 
         compose.onNodeWithContentDescription("Back").performClick()
         compose.onNodeWithContentDescription("Back").performClick()

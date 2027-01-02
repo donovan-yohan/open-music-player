@@ -132,7 +132,7 @@ private fun Upload.facts(): UploadFacts {
         state.last = pending
         try {
             val found = visit.read { calls, valid ->
-                model.graph.api.musicReads.uploads(scope, song.recording, pending.text, song.index, pending.provider, calls, valid)
+                model.graph.api.musicReads.uploads(scope, song.recording, pending.text, song.index, pending.provider, song.edition, calls, valid)
             }
             if (visit.current() && state.pending === pending) { state.accept(pending, found); state.pending = null }
         } catch (cancelled: CancellationException) { throw cancelled }

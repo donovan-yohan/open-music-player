@@ -219,11 +219,12 @@ class MusicDiscoverTest {
         var reply = json(uploads("${upload(2, ",\"versionWord\":\"live\"")},${upload(1)}", cloud = "failed"))
         val seen = f.serve { reply }
         val api = f.catalogApi(); val scope = api.session.capture()!!
-        fun read() = api.musicReads.uploads(scope, facts.recording, "pop off", IndexRef(REF), SourceProvider.YouTube) { true }
+        fun read() = api.musicReads.uploads(scope, facts.recording, "pop off", IndexRef(REF), SourceProvider.YouTube, ReleaseMbid(EDITION_ID)) { true }
         val page = read()
         assertEquals(listOf("Upload 2", "Upload 1"), page.uploads.map { it.title })
         assertEquals("live", page.uploads[0].versionWord); assertEquals(5715L, page.uploads[0].lengthDeltaMs); assertEquals(setOf(SourceProvider.SoundCloud), page.failed)
-        assertEquals(setOf("q", "provider", "indexRef"), seen.single().url.queryParameterNames)
+        assertEquals(mapOf("q" to "pop off", "provider" to "youtube", "editionMbid" to EDITION_ID, "indexRef" to REF),
+            seen.single().url.let { url -> url.queryParameterNames.associateWith(url::queryParameter) })
         for ((code, status, reason) in listOf(Triple("UNSUPPORTED_LINK", 400, MusicRefusal.UnsupportedLink), Triple("PROTECTED_LINK", 400, MusicRefusal.ProtectedLink), Triple("MUSIC_UNAVAILABLE", 503, MusicRefusal.Unavailable), Triple("NEW_CODE", 409, MusicRefusal.Other))) {
             reply = refusal(code, status)
             val refused = runCatching { read() }.exceptionOrNull() as MusicRefused

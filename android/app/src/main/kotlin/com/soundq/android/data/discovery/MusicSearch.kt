@@ -105,12 +105,15 @@ internal class MusicReads(private val api: SoundQApi) {
         return MusicJson.release(reply, edition).also { page -> api.presence.saved(scope, asked, page.tracks.mapNotNull { it.trackId }) }
     }
 
-    /** Reads both providers for one recording. Order, fit and differences are the server's answer. */
+    /**
+     * Reads both providers for one recording. Order, fit and differences are the server's answer. [index] and [edition] say
+     * which song it is when MusicBrainz is busy.
+     */
     fun uploads(scope: AccountScope, recording: RecordingMbid, query: String? = null, index: IndexRef? = null,
-        provider: SourceProvider? = null, calls: DiscoveryCalls? = null, valid: () -> Boolean): UploadPage {
+        provider: SourceProvider? = null, edition: ReleaseMbid? = null, calls: DiscoveryCalls? = null, valid: () -> Boolean): UploadPage {
         canonicalMembershipId(recording.value)
         val reply = api.musicExchange(scope, path("/catalog/recordings/${recording.value}/uploads",
-            "q" to query?.takeIf(String::isNotBlank), "provider" to provider?.wire, "indexRef" to index?.value), calls = calls, valid = valid)
+            "q" to query?.takeIf(String::isNotBlank), "provider" to provider?.wire, "editionMbid" to edition?.value, "indexRef" to index?.value), calls = calls, valid = valid)
         return MusicJson.uploads(reply, recording)
     }
 

@@ -180,6 +180,8 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
     }
 
     private fun uploads(request: RecordedRequest, recording: String, query: Map<String, String>): MockResponse {
+        // Something has to say which song this is when MusicBrainz cannot.
+        if (musicBrainzBusy && "indexRef" !in query && "editionMbid" !in query) return refusal("MUSIC_UNAVAILABLE", 503)
         val words = query["q"]
         if (words != null && words.startsWith("https://") && "youtube.com/watch" !in words && "soundcloud.com/" !in words) return refusal("UNSUPPORTED_LINK", 400)
         if (words != null && "protected" in words) return refusal("PROTECTED_LINK", 400)

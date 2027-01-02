@@ -164,7 +164,7 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
         val outcome = commanded(valid) { command ->
             fun wanted() = valid() && command()
             val found = try {
-                withContext(Dispatchers.IO) { model.graph.api.musicReads.uploads(scope, song.recording, index = song.facts.index, valid = ::wanted) }
+                withContext(Dispatchers.IO) { model.graph.api.musicReads.uploads(scope, song.recording, index = song.facts.index, edition = song.facts.edition, valid = ::wanted) }
             } catch (_: MusicRouteMissing) { return@commanded matchOlder(song, command, valid) }
             page = found
             automatic = found.uploads.firstOrNull { it.automatic }
