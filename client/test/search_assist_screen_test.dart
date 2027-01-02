@@ -684,7 +684,9 @@ class _DiscoveryAdapter implements HttpClientAdapter {
       return _json(assistEnvelope, statusCode: assistStatus);
     }
     if (options.path.startsWith('/catalog/') ||
-        options.path.startsWith('/discover/')) return oldCatalogRoute();
+        options.path.startsWith('/discover/')) {
+      return oldCatalogRoute();
+    }
     if (options.method == 'GET' && options.path == '/discovery/search') {
       return _json({
         'query': options.queryParameters['q'] ?? '',

@@ -327,7 +327,9 @@ class Track {
       },
       version: json['version'] as String?,
       mbRecordingId: json['mb_recording_id'] as String?,
-      mbReleaseId: json['mb_release_id'] as String?,
+      // The edition this account added the song from comes before what the
+      // shared copy was matched to.
+      mbReleaseId: (json['release_mbid'] ?? json['mb_release_id']) as String?,
       mbArtistId: json['mb_artist_id'] as String?,
       mbVerified: json['mb_verified'] as bool? ?? false,
       sourceUrl: json['source_url'] as String?,

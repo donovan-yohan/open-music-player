@@ -11,6 +11,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/api/api_client.dart';
 import '../../core/api/catalog_api.dart';
+import '../discovery/add_strip.dart';
 import '../discovery/catalog_browser.dart';
 import '../discovery/discover_copy.dart';
 import '../discovery/discover_rows.dart';
@@ -1316,7 +1317,8 @@ class _SearchScreenState extends State<SearchScreen> {
                               physics: NeverScrollableScrollPhysics(),
                               child: DiscoverSkeleton(
                                   label: DiscoverCopy.searchingMusic, rows: 12))
-                          : _section(context, queue)),
+                          : AddStripHost(
+                              api: _catalog, child: _section(context, queue))),
         ]));
   }
 

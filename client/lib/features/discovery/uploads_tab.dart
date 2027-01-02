@@ -152,6 +152,8 @@ class UploadOutcome extends StatelessWidget {
       return switch (failure) {
         DiscoverProblem.unsupportedLink =>
           const DiscoverNotice(DiscoverCopy.linkUnsupported),
+        DiscoverProblem.protectedLink =>
+          const DiscoverNotice(DiscoverCopy.linkProtected),
         null => empty
             ? const DiscoverNotice(DiscoverCopy.linkEmpty)
             : const SizedBox.shrink(),

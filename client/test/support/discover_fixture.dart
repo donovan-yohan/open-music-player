@@ -1,7 +1,15 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:open_music_player/core/storage/secure_storage.dart'
+    show AuthSessionScope;
+import 'package:open_music_player/core/engine/timeline_model.dart'
+    show TimelineModel;
+import 'package:open_music_player/core/engine/tempo_automation.dart'
+    show BeatSnapMode;
+import 'package:audio_service/audio_service.dart' show MediaItem;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show FontLoader, rootBundle;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:open_music_player/app/theme.dart';
@@ -15,9 +23,11 @@ import 'package:open_music_player/features/discovery/discover_navigation.dart';
 import 'package:open_music_player/features/discovery/discover_widgets.dart';
 import 'package:open_music_player/features/search/search_screen.dart';
 import 'package:open_music_player/providers/queue_provider.dart';
+import 'package:open_music_player/screens/queue_screen.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../flight_theme_typography_test.dart' show loadFlightFonts;
 import 'catalog_fixture.dart';
 import 'mock_dio_client.dart';
 
@@ -176,6 +186,60 @@ ResponseBody release(
           ],
     });
 
+Map<String, dynamic> songUpload(String id, String title,
+        {String provider = 'youtube',
+        String uploader = 'KiiiKiii',
+        int? ms = 142000,
+        int? delta,
+        String? word,
+        bool differs = false}) =>
+    {
+      'url': provider == 'youtube'
+          ? 'https://www.youtube.com/watch?v=$id'
+          : 'https://soundcloud.com/$id',
+      'provider': provider,
+      'title': title,
+      'uploader': uploader,
+      if (ms != null) 'durationMs': ms,
+      'fit': differs ? 'other' : 'likely',
+      if (delta != null) 'lengthDeltaMs': delta,
+      if (word != null) 'versionWord': word,
+      'differs': differs,
+      'automatic': false,
+    };
+ResponseBody songUploads(List<Map<String, dynamic>> uploads,
+        {String query = 'KiiiKiii Pop Off Pop Off',
+        Set<String> failed = const {},
+        List<String> asked = const ['youtube', 'soundcloud']}) =>
+    jsonReply({
+      'recording': {'mbid': popOff, 'title': 'Pop Off Pop Off'},
+      'query': query,
+      'providers': [
+        for (final provider in asked)
+          {
+            'provider': provider,
+            'status': failed.contains(provider) ? 'failed' : 'ok'
+          }
+      ],
+      'uploads': uploads,
+    });
+ResponseBody accepted(String job) => jsonReply({
+      'jobId': job,
+      'status': 'queued',
+      'recordingMbid': popOff,
+      'chosen': 'listener',
+      'missing': ['edition', 'trackPosition']
+    }, 201);
+ResponseBody job(String id, String status, {int? trackId}) => jsonReply({
+      'job_id': id,
+      'status': status,
+      'progress': 50,
+      'url': 'https://www.youtube.com/watch?v=a',
+      'source_type': 'youtube',
+      if (trackId != null) 'track_id': trackId,
+      'created_at': '2027-01-02T00:00:00Z'
+    });
+
 /// Discover inside a shell that keeps the player mounted, as the app has it.
 class DiscoverBench {
   DiscoverBench(this.wire, this.playback);
@@ -191,6 +255,10 @@ class DiscoverBench {
                 return true;
               }))),
       ...discoverRoutes(),
+      GoRoute(
+          path: '/queue/imports',
+          pageBuilder: (_, __) =>
+              const NoTransitionPage(child: QueueScreen(showImportJobs: true))),
     ])
   ]);
   final opened = <Uri>[];
@@ -222,6 +290,22 @@ class RecordedPlayback extends Fake implements PlaybackState {
   final _changes = ChangeNotifier();
   @override
   final snapshot = PlaybackSnapshot.empty();
+  @override
+  final queue = const <MediaItem>[];
+  @override
+  final currentIndex = null;
+  @override
+  final playbackContext = null;
+  @override
+  final timelineModel = TimelineModel(clips: const []);
+  @override
+  final transitionSnapMode = BeatSnapMode.free;
+  @override
+  final timelinePositionMs = 0;
+  @override
+  PlaybackAnalysisOrigin captureTrackAnalysisOrigin(
+          String trackId, AuthSessionScope session) =>
+      throw UnimplementedError();
   @override
   Future<void> playTrack(Map<String, dynamic> track) async =>
       calls.add('play ${track['id']} ${track['title']}');
@@ -286,6 +370,20 @@ Future<DiscoverBench> openDiscover(
           routerConfig: bench.router)));
   await rest(tester);
   return bench;
+}
+
+/// Widths only mean something with letters of a real shape. Phones use the
+/// system font, and this one is a little wider.
+Future<void> loadRealFonts(WidgetTester tester) async {
+  await loadFlightFonts(tester);
+  await tester.runAsync(() async {
+    final system = FontLoader('Roboto');
+    for (final weight in ['Regular', 'SemiBold']) {
+      system.addFont(rootBundle
+          .load('assets/fonts/spacegrotesk/SpaceGrotesk-$weight.ttf'));
+    }
+    await system.load();
+  });
 }
 
 /// Lets requests and short waits finish. Loading rows pulse for as long as

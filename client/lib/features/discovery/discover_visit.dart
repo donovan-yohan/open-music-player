@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../../core/api/catalog_api.dart';
 import '../../core/discovery/discovery_models.dart';
 import '../../core/discovery/discovery_service.dart';
+import 'discover_adds.dart';
 import 'music_list.dart';
 
 enum DiscoverSection { all, songs, artists, albums, uploads, podcasts }
@@ -34,8 +35,14 @@ class DiscoverVisit extends ChangeNotifier {
   /// The server has no music route, so the older page takes over.
   bool older = false;
 
+  static final _bare = RegExp(
+      r'^((www|m|music)\.)?(youtube\.com|youtu\.be|soundcloud\.com)/\S+$|^on\.soundcloud\.com/\S+$',
+      caseSensitive: false);
+
+  /// Words and a link are told apart as the server does it.
   static bool isLink(String words) {
-    final link = Uri.tryParse(words);
+    if (_bare.hasMatch(words)) return true;
+    final link = RegExp(r'\s').hasMatch(words) ? null : Uri.tryParse(words);
     return link != null &&
         const {'http', 'https'}.contains(link.scheme) &&
         link.host.isNotEmpty;
@@ -52,6 +59,7 @@ class DiscoverVisit extends ChangeNotifier {
   void search(String value, {bool submitted = false}) {
     final next = value.trim();
     if (next != words) {
+      DiscoverAdds.of(api).attend();
       _drop();
       words = next;
       // Only an upload can answer a link. Plain words go back to where the
@@ -69,6 +77,7 @@ class DiscoverVisit extends ChangeNotifier {
   }
 
   void open(DiscoverSection next) {
+    DiscoverAdds.of(api).attend();
     _beforeLink = null;
     section = next;
     _ask(Duration.zero);
@@ -281,10 +290,14 @@ class UploadSearch extends ChangeNotifier {
     final data = error.response!.data;
     final body = data is Map ? data['error'] ?? data : null;
     final code = body is Map ? body['code'] : null;
-    return const {'RESOLVE_UNSUPPORTED_URL', 'RESOLVE_INVALID_URL'}
-            .contains(code)
-        ? DiscoverProblem.unsupportedLink
-        : DiscoverProblem.unavailable;
+    return switch (code) {
+      'RESOLVE_UNSUPPORTED_URL' ||
+      'RESOLVE_INVALID_URL' ||
+      'UNSUPPORTED_LINK' =>
+        DiscoverProblem.unsupportedLink,
+      'PROTECTED_LINK' => DiscoverProblem.protectedLink,
+      _ => DiscoverProblem.unavailable,
+    };
   }
 
   @override

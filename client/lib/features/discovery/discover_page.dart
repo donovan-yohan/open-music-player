@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../core/api/catalog_api.dart';
+import 'add_strip.dart';
 import 'catalog_rows.dart' show CatalogNotice;
 
 /// The frame of an artist or release page. Another account never sees what
@@ -30,5 +31,6 @@ class DiscoverPage extends StatelessWidget {
               onPopInvokedWithResult: (popped, _) {
                 if (!popped) onBack?.call();
               },
-              child: Scaffold(appBar: bar, body: child)));
+              child: Scaffold(
+                  appBar: bar, body: AddStripHost(api: api, child: child))));
 }

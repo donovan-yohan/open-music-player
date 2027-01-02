@@ -200,8 +200,8 @@ class _MusicResultsState extends State<MusicResults> {
         list.first?.source == MusicSource.localIndex ? list.first!.asOf : null;
     return [
       if (list.newer == NewerMusic.looking)
-        DiscoverSkeleton(
-            key: const ValueKey('discover_looking'),
+        const DiscoverSkeleton(
+            key: ValueKey('discover_looking'),
             label: DiscoverCopy.lookingNewer,
             rows: 2)
       else if (list.loading)

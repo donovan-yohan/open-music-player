@@ -831,6 +831,7 @@ void main() {
 
   testWidgets('360 wide at 150% text cuts no status and overflows nowhere',
       (tester) async {
+    await loadRealFonts(tester);
     final bench = await openDiscover(tester, textScale: 1.5, (request) {
       return request.path.startsWith('/discover/releases')
           ? release()

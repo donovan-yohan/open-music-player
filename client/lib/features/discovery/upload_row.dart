@@ -64,7 +64,8 @@ class UploadRow extends StatelessWidget {
             onTap: onTap,
             child: Container(
                 constraints: BoxConstraints(minHeight: size),
-                decoration: BoxDecoration(
+                // Drawn over the row, so the thumbnail is as high as the row.
+                foregroundDecoration: BoxDecoration(
                     border: Border(bottom: BorderSide(color: colors.line))),
                 child: Row(children: [
                   _thumbnail(context, size),
@@ -111,6 +112,10 @@ class UploadRow extends StatelessWidget {
                                       Wrap(spacing: 12, children: facts),
                                     if (note != null)
                                       Text(note!,
+                                          // Only another song's long title
+                                          // is ever cut.
+                                          maxLines: 3,
+                                          overflow: TextOverflow.ellipsis,
                                           style: noteIsError
                                               ? text.status.copyWith(
                                                   color: Theme.of(context)

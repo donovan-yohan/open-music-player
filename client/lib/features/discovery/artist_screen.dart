@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../core/api/api_client.dart';
 import '../../core/api/catalog_api.dart';
 import 'catalog_browser.dart' show CatalogBrowser;
+import 'discover_adds.dart';
 import 'discover_copy.dart';
 import 'discover_navigation.dart';
 import 'discover_page.dart';
@@ -73,6 +74,7 @@ class _ArtistScreenState extends State<ArtistScreen> {
 
   void _search(String value) {
     _typing?.cancel();
+    DiscoverAdds.of(_api).attend();
     void drop() {
       _foundSongs?.dispose();
       _foundReleases?.dispose();

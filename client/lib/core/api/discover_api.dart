@@ -8,14 +8,19 @@ enum DiscoverProblem {
   notFound,
   noSource,
   sourcesDown,
+  uploadUsed,
   unsupportedLink,
+  protectedLink,
   unavailable
 }
 
 final class DiscoverException extends ApiException {
-  DiscoverException(this.problem, int status, {String? code})
+  DiscoverException(this.problem, int status, {String? code, this.usedBy})
       : super('Discover request failed', status, errorCode: code);
   final DiscoverProblem problem;
+
+  /// The song this account already saved the upload as.
+  final String? usedBy;
 
   static DiscoverProblem of(Object error) =>
       error is DiscoverException ? error.problem : DiscoverProblem.unavailable;
@@ -194,6 +199,58 @@ final class ReleasePage {
   final List<ReleaseTrack> tracks;
 }
 
+/// Someone's upload, compared with one song by the server. Every judgement here
+/// is the server's: [differs] is never worked out again.
+final class SongUpload {
+  SongUpload._(
+      this.url,
+      this.provider,
+      this.title,
+      this.uploader,
+      this.durationMs,
+      this.thumbnailUrl,
+      this.deltaMs,
+      this.versionWord,
+      this.differs);
+  factory SongUpload._parse(Map<String, dynamic> json) {
+    final url = _text(json['url']);
+    final link = Uri.tryParse(url);
+    if (link == null || !const {'http', 'https'}.contains(link.scheme)) {
+      _invalid();
+    }
+    return SongUpload._(
+        url,
+        UploadProvider.values.byName(_text(json['provider'])),
+        _text(json['title']),
+        _some(json['uploader']),
+        _length(json['durationMs']),
+        _some(json['thumbnailUrl']),
+        json['lengthDeltaMs'] as int?,
+        _some(json['versionWord']),
+        json['differs'] == true);
+  }
+  final String url, title;
+  final UploadProvider provider;
+  final String? uploader, thumbnailUrl, versionWord;
+  final int? durationMs, deltaMs;
+  final bool differs;
+}
+
+final class SongUploads {
+  SongUploads._(this.query, this.uploads, this.failed);
+  final String query;
+  final List<SongUpload> uploads;
+  final Set<UploadProvider> failed;
+}
+
+/// The server's answer to an Add: a download under way, or the copy this
+/// account already had.
+final class AddReceipt {
+  AddReceipt._(this.jobId, this.trackId);
+  final String? jobId;
+  final int? trackId;
+}
+
 /// The music questions of Discover. The server owns the lookup order and every
 /// music fact, so nothing here names a catalog, an index or MusicBrainz.
 extension DiscoverMusicApi on CatalogApi {
@@ -310,6 +367,71 @@ extension DiscoverMusicApi on CatalogApi {
         }
         return EditionId(rows.first['releaseMbid'] as String);
       });
+
+  /// Without [query] the server searches for the song itself.
+  Future<SongUploads> uploadsFor(String recording,
+          {String? query,
+          UploadProvider? provider,
+          String? indexRef,
+          required bool Function() current,
+          required CancelToken cancel}) =>
+      _discover(() async {
+        final json =
+            await _json('/catalog/recordings/${_uuidOf(recording)}/uploads',
+                query: {
+                  if (query != null) 'q': query,
+                  if (provider != null) 'provider': provider.name,
+                  if (indexRef != null) 'indexRef': indexRef,
+                },
+                accepts: const {200},
+                budget: const Duration(seconds: 20),
+                current: current,
+                cancel: cancel);
+        return SongUploads._(
+            json['query'] as String? ?? '',
+            List.unmodifiable((json['uploads'] as List? ?? const [])
+                .map((upload) => SongUpload._parse(upload))),
+            Set.unmodifiable([
+              for (final provider in json['providers'] as List)
+                if (provider['status'] != 'ok')
+                  UploadProvider.values.byName(_text(provider['provider']))
+            ]));
+      });
+
+  /// Sends which song and, when the listener chose, which upload. Never a
+  /// title, artist or cover. A lost reply is not sent again by itself.
+  Future<AddReceipt> addRecording(String recording,
+          {String? url,
+          EditionId? edition,
+          String? indexRef,
+          required bool Function() current}) =>
+      _discover(() async {
+        final json =
+            await _json('/catalog/recordings/${_uuidOf(recording)}/add',
+                body: {
+                  if (url != null) 'url': url,
+                  if (edition != null) 'editionMbid': edition.value,
+                  if (indexRef != null) 'indexRef': indexRef,
+                },
+                write: true,
+                accepts: const {200, 201},
+                budget: const Duration(seconds: 30),
+                current: current);
+        if (json['recordingMbid'] != recording) _invalid();
+        final track = json.containsKey('trackId') ? _id(json['trackId']) : null;
+        return AddReceipt._(track == null ? _text(json['jobId']) : null, track);
+      });
+
+  Future<({String status, int? trackId})> addJob(String jobId,
+          {required bool Function() current}) =>
+      _discover(() async {
+        final json = await _json('/downloads/${Uri.encodeComponent(jobId)}',
+            accepts: const {200}, current: current);
+        return (
+          status: _text(json['status']),
+          trackId: json['track_id'] == null ? null : _id(json['track_id'])
+        );
+      });
 }
 
 /// Reads a refusal. Go answers a route it does not have with one exact plain
@@ -337,10 +459,11 @@ Future<DiscoverException> _refusal(Response<ResponseBody> response) async {
             : DiscoverProblem.unavailable,
         status);
   }
-  String? code;
+  String? code, usedBy;
   try {
     final data = jsonDecode(text);
     if (data is Map) {
+      if (data['usedBy'] case {'title': final String title}) usedBy = title;
       final nested = data['error'];
       final value = nested is Map ? nested['code'] : data['code'];
       if (value is String) code = value;
@@ -352,10 +475,13 @@ Future<DiscoverException> _refusal(Response<ResponseBody> response) async {
       switch (code) {
         'NO_SOURCE_FOUND' => DiscoverProblem.noSource,
         'SOURCES_UNAVAILABLE' => DiscoverProblem.sourcesDown,
+        'UPLOAD_ALREADY_USED' => DiscoverProblem.uploadUsed,
         'UNSUPPORTED_LINK' => DiscoverProblem.unsupportedLink,
+        'PROTECTED_LINK' => DiscoverProblem.protectedLink,
         _ when status == 404 && code != null => DiscoverProblem.notFound,
         _ => DiscoverProblem.unavailable,
       },
       status,
-      code: code);
+      code: code,
+      usedBy: usedBy);
 }

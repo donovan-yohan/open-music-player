@@ -100,10 +100,17 @@ class TrackArtwork extends StatelessWidget {
           memCacheWidth: _cacheDimension(width),
           memCacheHeight: _cacheDimension(height),
           fadeInDuration: fadeIn ?? const Duration(milliseconds: 500),
-          errorListener: onFailed == null ? null : (_) => onFailed!(),
+          // The loader reports one failure for all rows that share a cover, so
+          // each row also reports its own.
+          errorListener: onFailed == null ? null : (_) {},
           useOldImageOnUrlChange: onFailed != null,
           placeholder: (_, __) => placeholder,
-          errorWidget: (_, __, ___) => placeholder,
+          errorWidget: (_, __, ___) {
+            if (onFailed case final failed?) {
+              WidgetsBinding.instance.addPostFrameCallback((_) => failed());
+            }
+            return placeholder;
+          },
         ),
       ),
     );

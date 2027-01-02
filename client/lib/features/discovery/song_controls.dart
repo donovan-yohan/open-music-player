@@ -1,14 +1,18 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart' show SemanticsBinding;
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 
+import '../../core/api/catalog_api.dart';
 import '../../core/audio/playback_state.dart';
 import '../../core/services/playlist_service.dart';
 import '../../shared/widgets/playback_resume_feedback.dart';
 import '../playlists/add_to_playlist.dart';
 import 'catalog_rows.dart' show CatalogSaveButton, catalogFeedback;
+import 'choose_source.dart';
+import 'discover_adds.dart';
 import 'discover_copy.dart';
 import 'discover_navigation.dart';
 import 'discover_song.dart';
@@ -53,6 +57,7 @@ class _SongControlsState extends State<SongControls> {
   final _firstItem = FocusNode(debugLabel: 'Discover song, first action');
   bool _playing = false;
   DiscoverSong get _song => widget.song;
+  DiscoverAdds get _adds => DiscoverAdds.of(_song.api);
 
   @override
   void dispose() {
@@ -62,7 +67,62 @@ class _SongControlsState extends State<SongControls> {
     super.dispose();
   }
 
+  /// Adds the server's match. Without one the listener chooses, for this same
+  /// song and only if this is still what they are looking at.
+  Future<void> _add() async {
+    final adds = _adds..attend();
+    if (!_song.api.isCurrent) return;
+    if (adds[_song.mbid]?.phase == AddPhase.needsSource) return _choose();
+    final attention = adds.attention;
+    final place =
+        GoRouter.maybeOf(context)?.routerDelegate.currentConfiguration;
+    final problem = await adds.add(_song);
+    if (const {DiscoverProblem.noSource, DiscoverProblem.sourcesDown}
+            .contains(problem?.problem) &&
+        mounted &&
+        adds.attention == attention &&
+        _inView(place)) {
+      await _choose();
+    }
+  }
+
+  bool _inView(Object? place) {
+    if (ModalRoute.of(context)?.isCurrent == false ||
+        GoRouter.maybeOf(context)?.routerDelegate.currentConfiguration !=
+            place) {
+      return false;
+    }
+    final root = Navigator.of(context, rootNavigator: true);
+    if (root != Navigator.of(context) && root.canPop()) return false;
+    // Someone typing would lose their keyboard to the sheet.
+    if (MediaQuery.viewInsetsOf(context).bottom > 0 ||
+        FocusManager.instance.primaryFocus?.context?.widget is EditableText) {
+      return false;
+    }
+    Rect? rect(BuildContext? of) {
+      final box = of?.findRenderObject();
+      return box is RenderBox && box.hasSize && box.attached
+          ? box.localToGlobal(Offset.zero) & box.size
+          : null;
+    }
+
+    final row = rect(context);
+    final list = rect(Scrollable.maybeOf(context)?.context);
+    return row != null && (list == null || list.overlaps(row));
+  }
+
+  Future<void> _choose() async {
+    _adds.attend();
+    if (!_song.api.isCurrent) return;
+    await showChooseSource(context, _song);
+    if (mounted &&
+        (DiscoverInput.keys || SemanticsBinding.instance.semanticsEnabled)) {
+      _row.requestFocus();
+    }
+  }
+
   Future<void> _play(int trackId) async {
+    _adds.attend();
     final playback = context.read<PlaybackState?>();
     if (playback == null || _playing || !_song.api.isCurrent) return;
     _playing = true;
@@ -100,7 +160,25 @@ class _SongControlsState extends State<SongControls> {
     }
   }
 
-  List<SongMenuItem> _items(int? trackId) => [
+  /// A published catalog's Keep saves its own copy, so Add would be a second
+  /// way to do the same.
+  bool get _keeps => _song.entry?.canSave == true;
+
+  List<SongMenuItem> _items(int? trackId, AddPhase? phase) => [
+        if (trackId == null && !_keeps) ...[
+          if (phase != AddPhase.adding)
+            (
+              icon: Icons.add,
+              label: DiscoverCopy.addToLibrary,
+              onTap: () => unawaited(_add())
+            ),
+          // Until the song is added, another upload can still take its place.
+          (
+            icon: Icons.library_music_outlined,
+            label: DiscoverCopy.chooseSource,
+            onTap: () => unawaited(_choose())
+          ),
+        ],
         if (_song.catalogCopy)
           (
             icon: Icons.sensors,
@@ -141,10 +219,11 @@ class _SongControlsState extends State<SongControls> {
           ),
       ];
 
-  void _openMenu(int? trackId) {
-    if (!_song.api.isCurrent) return;
+  void _openMenu(List<SongMenuItem> items) {
+    _adds.attend();
+    if (!_song.api.isCurrent || items.isEmpty) return;
     if (!discoverWide(context)) {
-      unawaited(showSongMenuSheet(context, _song, _items(trackId)));
+      unawaited(showSongMenuSheet(context, _song, items));
       return;
     }
     final byKeyboard = _row.hasPrimaryFocus || _more.hasPrimaryFocus;
@@ -157,29 +236,50 @@ class _SongControlsState extends State<SongControls> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    final trackId = _song.trackId;
-    final items = _items(trackId);
+  Widget build(BuildContext context) => ListenableBuilder(
+      listenable: _adds, builder: (context, _) => _buildRow(context));
+
+  Widget _buildRow(BuildContext context) {
+    final trackId = _adds.trackOf(_song);
+    final phase = trackId == null ? _adds[_song.mbid]?.phase : null;
+    final items = _items(trackId, phase);
+    final title = _song.title;
     final more = DiscoverIconButton(
         icon: Icons.more_vert,
         tooltip: DiscoverCopy.more,
-        label: DiscoverCopy.moreFor(_song.title, _song.artist, _song.version),
+        label: DiscoverCopy.moreFor(title, _song.artist, _song.version),
         focusNode: _more,
-        onPressed: items.isEmpty ? null : () => _openMenu(trackId));
+        onPressed: items.isEmpty ? null : () => _openMenu(items));
     return widget.builder(
         context,
         SongControl(
             trackId: trackId,
             focusNode: _row,
+            status: switch (phase) {
+              AddPhase.needsSource => DiscoverCopy.needsSource,
+              AddPhase.failed => DiscoverCopy.couldNotAdd,
+              _ => null,
+            },
             onTap: () => trackId != null
                 ? _play(trackId)
                 : _song.catalogCopy
                     ? _playCatalog()
-                    : _openMenu(trackId),
+                    : _openMenu(items),
             actions: [
-              if (_song.entry?.canSave == true && trackId == null)
+              if (trackId != null)
+                DiscoverStatusCell.saved(DiscoverCopy.addedSpoken(title))
+              else if (_keeps)
                 CatalogSaveButton(
-                    key: ObjectKey(_song.entry), entry: _song.entry!),
+                    key: ObjectKey(_song.entry), entry: _song.entry!)
+              else if (phase == AddPhase.adding)
+                DiscoverStatusCell.busy(DiscoverCopy.addingSpoken(title))
+              else
+                DiscoverIconButton(
+                    icon: Icons.add,
+                    tooltip: DiscoverCopy.addToLibrary,
+                    label: DiscoverCopy.addSpoken(
+                        title, _song.artist, _song.version),
+                    onPressed: () => unawaited(_add())),
               if (discoverWide(context))
                 SongMenuAnchor(
                     controller: _menu,
@@ -390,10 +490,13 @@ class DiscoverSheetRow extends StatelessWidget {
 }
 
 /// A sheet over the whole phone. Leaving the page under it, by any route,
-/// closes it too.
-Future<T?> showDiscoverSheet<T>(BuildContext context, WidgetBuilder builder) {
+/// closes it too. A [full] sheet lays itself out; others scroll as one.
+Future<T?> showDiscoverSheet<T>(BuildContext context, WidgetBuilder builder,
+    {bool full = false, String? label}) {
   final colors = DiscoverColors.of(context);
   final router = GoRouter.maybeOf(context);
+  final height = MediaQuery.sizeOf(context).height;
+  final top = MediaQuery.viewPaddingOf(context).top;
   return showModalBottomSheet<T>(
       context: context,
       useRootNavigator: true,
@@ -401,33 +504,45 @@ Future<T?> showDiscoverSheet<T>(BuildContext context, WidgetBuilder builder) {
       backgroundColor: colors.page,
       barrierColor: Colors.black.withValues(alpha: .64),
       shape: Border(top: BorderSide(color: colors.line)),
+      sheetAnimationStyle: MediaQuery.disableAnimationsOf(context)
+          ? AnimationStyle.noAnimation
+          : null,
       constraints: BoxConstraints(
           maxWidth: double.infinity,
-          maxHeight: MediaQuery.sizeOf(context).height * .88),
-      builder: (context) => _ClosesWithPage(
+          maxHeight: full ? height - top - 8 : height * .88),
+      builder: (context) => ClosesWithPage(
           router: router,
-          child: SafeArea(
-              child: Column(mainAxisSize: MainAxisSize.min, children: [
-            ExcludeSemantics(
-                child: SizedBox(
-                    height: 32,
-                    child: Center(
-                        child: ColoredBox(
-                            color: colors.muted,
-                            child: const SizedBox(width: 40, height: 4))))),
-            Flexible(child: SingleChildScrollView(child: builder(context))),
-          ]))));
+          child: Semantics(
+              label: label,
+              explicitChildNodes: true,
+              child: SafeArea(
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                ExcludeSemantics(
+                    child: SizedBox(
+                        height: full ? 24 : 32,
+                        child: Center(
+                            child: ColoredBox(
+                                color: colors.muted,
+                                child: const SizedBox(width: 40, height: 4))))),
+                if (full)
+                  Expanded(child: builder(context))
+                else
+                  Flexible(
+                      child: SingleChildScrollView(child: builder(context))),
+              ])))));
 }
 
-class _ClosesWithPage extends StatefulWidget {
-  const _ClosesWithPage({required this.router, required this.child});
+/// Closes the sheet or panel around [child] as soon as the page under it is
+/// left, also when the browser's Back does it.
+class ClosesWithPage extends StatefulWidget {
+  const ClosesWithPage({super.key, required this.router, required this.child});
   final GoRouter? router;
   final Widget child;
   @override
-  State<_ClosesWithPage> createState() => _ClosesWithPageState();
+  State<ClosesWithPage> createState() => _ClosesWithPageState();
 }
 
-class _ClosesWithPageState extends State<_ClosesWithPage> {
+class _ClosesWithPageState extends State<ClosesWithPage> {
   Object? _opened;
   @override
   void initState() {

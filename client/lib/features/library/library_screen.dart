@@ -25,6 +25,7 @@ import '../../core/services/playlist_import_service.dart';
 import '../../core/services/playlist_service.dart';
 import '../../shared/models/models.dart';
 import '../../shared/widgets/widgets.dart';
+import '../discovery/discover_adds.dart';
 import '../discovery/discover_navigation.dart';
 import '../playlists/add_to_playlist.dart';
 import '../playlists/playlist_creation_dialog.dart';
@@ -1531,7 +1532,10 @@ class _LibraryTrackListTileState extends State<LibraryTrackListTile> {
   Future<void> _removeFromLibrary() async {
     final messenger = ScaffoldMessenger.of(context);
     try {
+      final catalog = CatalogApi(widget.detailApiClient);
       await _libraryService.removeTrackFromLibrary(track.id.toString());
+      // Discover may still show it as saved.
+      DiscoverAdds.of(catalog).removed(track.id);
       messenger.showSnackBar(
         const AppSnackBar(content: Text('Removed from library')),
       );

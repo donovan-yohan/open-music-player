@@ -77,6 +77,7 @@ abstract final class DiscoverCopy {
   static const needsSource = 'Needs a source';
   static String needsSourceSpoken(String song) => '$needsSource: $song';
   static const couldNotAdd = 'Couldn’t add';
+  static String alreadySaved(String song) => 'Already saved as $song';
   static const couldNotPlay = 'Couldn’t play';
   static String couldNotAddSong(String song) => '$couldNotAdd $song';
   static String couldNotPlaySong(String song) => '$couldNotPlay $song';
@@ -168,6 +169,7 @@ abstract final class DiscoverCopy {
   static const pasteLink = 'Paste a link';
   static const linkUnsupported =
       'Only YouTube video or SoundCloud track links work';
+  static const linkProtected = 'This upload is protected and can’t be added';
   static const linkEmpty = 'No upload found at this link';
   static const linkFailed = 'Couldn’t check this link';
   static const retryLink = 'Retry link';

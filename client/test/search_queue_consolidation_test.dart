@@ -550,7 +550,9 @@ class _SearchResultAdapter implements HttpClientAdapter {
     Future<void>? cancelFuture,
   ) async {
     if (options.path.startsWith('/catalog/') ||
-        options.path.startsWith('/discover/')) return oldCatalogRoute();
+        options.path.startsWith('/discover/')) {
+      return oldCatalogRoute();
+    }
     if (options.method == 'GET' && options.path == '/discovery/search') {
       return ResponseBody.fromString(
         jsonEncode({
@@ -620,7 +622,9 @@ class _NeutralSelectionSearchAdapter implements HttpClientAdapter {
     Future<void>? cancelFuture,
   ) async {
     if (options.path.startsWith('/catalog/') ||
-        options.path.startsWith('/discover/')) return oldCatalogRoute();
+        options.path.startsWith('/discover/')) {
+      return oldCatalogRoute();
+    }
     if (options.method == 'GET' && options.path == '/discovery/search') {
       return ResponseBody.fromString(
         jsonEncode({

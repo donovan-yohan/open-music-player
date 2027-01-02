@@ -10,6 +10,7 @@ import '../../core/audio/playback_context.dart';
 import '../../core/audio/playback_state.dart';
 import '../../shared/widgets/now_playing_row.dart';
 import '../../shared/widgets/playback_resume_feedback.dart';
+import 'discover_adds.dart';
 import 'discover_copy.dart';
 import 'discover_navigation.dart';
 import 'discover_page.dart';
@@ -167,12 +168,14 @@ class _ReleaseScreenState extends State<ReleaseScreen> {
     await withPlaybackResumeFeedback(
         context,
         playback,
-        () => playback.playQueue(
-            [for (final song in saved) song.payload(song.trackId!)],
-            context: PlaybackContext(
-                kind: PlaybackContextKind.album,
-                label: page.title,
-                id: page.edition.id.value)));
+        () => playback.playQueue([
+              for (final song in saved)
+                song.payload(DiscoverAdds.of(_api).trackOf(song)!)
+            ],
+                context: PlaybackContext(
+                    kind: PlaybackContextKind.album,
+                    label: page.title,
+                    id: page.edition.id.value)));
   }
 
   @override
@@ -180,12 +183,18 @@ class _ReleaseScreenState extends State<ReleaseScreen> {
     if (_older case final edition?) {
       return AlbumDetailScreen(edition: edition, apiClient: widget.client);
     }
+    final adds = DiscoverAdds.of(_api);
+    return ListenableBuilder(
+        listenable: adds, builder: (context, _) => _content(context, adds));
+  }
+
+  Widget _content(BuildContext context, DiscoverAdds adds) {
     final page = _page;
     final songs = [
       if (_shown)
         for (final track in page!.tracks) _song(page, track)
     ].whereType<DiscoverSong>().toList();
-    final saved = songs.where((song) => song.trackId != null).toList();
+    final saved = songs.where((song) => adds.trackOf(song) != null).toList();
     return DiscoverPage(
         api: _api,
         bar: discoverBar(context,

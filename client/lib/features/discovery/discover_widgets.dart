@@ -1,7 +1,9 @@
 import 'dart:math' as math;
 import 'dart:ui' show SemanticsRole;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../core/api/catalog_api.dart';
 import '../../shared/models/track.dart' show TrackArtworkKind;
@@ -118,6 +120,31 @@ class _DiscoverCoverState extends State<DiscoverCover> {
   }
 }
 
+/// Whether the last thing used was a keyboard. A focus rule helps someone who
+/// moves by keys and only distracts someone with a mouse.
+abstract final class DiscoverInput {
+  static bool get keys => _keys;
+  static bool _keys = false, _listening = false;
+
+  static void listen() {
+    HardwareKeyboard.instance
+      ..removeHandler(_key)
+      ..addHandler(_key);
+    if (_listening) return;
+    _listening = true;
+    GestureBinding.instance.pointerRouter.addGlobalRoute(_pointer);
+  }
+
+  static bool _key(KeyEvent event) {
+    if (event is KeyDownEvent) _keys = true;
+    return false;
+  }
+
+  static void _pointer(PointerEvent event) {
+    if (event is PointerDownEvent) _keys = false;
+  }
+}
+
 /// A tappable area with this family's hover fill and focus rule.
 class DiscoverTap extends StatefulWidget {
   const DiscoverTap(
@@ -130,16 +157,47 @@ class DiscoverTap extends StatefulWidget {
 }
 
 class _DiscoverTapState extends State<DiscoverTap> {
+  FocusNode? _own;
+  FocusNode get _node => widget.focusNode ?? (_own ??= FocusNode());
+  late FocusNode _watched;
   bool _focused = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _watched = _node..addListener(_moved);
+  }
+
+  @override
+  void didUpdateWidget(DiscoverTap old) {
+    super.didUpdateWidget(old);
+    if (_watched == _node) return;
+    _watched.removeListener(_moved);
+    _watched = _node..addListener(_moved);
+  }
+
+  // A control inside the area has a rule of its own.
+  void _moved() {
+    final focused = _node.hasPrimaryFocus && DiscoverInput.keys;
+    if (focused != _focused && mounted) setState(() => _focused = focused);
+  }
+
+  @override
+  void dispose() {
+    _watched.removeListener(_moved);
+    _own?.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = DiscoverColors.of(context);
     return InkWell(
         onTap: widget.onTap,
-        focusNode: widget.focusNode,
+        focusNode: _node,
         canRequestFocus: widget.onTap != null,
-        onFocusChange: (focused) => setState(() => _focused = focused),
         hoverColor: colors.raised,
+        focusColor: Colors.transparent,
         child: DecoratedBox(
             position: DecorationPosition.foreground,
             decoration: _focused
@@ -200,7 +258,7 @@ ButtonStyle discoverCellStyle(BuildContext context,
               ? colors.raised
               : Colors.transparent),
       side: WidgetStateProperty.resolveWith((states) =>
-          states.contains(WidgetState.focused)
+          states.contains(WidgetState.focused) && DiscoverInput.keys
               ? BorderSide(color: colors.focus, width: 2)
               : BorderSide.none));
 }
@@ -213,6 +271,10 @@ class DiscoverStatusCell extends StatelessWidget {
   final bool busy;
   @override
   Widget build(BuildContext context) => Semantics(
+      // A node of its own. A spinner that joins its row changes the row's role,
+      // and on the web that puts the buttons of the row above on top of it.
+      container: true,
+      excludeSemantics: true,
       label: label,
       image: !busy,
       child: SizedBox.square(
