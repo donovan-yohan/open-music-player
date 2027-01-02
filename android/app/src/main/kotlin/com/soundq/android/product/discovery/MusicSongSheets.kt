@@ -53,6 +53,8 @@ import kotlinx.coroutines.withContext
 @Composable internal fun MusicSongSheets(model: ProductViewModel, host: MusicRowHost, openAlbum: ((ReleaseGroupMbid, SongFacts) -> Unit)?,
     openArtist: ((DiscoverArtistCredit) -> Unit)?, addToPlaylist: (Track, () -> Boolean) -> Unit) {
     val actions = host.actions
+    val request = actions.choosing
+    if (request != null) key(request) { ChooseSource(model, host, request) }
     val (song, place) = actions.menu ?: return
     val work = rememberCoroutineScope()
     val track = actions.track(song)

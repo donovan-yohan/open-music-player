@@ -386,6 +386,8 @@ import com.soundq.android.product.preferences.*
                                 model.checkImport(activeImport)
                             }
                         }
+                        val importedSongs=com.soundq.android.product.discovery.rememberImportedSongs(model,activeImport,radarArtworkRoot,panel==null&&picker==null,::addOwnedToPlaylist)
+                        importedSongs.Sheets()
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             ImportsScreen(imports,{model.graph.imports.edit(activeImport,it)},
                                 {model.submitImport(activeImport,importDraft)},
@@ -397,6 +399,7 @@ import com.soundq.android.product.preferences.*
                                 {receipt->model.recoverSourceImport(activeImport,receipt)},
                                 {receipt->model.retrySourceImport(activeImport,receipt)},{receipt->model.recoverDurableImport(activeImport,receipt)},{receipt->model.retryDurablePublication(activeImport,receipt)},
                                 onOpenPlaylist={confirmation->model.graph.imports.openPlaylistTarget(activeImport,confirmation){id->closeImports();navigate("Playlists");if(model.graph.playlistDetail.select(id)!=null)model.retryPlaylistDetail()}},
+                                songs=importedSongs.songs,songRow={importedSongs.Row(it)},
                                 currentDraft={model.graph.imports.state.value.draft.text})
                         }
                     } else if(destination=="Acquisition") Box(Modifier.weight(1f).fillMaxWidth()) {

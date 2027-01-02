@@ -1,0 +1,343 @@
+package com.soundq.android.data
+
+import com.soundq.android.data.catalog.*
+import com.soundq.android.data.discovery.*
+import com.soundq.android.data.imports.ImportSource
+import com.soundq.android.data.imports.ImportStatus
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.serialization.json.*
+import mockwebserver3.Dispatcher
+import mockwebserver3.MockResponse
+import mockwebserver3.RecordedRequest
+import org.junit.Assert.*
+import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+private const val ARTIST_ID = "aaa11111-5555-4444-cccc-100000000001"
+private const val GROUP_ID = "bbb11111-5555-4444-cccc-100000000001"
+private const val EDITION_ID = "ccc11111-5555-4444-cccc-100000000001"
+private const val JOB_ID = "ddd11111-5555-4444-cccc-100000000001"
+private val REF = "a".repeat(64) + "." + "b".repeat(16)
+private fun id(n: Int) = "eee11111-5555-4444-cccc-%012d".format(n)
+private fun song(n: Int, extra: String = "") = """{"kind":"song","mbid":"${id(n)}","title":"Song $n","artist":"Beacon","artistMbids":["$ARTIST_ID"],
+    "album":"Hill","albumMbid":"$GROUP_ID","version":"","durationMs":141285,"releaseDate":"2026-08-10","coverGroupMbid":"$GROUP_ID","indexRef":"$REF"$extra}"""
+private fun page(rows: String, match: String = "strong", more: Boolean = false, source: String = "index", live: Boolean = true, partial: Boolean = false) =
+    """{"source":"$source","asOf":"2026-12-29T00:25:59Z","match":"$match","liveAvailable":$live,"partial":$partial,"hasMore":$more,"results":[$rows]}"""
+private fun json(body: String, code: Int = 200) = MockResponse.Builder().code(code).addHeader("Content-Type", "application/json").body(body).build()
+private fun refusal(code: String, status: Int) = json("""{"code":"$code","message":"private words"}""", status)
+
+/** Discover's music search, pages, uploads and Add over the authenticated client. */
+class MusicDiscoverTest {
+    private fun repository(api: SoundQApi) = DiscoveryRepository(api.session, api, unifiedSearch = true, indexedSearch = true, radarAdmitted = true, musicSearch = true)
+    private fun HttpsFixture.serve(reply: (RecordedRequest) -> MockResponse): CopyOnWriteArrayList<RecordedRequest> {
+        val seen = CopyOnWriteArrayList<RecordedRequest>()
+        server.dispatcher = object : Dispatcher() { override fun dispatch(request: RecordedRequest): MockResponse { seen += request; return reply(request) } }
+        return seen
+    }
+    private val RecordedRequest.fields get() = Json.parseToJsonElement(body!!.utf8()).jsonObject
+    private val RecordedRequest.path get() = url.encodedPath.removePrefix("/api/v1")
+
+    @Test fun oneQuestionAnswersSearchAndNothingReachesAProvider() = HttpsFixture().use { f ->
+        val seen = f.serve { request -> json(page((if (request.url.queryParameter("offset") == "0") 1..20 else 20..25).joinToString(",") { song(it) },
+            more = request.url.queryParameter("offset") == "0")) }
+        val repo = repository(f.catalogApi()); val view = repo.open()!!
+        repo.edit(view, "beacon"); repo.searchBlocking(view, repo.state.value.draft)
+        val first = repo.state.value
+        assertTrue(first.musicFirst && first.music!!.results.size == 20)
+        repo.searchBlocking(repo.moreMusic(view, first)!!)
+        val music = repo.state.value.music!!
+        // The repeated row is dropped, and everything accepted stays the same object in the same place.
+        assertEquals(25, music.results.size)
+        first.music!!.results.forEachIndexed { index, row -> assertSame(row, music.results[index]) }
+        assertNull(music.next)
+        assertEquals(listOf("/discover/music"), seen.map { it.path }.distinct())
+        assertEquals(listOf("0", "20"), seen.map { it.url.queryParameter("offset") })
+    }
+
+    @Test fun onlyAMissingRouteLeadsToTheOlderSearch() {
+        val bare = MockResponse.Builder().code(404).build()
+        val missing = goRouteMiss()
+        for (reply in listOf(missing, bare, json("{}", 404), refusal("MUSIC_UNAVAILABLE", 503), json("{}", 500), json("""{"results":1}""")))
+            HttpsFixture().use { f ->
+                val seen = f.serve { request -> if (request.path == "/discover/music") reply else catalogJSON(catalogPage(ENTRY)) }
+                val repo = repository(f.catalogApi()); val view = repo.open()!!
+                repo.edit(view, "beacon"); repo.searchBlocking(view, repo.state.value.draft)
+                val state = repo.state.value
+                if (reply === missing) {
+                    assertFalse(state.musicFirst)
+                    assertEquals(SONG, state.results!!.indexed!!.results.single().mbid)
+                    // The server is not asked again in this visit.
+                    repo.edit(view, "beacon hill"); repo.searchBlocking(view, repo.state.value.draft)
+                    assertEquals(listOf("/discover/music", "/catalog/search", "/catalog/search"), seen.map { it.path })
+                } else {
+                    assertEquals(listOf("/discover/music"), seen.map { it.path })
+                    assertEquals(DiscoveryPhase.Failed, state.phase); assertTrue(state.musicFirst); assertNull(state.music)
+                }
+            }
+    }
+
+    @Test fun aLooseMatchAsksForNewerOnceAndAnEmptyAnswerSaysNothingFoundOnlyWhenAsked() = HttpsFixture().use { f ->
+        var late = page("", match = "none", source = "musicbrainz", live = false)
+        val seen = f.serve { request -> if (request.url.queryParameter("live") == "1") json(late) else json(page(song(1), match = "weak")) }
+        val repo = repository(f.catalogApi()); val view = repo.open()!!
+        repo.edit(view, "beacon"); repo.searchBlocking(view, repo.state.value.draft)
+        assertTrue(repo.state.value.asksNewer)
+        repo.searchBlocking(repo.newerMusic(view, repo.state.value, asked = false)!!)
+        val quiet = repo.state.value
+        assertEquals(NewerMusic.Nothing, quiet.newer); assertFalse(quiet.newerAsked); assertFalse(quiet.asksNewer)
+        assertNull(quiet.music!!.newerFrom)
+        assertNull("One question for each list", repo.newerMusic(view, quiet, asked = true))
+
+        late = page("${song(1, ",\"releaseType\":null")},${song(2)}", source = "musicbrainz", live = false)
+        repo.edit(view, "beacon two"); repo.searchBlocking(view, repo.state.value.draft)
+        val row = repo.state.value.music!!.results.single()
+        repo.searchBlocking(repo.newerMusic(view, repo.state.value, asked = false)!!)
+        val found = repo.state.value.music!!
+        assertEquals(listOf(id(1), id(2)), found.results.map { it.mbid }); assertSame(row, found.results[0]); assertEquals(1, found.newerFrom)
+        assertEquals(4, seen.size)
+    }
+
+    @Test fun aBusyMusicBrainzKeepsTheListAndOffersTheSameQuestionAgain() = HttpsFixture().use { f ->
+        var busy = true
+        f.serve { request -> if (request.url.queryParameter("live") != "1") json(page(song(1)))
+            else if (busy) refusal("MUSIC_UNAVAILABLE", 503) else json(page(song(2), source = "musicbrainz", live = false)) }
+        val repo = repository(f.catalogApi()); val view = repo.open()!!
+        repo.edit(view, "beacon"); repo.searchBlocking(view, repo.state.value.draft)
+        assertFalse("A strong list waits for the listener", repo.state.value.asksNewer)
+        repo.searchBlocking(repo.newerMusic(view, repo.state.value, asked = true)!!)
+        assertEquals(NewerMusic.Failed, repo.state.value.newer); assertEquals(1, repo.state.value.music!!.results.size); assertNull(repo.state.value.error)
+        busy = false
+        repo.searchBlocking(repo.newerMusic(view, repo.state.value, asked = true)!!)
+        assertEquals(NewerMusic.Found, repo.state.value.newer); assertEquals(2, repo.state.value.music!!.results.size)
+    }
+
+    @Test fun uploadsWaitForTheirTabAndOneProviderCanBeAskedAgain() = HttpsFixture().use { f ->
+        var cloud = 503
+        fun provider(name: String, url: String) = """{"query":"beacon","results":[{"candidateId":"$name","provider":"$name","sourceUrl":"$url","title":"Upload $name","durationMs":1000,"downloadable":true}],
+            "providers":[{"provider":"$name","status":"ok"}],"selectionRequired":true,"selectionSessionId":"${id(if (name == "youtube") 91 else 92)}","selectionExpiresAt":"2030-01-01T00:00:00Z"}"""
+        val seen = f.serve { request -> when {
+            request.path == "/discover/music" -> json(page("", match = "none"))
+            request.url.queryParameter("providers") == "soundcloud" -> if (cloud != 200) json("{}", cloud) else json(provider("soundcloud", "https://soundcloud.com/fixture/beacon"))
+            else -> json(provider("youtube", "https://youtu.be/fixturebeac"))
+        } }
+        val repo = repository(f.catalogApi()); val view = repo.open()!!
+        repo.edit(view, "beacon"); repo.searchBlocking(view, repo.state.value.draft)
+        assertTrue(seen.none { it.path == "/discovery/search" })
+        repo.searchBlocking(repo.openUploads(view)!!)
+        val one = repo.state.value
+        assertTrue(one.uploadsOnly); assertEquals(listOf("Upload youtube"), one.results!!.rows.map { it.title })
+        cloud = 200
+        repo.searchBlocking(repo.retryUploads(view, one, SourceProvider.SoundCloud)!!)
+        val both = repo.state.value.results!!
+        assertEquals(listOf("Upload youtube", "Upload soundcloud"), both.rows.map { it.title }); assertSame(one.results.rows.single(), both.rows.first())
+        assertTrue(both.providers.all { it.status == "ok" })
+        assertEquals(listOf("soundcloud"), seen.takeLast(1).map { it.url.queryParameter("providers") })
+        // Other words stay in the tab the listener chose.
+        repo.edit(view, "beacon hill"); assertTrue(repo.state.value.uploadsOnly)
+        repo.edit(view, ""); assertFalse(repo.state.value.uploadsOnly)
+    }
+
+    private fun release(tracks: String, edition: String = """{"releaseMbid":"$EDITION_ID","date":"2026-08-10","country":"XW","formats":["CD"],"disambiguation":"","discCount":1,"trackCount":2}""") =
+        """{"releaseGroupMbid":"$GROUP_ID","title":"Hill","artist":"Beacon","artistCredits":[{"mbid":"$ARTIST_ID","name":"Beacon"}],"releaseType":"EP","releaseDate":"2026-08-10",
+            "edition":$edition,"editions":[$edition],"editionsTruncated":false,"tracks":[$tracks]}"""
+    private fun track(position: Int, kind: String = "track", recording: Boolean = true) = """{"disc":1,"position":$position,"number":"$position","kind":"$kind","title":"Track $position","artist":"Beacon"
+        ${if (recording) ",\"recordingMbid\":\"${id(position + 1)}\"" else ""},"durationMs":100000}"""
+
+    @Test fun aSlowReleasePageIsWaitedForAndCountsOnlySongs() = HttpsFixture().use { f ->
+        // The server keeps asking a busy MusicBrainz for up to 10.5 seconds before it answers.
+        val seen = f.serve {
+            Thread.sleep(11_000)
+            json(release("${track(0, "pregap")},${track(1)},${track(2)},${track(3, "data", recording = false)}"))
+        }
+        val api = f.catalogApi()
+        val page = api.musicReads.release(api.session.capture()!!, ReleaseGroupMbid(GROUP_ID), null, DiscoveryCalls()) { true }
+        assertEquals(2, page.edition.songs); assertEquals(4, page.tracks.size); assertEquals(2, page.tracks.count { it.counted })
+        assertNull("A data track cannot be added", page.tracks.last().song)
+        assertEquals(1, seen.size)
+    }
+
+    @Test fun anUnorderedOrMismatchedReleaseIsNeverShownAsATracklist() {
+        for (body in listOf(release("${track(2)},${track(1)}"), release(track(1)).replaceFirst(GROUP_ID, ARTIST_ID), release(track(1)).replace("\"position\":1,", "")))
+            HttpsFixture().use { f ->
+                f.serve { json(body) }
+                val api = f.catalogApi()
+                val failure = runCatching { api.musicReads.release(api.session.capture()!!, ReleaseGroupMbid(GROUP_ID), null, DiscoveryCalls()) { true } }.exceptionOrNull()
+                assertEquals(SafeFailure.Reason.InvalidResponse, (failure as SafeFailure).reason)
+            }
+    }
+
+    private val facts = SongFacts(RecordingMbid(id(1)), "Pop Off", "Beacon", "Hill", edition = ReleaseMbid(EDITION_ID), index = IndexRef(REF))
+    private fun upload(n: Int = 1, more: String = "") = """{"url":"https://www.youtube.com/watch?v=fixture000$n","provider":"youtube","title":"Upload $n","uploader":"Channel","durationMs":147000,
+        "fit":"possible","lengthDeltaMs":5715,"differs":false,"automatic":false$more}"""
+    private fun uploads(rows: String, cloud: String = "ok") = """{"recording":{"mbid":"${id(1)}","title":"Pop Off","artist":"Beacon"},"query":"Beacon Pop Off",
+        "providers":[{"provider":"youtube","status":"ok"},{"provider":"soundcloud","status":"$cloud"}],"uploads":[$rows]}"""
+
+    @Test fun uploadsKeepTheServersOrderAndFactsAndNeverItsMessages() = HttpsFixture().use { f ->
+        var reply = json(uploads("${upload(2, ",\"versionWord\":\"live\"")},${upload(1)}", cloud = "failed"))
+        val seen = f.serve { reply }
+        val api = f.catalogApi(); val scope = api.session.capture()!!
+        fun read() = api.musicReads.uploads(scope, facts.recording, "pop off", IndexRef(REF), SourceProvider.YouTube) { true }
+        val page = read()
+        assertEquals(listOf("Upload 2", "Upload 1"), page.uploads.map { it.title })
+        assertEquals("live", page.uploads[0].versionWord); assertEquals(5715L, page.uploads[0].lengthDeltaMs); assertEquals(setOf(SourceProvider.SoundCloud), page.failed)
+        assertEquals(setOf("q", "provider", "indexRef"), seen.single().url.queryParameterNames)
+        for ((code, status, reason) in listOf(Triple("UNSUPPORTED_LINK", 400, MusicRefusal.UnsupportedLink), Triple("PROTECTED_LINK", 400, MusicRefusal.ProtectedLink), Triple("MUSIC_UNAVAILABLE", 503, MusicRefusal.Unavailable), Triple("NEW_CODE", 409, MusicRefusal.Other))) {
+            reply = refusal(code, status)
+            val refused = runCatching { read() }.exceptionOrNull() as MusicRefused
+            assertEquals(reason, refused.reason); assertFalse("$refused ${refused.message}".contains("private"))
+        }
+    }
+
+    private val dropped = CopyOnWriteArrayList<String>()
+    private fun adds(api: SoundQApi, jobs: MutableStateFlow<Map<String, ImportStatus?>>, io: CoroutineScope) =
+        MusicAdds(api, io, { _, job -> jobs.value += job.value to ImportStatus.Queued; null }, { dropped += it.value }, {}).also { adds -> io.launch { adds.observe(jobs) } }
+    private fun until(what: String, condition: () -> Boolean) { repeat(300) { if (condition()) return; Thread.sleep(10) }; fail(what) }
+
+    @Test fun addSendsIdentityOnlyUsesThePlayedChoiceAndIsAddedOnlyWithATrack() = HttpsFixture().use { f ->
+        val added = """{"id":71,"title":"Pop Off","artist":"Beacon","album":"Hill","duration_ms":147000,"is_liked":false,"has_metadata_override":false,"mb_verified":false,
+            "recording_mbid":"${id(1)}","release_group_mbid":"$GROUP_ID","release_mbid":"$EDITION_ID","disc_number":1,"track_number":3,"a_later_field":{"any":[1]}}"""
+        var job = """{"job_id":"$JOB_ID","status":"complete","progress":100,"track_id":null,"source_type":"youtube","created_at":"2026-12-29T12:00:00Z"}"""
+        val seen = f.serve { request -> when {
+            request.path.endsWith("/add") -> if ("url" in request.fields) json("""{"jobId":"$JOB_ID","status":"queued","recordingMbid":"${id(1)}","chosen":"listener","missing":["edition","trackPosition"]}""", 201)
+                else refusal("NO_SOURCE_FOUND", 409)
+            request.path.startsWith("/downloads/") -> json(job)
+            else -> json("""{"tracks":[$added],"total":1,"limit":100,"offset":0}""")
+        } }
+        val api = f.catalogApi(); val scope = api.session.capture()!!
+        val io = CoroutineScope(SupervisorJob() + Dispatchers.IO); val jobs = MutableStateFlow<Map<String, ImportStatus?>>(emptyMap())
+        try {
+            val adds = adds(api, jobs, io)
+            fun now() = adds.find(scope, facts.recording)!!
+            assertEquals(AddOutcome.NeedsSource, runBlocking { adds.add(scope, facts, null).await() })
+            assertEquals(SourceNeed.NotFound, now().need); assertEquals(AddPhase.Idle, now().phase)
+            val chosen = this@MusicDiscoverTest.chosen(1)
+            adds.chose(scope, facts, chosen)
+            assertEquals(SourceNeed.None, now().need); assertSame(chosen, now().pick)
+            assertEquals(AddOutcome.Accepted, runBlocking { adds.add(scope, facts, now().pick).await() })
+            val body = seen.last { it.path.endsWith("/add") }.fields
+            assertEquals(mapOf("url" to chosen.source.url, "editionMbid" to EDITION_ID, "indexRef" to REF), body.mapValues { it.value.jsonPrimitive.content })
+            assertEquals("An accepted job is still adding", AddPhase.Working, now().phase)
+            jobs.value += JOB_ID to ImportStatus.Complete
+            until("a finished job without a track is not in the Library") { now().phase == AddPhase.Unknown }
+            job = job.replace("null", "71")
+            jobs.value += JOB_ID to ImportStatus.Downloading
+            until("the same job is running again") { now().phase == AddPhase.Working }
+            jobs.value += JOB_ID to ImportStatus.Complete
+            until("it is in the Library") { now().let { it.phase == AddPhase.Saved && it.track == TrackId(71) } }
+            assertEquals("The real audio's own length", 147_000L, now().lengthMs)
+            assertEquals("Pop Off", api.library(scope, LibraryQuery(), 0).tracks.single().title)
+        } finally { io.cancel() }
+    }
+
+    @Test fun onlyAMissingSourceAsksForOne() = HttpsFixture().use { f ->
+        var reply = refusal("NO_SOURCE_FOUND", 409)
+        f.serve { reply }
+        val api = f.catalogApi(); val scope = api.session.capture()!!
+        val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val chosen = this@MusicDiscoverTest.chosen(1)
+            for ((code, status) in listOf("NO_SOURCE_FOUND" to 409, "SOURCES_UNAVAILABLE" to 503, "EDITION_MISMATCH" to 400, "INVALID_URL" to 400, "PROTECTED_LINK" to 400,
+                "UPLOAD_ALREADY_USED" to 409, "INVALID_REQUEST" to 400, "RECORDING_NOT_FOUND" to 404, "DOWNLOAD_UNAVAILABLE" to 503, "MUSIC_UNAVAILABLE" to 503)) for (upload in listOf(null, chosen)) {
+                reply = refusal(code, status)
+                val adds = adds(api, MutableStateFlow(emptyMap()), io)
+                val asks = upload == null && code in setOf("NO_SOURCE_FOUND", "SOURCES_UNAVAILABLE")
+                assertEquals(code, if (asks) AddOutcome.NeedsSource else AddOutcome.Failed, runBlocking { adds.add(scope, facts, upload).await() })
+                assertEquals(code, if (asks) AddPhase.Idle else AddPhase.Failed, adds.find(scope, facts.recording)!!.phase)
+            }
+        } finally { io.cancel() }
+    }
+
+    private fun chosen(n: Int) = MusicJson.uploads(Json.parseToJsonElement(uploads(upload(n))).jsonObject, facts.recording).uploads.single()
+    private fun RecordedRequest.picks(n: Int) = fields["url"]?.jsonPrimitive?.content?.endsWith("fixture000$n") == true
+    private fun accepted(job: String) = json("""{"jobId":"$job","status":"queued","recordingMbid":"${id(1)}","chosen":"listener"}""", 201)
+
+    @Test fun anUploadSavedAsAnotherSongIsNamedAndAnotherOneCanBeChosen() = HttpsFixture().use { f ->
+        var used = """{"code":"UPLOAD_ALREADY_USED","message":"private words","usedBy":{"recordingMbid":"${id(9)}","title":"Ever2Late!"}}"""
+        f.serve { request -> if (request.picks(1)) json(used, 409) else accepted(JOB_ID) }
+        val api = f.catalogApi(); val scope = api.session.capture()!!
+        val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val adds = adds(api, MutableStateFlow(emptyMap()), io)
+            fun now() = adds.find(scope, facts.recording)!!
+            assertEquals(AddOutcome.AlreadySaved("Ever2Late!"), runBlocking { adds.add(scope, facts, chosen(1)).await() })
+            assertEquals(AddPhase.Failed, now().phase); assertEquals("Ever2Late!", now().usedBy)
+            assertEquals("It does not mean no source was found", SourceNeed.None, now().need)
+            for (other in listOf(used.replace("Ever2Late!", " "), """{"code":"UPLOAD_ALREADY_USED","usedBy":null}""")) {
+                used = other
+                assertEquals("A reply without the song's title", AddOutcome.Failed, runBlocking { adds.add(scope, facts, chosen(1)).await() })
+            }
+            assertEquals(AddOutcome.Accepted, runBlocking { adds.add(scope, facts, chosen(2)).await() })
+            assertEquals(AddPhase.Working, now().phase); assertNull(now().usedBy)
+        } finally { io.cancel() }
+    }
+
+    @Test fun theNewestChoiceTakesOverAndTheOlderDownloadIsForgotten() = HttpsFixture().use { f ->
+        val second = JOB_ID.dropLast(1) + "2"
+        val arrived = CountDownLatch(1); val release = CountDownLatch(1)
+        val seen = f.serve { request -> when {
+            request.path.startsWith("/downloads/") -> json("""{"job_id":"${request.path.substringAfterLast('/')}","status":"complete","progress":100,
+                "track_id":${if (request.path.endsWith(second)) 72 else 71},"source_type":"youtube","created_at":"2026-12-29T12:00:00Z"}""")
+            !request.path.endsWith("/add") -> json("""{"tracks":[],"total":0,"limit":100,"offset":0}""")
+            request.picks(1) -> { arrived.countDown(); release.await(10, TimeUnit.SECONDS); accepted(JOB_ID) }
+            request.picks(2) -> accepted(second)
+            else -> refusal("PROTECTED_LINK", 400)
+        } }
+        val api = f.catalogApi(); val scope = api.session.capture()!!
+        val io = CoroutineScope(SupervisorJob() + Dispatchers.IO); val jobs = MutableStateFlow<Map<String, ImportStatus?>>(emptyMap())
+        try {
+            val adds = adds(api, jobs, io)
+            fun now() = adds.find(scope, facts.recording)!!
+            val first = adds.add(scope, facts, chosen(1))
+            assertTrue(arrived.await(5, TimeUnit.SECONDS))
+            val newer = adds.add(scope, facts, chosen(2))
+            Thread.sleep(100)
+            assertEquals("The newer choice waits its turn, so the server hears it last", 1, seen.count { it.path.endsWith("/add") })
+            release.countDown()
+            assertEquals("The older answer has nothing to tell", AddOutcome.Ignored, runBlocking { first.await() })
+            assertEquals(AddOutcome.Accepted, runBlocking { newer.await() })
+            assertEquals(second, now().job!!.value); assertEquals(setOf(JOB_ID), now().replaced.map { it.value }.toSet()); assertEquals(listOf(JOB_ID), dropped)
+
+            // The same upload again is one request, and a refused one leaves the running download alone.
+            assertEquals(AddOutcome.Ignored, runBlocking { adds.add(scope, facts, chosen(2)).await() })
+            assertEquals(AddOutcome.Failed, runBlocking { adds.add(scope, facts, chosen(3)).await() })
+            assertEquals(AddPhase.Working, now().phase); assertEquals(second, now().job!!.value)
+
+            jobs.value += JOB_ID to ImportStatus.Failed
+            Thread.sleep(100)
+            assertEquals("The older job's failure is not this song's", AddPhase.Working, now().phase)
+            jobs.value += JOB_ID to ImportStatus.Complete
+            Thread.sleep(100)
+            assertEquals(AddPhase.Working, now().phase)
+            jobs.value += second to ImportStatus.Complete
+            until("the newest upload is the one saved") { now().phase == AddPhase.Saved }
+            assertEquals(TrackId(72), now().track)
+        } finally { release.countDown(); io.cancel() }
+    }
+
+    @Test fun anUncertainAddIsSentOnceAndAnotherAccountSeesNoneOfIt() = HttpsFixture().use { f ->
+        val arrived = CountDownLatch(1); val release = CountDownLatch(1)
+        val seen = f.serve { request ->
+            if (request.path.endsWith("/add")) { arrived.countDown(); release.await(10, TimeUnit.SECONDS) }
+            MockResponse.Builder().code(503).addHeader("Retry-After", "0").build()
+        }
+        val api = f.catalogApi(); val scope = api.session.capture()!!
+        val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val adds = adds(api, MutableStateFlow(emptyMap()), io)
+            val sent = adds.add(scope, facts, null)
+            assertTrue(arrived.await(5, TimeUnit.SECONDS))
+            assertEquals("A second tap while it is pending", AddOutcome.Ignored, runBlocking { adds.add(scope, facts, null).await() })
+            release.countDown()
+            assertEquals(AddOutcome.Failed, runBlocking { sent.await() })
+            assertEquals(AddPhase.Failed, adds.find(scope, facts.recording)!!.phase)
+            assertEquals(1, seen.count { it.path.endsWith("/add") })
+            api.session.accept(api.session.beginIntent(), SecretTokens("b", "r", "B"))
+            adds.retireObsolete()
+            assertTrue(adds.state.value.isEmpty()); assertNull(adds.find(api.session.capture()!!, facts.recording))
+            assertEquals(AddOutcome.Ignored, runBlocking { adds.add(scope, facts, null).await() })
+        } finally { release.countDown(); io.cancel() }
+    }
+}
