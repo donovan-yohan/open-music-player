@@ -44,9 +44,10 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
 internal const val NEWER_TYPING_PAUSE_MS = 1_000L
 
 @Composable internal fun DiscoverScreen(model:ProductViewModel,view:DiscoveryView?,intake:com.soundq.android.data.imports.ImportView?,onImports:()->Unit,onAccount:()->Unit,onAcquisition:()->Unit,onTaste:()->Unit,radarArtworkRoot:RadarArtworkRoute,radarVisible:()->Boolean,
-    place:DiscoverPlace=remember {DiscoverPlace()},addToPlaylist:(com.soundq.android.data.Track,()->Boolean)->Unit={_,_->}) {
+    saved:DiscoverPlace,addToPlaylist:(com.soundq.android.data.Track,()->Boolean)->Unit={_,_->}) {
     val repository=model.graph.discovery
-    remember(place,view) {view?.let {place.enter(model,it)}}
+    // Entered before anything is drawn, so no frame shows where another account was. Doing it twice changes nothing.
+    val place=remember(saved,view) {saved.also {if(view!=null)it.enter(model,view)}}
     DisposableEffect(place,view) {onDispose {place.rest()}}
     DisposableEffect(view,intake){onDispose {view?.let(repository::close);intake?.let(model.graph.imports::close)}}
     val state by repository.state.collectAsStateWithLifecycle()

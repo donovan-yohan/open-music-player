@@ -422,7 +422,7 @@ import com.soundq.android.product.preferences.*
                         com.soundq.android.product.discovery.DiscoverScreen(model,discoveryView,discoveryIntake,{openImports()},{openSettings()},{navigate("Acquisition")},
                             onTaste = { openSettings(listOf(SettingsRoute.ListeningImports)) }, radarArtworkRoot=radarArtworkRoot,
                             addToPlaylist=::addOwnedToPlaylist,
-                            radarVisible={destination=="Discover"&&importView==null&&panel==null&&picker==null&&detailsRoute==null&&settingsRoutes.isEmpty()&&!gallery},place=discoverPlace)
+                            radarVisible={destination=="Discover"&&importView==null&&panel==null&&picker==null&&detailsRoute==null&&settingsRoutes.isEmpty()&&!gallery},saved=discoverPlace)
                         com.soundq.android.product.imports.SourceImportOptions(model,discoveryIntake)
                     } else if(destination in listOf("Home","History")) Box(Modifier.weight(1f).fillMaxWidth()) {
                         HomeDestinationScreen(model,route,{navigate("Library")},{openSettings()},revealOwner,onHistory={navigate("History")})
