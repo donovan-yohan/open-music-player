@@ -102,7 +102,7 @@ internal class MusicReads(private val api: SoundQApi) {
         canonicalMembershipId(group.value)
         val asked = api.presence.now()
         val reply = api.musicExchange(scope, path("/discover/releases/${group.value}", "edition" to edition?.value), calls = calls, valid = valid)
-        return MusicJson.release(reply, group, edition).also { page -> api.presence.saved(scope, asked, page.tracks.mapNotNull { it.trackId }) }
+        return MusicJson.release(reply, edition).also { page -> api.presence.saved(scope, asked, page.tracks.mapNotNull { it.trackId }) }
     }
 
     /** Reads both providers for one recording. Order, fit and differences are the server's answer. */
@@ -176,8 +176,9 @@ internal object MusicJson {
             releaseType = type(o.value("releaseType")?.text()), accountCopy = true, published = origin == MusicOrigin.Catalog)
     }
 
-    fun release(o: JsonObject, group: ReleaseGroupMbid, wanted: ReleaseMbid?): ReleasePage = parse {
-        require(o.text("releaseGroupMbid") == group.value)
+    /** The album can answer under another ID than it was asked for, because MusicBrainz merged two entries. The answer's is its own. */
+    fun release(o: JsonObject, wanted: ReleaseMbid?): ReleasePage = parse {
+        val group = ReleaseGroupMbid(o.id("releaseGroupMbid"))
         fun edition(e: JsonObject) = ReleaseEdition(ReleaseMbid(e.id("releaseMbid")), e.optional("date"), e.optional("country"),
             e.value("formats")?.jsonArray?.also { require(it.size <= 256) }?.map { it.text() }.orEmpty(), e.optional("disambiguation"),
             (e.number("discCount") ?: 1L).also { require(it in 0..256) }.toInt(),

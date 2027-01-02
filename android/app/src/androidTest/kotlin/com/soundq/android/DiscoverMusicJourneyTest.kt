@@ -545,6 +545,19 @@ class DiscoverMusicJourneyTest {
         until("the menu closes") { !shown(hasText("Add to Library") and hasClickAction()) }
     }
 
+    /** MusicBrainz joined two entries for one album. The page opens from the old one and goes on under the new one. */
+    @Test fun aMergedAlbumKeepsTheIdItAnsweredWith() {
+        val left = "aaa11111-5555-4444-8ccc-000000000077"
+        server.merged = mapOf(WHY_KIIIKIII to left)
+        openWhyKiiiKiii()
+        tap(hasContentDescription("Edition: ", substring = true) and hasClickAction())
+        tap(isSelectable() and hasContentDescription("11 Aug 2026", substring = true))
+        waitFor(hasContentDescription("Edition: CD · South Korea · 11 Aug 2026"))
+        waitFor(hasContentDescription("Pop Off Pop Off", substring = true) and hasClickAction())
+        assertEquals(listOf("/discover/releases/$WHY_KIIIKIII" to emptySet<String>(), "/discover/releases/$left" to setOf("edition")),
+            server.sent.filter { it.path.startsWith("/discover/releases/") }.map { it.path to it.query.keys })
+    }
+
     /** Looks from the top, in either direction. Scrolling to a node that is above the screen does not always find it. */
     private fun find(tag: String, matcher: SemanticsMatcher): SemanticsNodeInteraction {
         val list = compose.onNodeWithTag(tag)

@@ -191,13 +191,22 @@ class MusicDiscoverTest {
     }
 
     @Test fun anUnorderedOrMismatchedReleaseIsNeverShownAsATracklist() {
-        for (body in listOf(release("${track(2)},${track(1)}"), release(track(1)).replaceFirst(GROUP_ID, ARTIST_ID), release(track(1)).replace("\"position\":1,", "")))
+        for (body in listOf(release("${track(2)},${track(1)}"), release(track(1)).replaceFirst(GROUP_ID, "not-an-id"), release(track(1)).replaceFirst(EDITION_ID, ARTIST_ID), release(track(1)).replace("\"position\":1,", "")))
             HttpsFixture().use { f ->
                 f.serve { json(body) }
                 val api = f.catalogApi()
-                val failure = runCatching { api.musicReads.release(api.session.capture()!!, ReleaseGroupMbid(GROUP_ID), null, DiscoveryCalls()) { true } }.exceptionOrNull()
+                val failure = runCatching { api.musicReads.release(api.session.capture()!!, ReleaseGroupMbid(GROUP_ID), ReleaseMbid(EDITION_ID), DiscoveryCalls()) { true } }.exceptionOrNull()
                 assertEquals(SafeFailure.Reason.InvalidResponse, (failure as SafeFailure).reason)
             }
+    }
+
+    /** MusicBrainz joins two entries for one album, and the old address answers with the album that is left. */
+    @Test fun aMergedReleaseOpensUnderTheIdTheServerAnswersWith() = HttpsFixture().use { f ->
+        val seen = f.serve { json(release("${track(1)},${track(2)}")) }
+        val api = f.catalogApi()
+        val page = api.musicReads.release(api.session.capture()!!, ReleaseGroupMbid(ARTIST_ID), null, DiscoveryCalls()) { true }
+        assertEquals("/discover/releases/$ARTIST_ID", seen.single().path)
+        assertEquals(GROUP_ID, page.group.value); assertEquals("Hill", page.title); assertEquals(2, page.tracks.size)
     }
 
     private val facts = SongFacts(RecordingMbid(id(1)), "Pop Off", "Beacon", "Hill", edition = ReleaseMbid(EDITION_ID), index = IndexRef(REF))

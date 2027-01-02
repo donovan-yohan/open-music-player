@@ -51,6 +51,8 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
     @Volatile var picks = false
     /** A server from before Discover's music answers Go's own 404 for every new route. */
     @Volatile var older = false
+    /** Albums MusicBrainz has joined, by the ID that is gone. Both answer, under the one that is left. */
+    @Volatile var merged: Map<String, String> = emptyMap()
     /** Release pages the server already holds, so they open while MusicBrainz is busy. */
     @Volatile var cached: Set<String> = emptySet()
     @Volatile var automatic: String? = null
@@ -170,10 +172,10 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
 
     private fun release(group: String, wanted: String?): MockResponse {
         if (musicBrainzBusy && group !in cached) return refusal("MUSIC_UNAVAILABLE", 503)
-        val page = data.getJSONObject("pages").optJSONObject(group) ?: return refusal("MUSIC_UNAVAILABLE", 503)
+        val page = data.getJSONObject("pages").optJSONObject(merged.entries.firstOrNull { it.value == group }?.key ?: group) ?: return refusal("MUSIC_UNAVAILABLE", 503)
         val editions = page.getJSONArray("editions").objects()
         val edition = editions.firstOrNull { it.getString("releaseMbid") == (wanted ?: editions.first().getString("releaseMbid")) } ?: return json("{}", 404)
-        val reply = JSONObject(page.toString()).put("releaseGroupMbid", group).put("edition", edition).put("editionsTruncated", false)
+        val reply = JSONObject(page.toString()).put("releaseGroupMbid", merged[group] ?: group).put("edition", edition).put("editionsTruncated", false)
         return json(reply.put("tracks", owned(page.getJSONObject("tracks").getJSONArray(edition.getString("releaseMbid")).objects(), "recordingMbid").json()))
     }
 

@@ -99,8 +99,11 @@ internal class MusicShelf(val owner: MusicArtist, val kind: DiscoveryResultType)
     val scroll = LazyListState()
     var filter by mutableStateOf(DiscoverCopy.FILTERS.first())
 }
-internal class MusicRelease(val group: ReleaseGroupMbid, val title: String, val artist: String, val date: String, val type: ReleaseType?,
+internal class MusicRelease(group: ReleaseGroupMbid, val title: String, val artist: String, val date: String, val type: ReleaseType?,
     val covers: List<CaaArtworkRef>, val credits: List<DiscoverArtistCredit>) : EntityDestination(DiscoverCopy.RELEASE) {
+    /** The row's ID until the server answers, and then the one it answered with. */
+    var group by mutableStateOf(group)
+        private set
     val scroll = LazyListState()
     var page by mutableStateOf<ReleasePage?>(null)
         private set
@@ -121,7 +124,7 @@ internal class MusicRelease(val group: ReleaseGroupMbid, val title: String, val 
             val edition = wanted
             try {
                 val found = visit.read { calls, valid -> model.graph.api.musicReads.release(scope, group, edition, calls, valid) }
-                if (visit.current() && demand === request) { page = found; demand = null }
+                if (visit.current() && demand === request) { page = found; group = found.group; demand = null }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: MusicRouteMissing) { if (visit.current()) missing() }
             catch (error: Exception) {
