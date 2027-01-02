@@ -25,7 +25,8 @@ const (
 	busyPause = 500 * time.Millisecond
 )
 
-// ReleaseReader is the cached, paced MusicBrainz reader behind a release page.
+// ReleaseReader is the reader behind a release page: metadataindex.ReleaseReader
+// with a mounted file, or the cached, paced MusicBrainz client alone.
 type ReleaseReader interface {
 	BrowseReleaseGroupEditions(ctx context.Context, group uuid.UUID, limit, offset int) (*musicbrainz.DiscoverBrowsePage[musicbrainz.DiscoverEdition], error)
 	GetEditionTracklist(ctx context.Context, release uuid.UUID) (*musicbrainz.DiscoverEditionTracklist, error)
@@ -89,12 +90,16 @@ func (h *CatalogHandlers) discoverRelease(_ http.ResponseWriter, r *http.Request
 	if h.Releases == nil {
 		return nil, catalog.ErrUnavailable
 	}
-	group := uuid.MustParse(r.PathValue("mb_id"))
+	asked := uuid.MustParse(r.PathValue("mb_id"))
 	listed, err := whileBusy(r.Context(), func() (*musicbrainz.DiscoverBrowsePage[musicbrainz.DiscoverEdition], error) {
-		return h.Releases.BrowseReleaseGroupEditions(r.Context(), group, musicbrainz.DiscoverBrowseMaxLimit, 0)
+		return h.Releases.BrowseReleaseGroupEditions(r.Context(), asked, musicbrainz.DiscoverBrowseMaxLimit, 0)
 	})
 	if err != nil {
 		return nil, releaseError(err)
+	}
+	group := asked.String()
+	if len(listed.Results) > 0 {
+		group = listed.Results[0].ReleaseGroupMBID // another one if MusicBrainz merged the two
 	}
 	truncated := len(listed.Results) < listed.Total
 	if wanted == "" {
@@ -103,7 +108,7 @@ func (h *CatalogHandlers) discoverRelease(_ http.ResponseWriter, r *http.Request
 			return nil, catalog.ErrNotFound
 		}
 		wanted = edition.ReleaseMBID
-	} else if !truncated && !slices.ContainsFunc(listed.Results, func(e musicbrainz.DiscoverEdition) bool { return e.ReleaseMBID == wanted }) {
+	} else if !truncated && listed.IndexAsOf == nil && !slices.ContainsFunc(listed.Results, func(e musicbrainz.DiscoverEdition) bool { return e.ReleaseMBID == wanted }) {
 		return nil, catalog.ErrNotFound
 	}
 	open, err := whileBusy(r.Context(), func() (*musicbrainz.DiscoverEditionTracklist, error) {
@@ -112,14 +117,15 @@ func (h *CatalogHandlers) discoverRelease(_ http.ResponseWriter, r *http.Request
 	if err != nil {
 		return nil, releaseError(err)
 	}
-	// The list is cut short for some releases, but the edition names its group.
-	if open.ReleaseGroupMBID != group.String() {
+	// The list is cut short for some releases, and a stored one can be older
+	// than the edition. The edition names its group.
+	if open.ReleaseGroupMBID != group {
 		return nil, catalog.ErrNotFound
 	}
 
 	about := open.Group
 	page := releasePage{
-		ReleaseGroupMBID: group.String(), Title: cmp.Or(about.Title, open.Title), Artist: about.Artist, ArtistCredits: about.ArtistCredits,
+		ReleaseGroupMBID: group, Title: cmp.Or(about.Title, open.Title), Artist: about.Artist, ArtistCredits: about.ArtistCredits,
 		ReleaseType: about.ReleaseType, ReleaseDate: cmp.Or(about.FirstReleaseDate, open.Date),
 		Edition:           openEdition{releaseEdition: newReleaseEdition(open.DiscoverEdition), CoverArtURL: open.CoverArtURL},
 		Editions:          make([]releaseEdition, len(listed.Results)),
