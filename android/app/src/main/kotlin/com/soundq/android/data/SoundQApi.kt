@@ -60,7 +60,6 @@ private const val EPISODE_TRANSFER_MINUTES = 30
 internal const val CATALOG_HEADER_SECONDS = 70
 internal const val CATALOG_CALL_SECONDS = 75L
 internal const val UPLOAD_SEARCH_SECONDS = 30
-private const val LIBRARY_FIELDS = "id,title,artist,album,duration_ms,is_liked,cover_art_url,artwork_url,mb_verified,has_metadata_override,mb_recording_id,mb_suggestions,codec,bitrate_kbps,sample_rate_hz,channels,source_url"
 
 /** Only authenticated HTTP path. Response bodies/credentials/signed URLs never enter errors or logs. */
 class SoundQApi internal constructor(
@@ -671,6 +670,18 @@ class SoundQApi internal constructor(
             dispatchValid={valid()&&entered.compareAndSet(false,true)&&dispatchValid()})
         com.soundq.android.data.catalog.CatalogMembershipJson.ack(body,recording,scope.accountId,track)
     }
+    /**
+     * One track by its ID, or null when this account does not have it. It costs one row however long the Library is, and
+     * tells nobody either. A server from before the filter answers with other songs, which says nothing.
+     */
+    internal fun libraryTrack(scope:AccountScope,id:TrackId,valid:()->Boolean):Track? {
+        val asked=presence.now()
+        val body=authorized(scope,"/library?track_id=${id.value}&limit=100&offset=0&fields=id,title,artist,album,duration_ms,is_liked,cover_art_url,artwork_url,has_metadata_override,mb_verified",valid=valid,expectedStatus=200)
+        val (rows,total)=com.soundq.android.data.trackdetails.TrackDetailsJson.page(body,0)
+        if(rows.size!=total||rows.any {it.track.id!=id}||!valid())throw SafeFailure(SafeFailure.Reason.InvalidResponse)
+        presence.track(scope,asked,id,rows.isNotEmpty())
+        return rows.singleOrNull()?.track
+    }
     fun trackDetailsSnapshot(scope:AccountScope,id:TrackId,valid:()->Boolean):com.soundq.android.data.trackdetails.TrackDetails? {
         val found=libraryRows(scope,setOf(id),valid)[id] ?: return null
         // A parsed account Library row is ownership evidence, unlike a job/POST ACK.
@@ -679,18 +690,6 @@ class SoundQApi internal constructor(
         session.checkRemote(scope)
         libraryOwnershipReadback(scope)
         return found
-    }
-    /**
-     * One track by its ID, or null when this account does not have it. It costs one row however long the Library is, and
-     * tells nobody either. A server from before the filter answers with other songs, which says nothing.
-     */
-    internal fun libraryTrack(scope:AccountScope,id:TrackId,valid:()->Boolean):Track? {
-        val asked=presence.now()
-        val body=authorized(scope,"/library?track_id=${id.value}&limit=100&offset=0&fields=$LIBRARY_FIELDS",valid=valid,expectedStatus=200)
-        val (rows,total)=com.soundq.android.data.trackdetails.TrackDetailsJson.page(body,0)
-        if(rows.size!=total||rows.any {it.track.id!=id}||!valid())throw SafeFailure(SafeFailure.Reason.InvalidResponse)
-        presence.track(scope,asked,id,rows.isNotEmpty())
-        return rows.singleOrNull()?.track
     }
     /**
      * Reads the Library for these tracks and tells nobody. Whatever reacts to a Library change must read through here:
@@ -704,7 +703,7 @@ class SoundQApi internal constructor(
         val seen=mutableSetOf<TrackId>()
         val found=mutableMapOf<TrackId,com.soundq.android.data.trackdetails.TrackDetails>()
         repeat(1000) {
-            val body=authorized(scope,"/library?limit=100&offset=$offset&sort=added_at&order=desc&fields=$LIBRARY_FIELDS",valid=valid,expectedStatus=200)
+            val body=authorized(scope,"/library?limit=100&offset=$offset&sort=added_at&order=desc&fields=id,title,artist,album,duration_ms,is_liked,cover_art_url,artwork_url,mb_verified,has_metadata_override,mb_recording_id,mb_suggestions,codec,bitrate_kbps,sample_rate_hz,channels,source_url",valid=valid,expectedStatus=200)
             val (rows,total)=com.soundq.android.data.trackdetails.TrackDetailsJson.page(body,offset)
             rows.forEach {row->if(!seen.add(row.track.id))throw SafeFailure(SafeFailure.Reason.InvalidResponse);if(row.track.id in ids)found[row.track.id]=row}
             offset+=rows.size
