@@ -654,6 +654,9 @@ func runYTDLPTransfer(ctx context.Context, executable, sourceURL string, metadat
 	cmd.Stdout = &output
 	cmd.Stderr = &output
 	if err := cmd.Run(); err != nil {
+		if download.SaysProtected(output.String()) {
+			return "", "", download.ErrProtectedSource
+		}
 		return "", "", fmt.Errorf("yt-dlp failed: %w: %s", err, strings.TrimSpace(output.String()))
 	}
 	return collectYTDLPOutput(ctx, dir, metadata, maxBytes)
