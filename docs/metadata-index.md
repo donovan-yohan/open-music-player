@@ -38,6 +38,10 @@ means how often MusicBrainz says a recording was issued, not how often people
 play it. `match` is `strong` when the first result fits the words typed,
 `weak` for scattered words or a corrected typo, and `none` for no results.
 
+A title that has all the words comes before a title that needs part of an
+artist's name to have them, so "plastic love" isn't a song called Love by the
+Plastic Ono Band.
+
 With `artistMbid`, the same route lists or searches one artist's songs or
 albums by their MusicBrainz ID. An artist of the same name is never mixed in.
 

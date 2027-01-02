@@ -104,6 +104,7 @@ type relevance struct {
 	group                                                            int // within the work of an exact artist; see Rank
 	field, edition, established, artist, owned, weight, song, length int
 	id                                                               string
+	titled, part                                                     bool // all the words are in the title, or in it and only part of the credit
 }
 
 // A typed prefix may straddle the credit and title in either order. Match
@@ -149,6 +150,16 @@ func titleCredit(title, artist, q string) int {
 		}
 	}
 	return best
+}
+
+// inPart reports whether the words beside the title are only some of the credit.
+func inPart(title, artist, q string) bool {
+	for _, credit := range []string{artist, strings.TrimPrefix(artist, "the ")} {
+		if q == title+" "+credit || q == credit+" "+title {
+			return false
+		}
+	}
+	return title != q
 }
 
 // Incidental words such as 'the' in a credit must not select a live take
@@ -206,11 +217,12 @@ func (h Hit) rank(q string) relevance {
 	if initials := strings.ReplaceAll(title, " ", ""); len(title) > 1 && len(title) == 2*len(initials)-1 && initials == q {
 		title = q // “Y.M.C.A.”
 	}
-	r := relevance{weight: h.Record.Weight, length: utf8.RuneCountInString(title), id: h.Entry.MBID}
+	r := relevance{weight: h.Record.Weight, length: utf8.RuneCountInString(title), titled: title == q, id: h.Entry.MBID}
 	if h.Entry.TrackID != 0 {
 		r.owned = 1
 	}
 	r.field = titleCredit(title, artist, q)
+	r.part = r.field == 8 && inPart(title, artist, q)
 	if r.field == 0 {
 		switch {
 		case title == "the "+q:
@@ -238,14 +250,16 @@ func (h Hit) rank(q string) relevance {
 			// Nobody types 紅蓮華 on a Latin keyboard, so reach decides
 			// between it and a cover spelled “Gurenge”. In one script an
 			// alias is often just a variant: “Angel” isn't “Angels”.
-			r.field = 8
+			r.field, r.part, r.titled = 8, false, true
 		} else if alias == q {
 			r.field = max(r.field, 7)
 		} else if strings.HasPrefix(alias, q) {
 			r.field = max(r.field, 4)
 		} else {
 			// Localized names and shorter official titles can be credited too.
-			r.field = max(r.field, titleCredit(alias, artist, q))
+			if field := titleCredit(alias, artist, q); field > r.field {
+				r.field, r.part = field, field == 8 && inPart(alias, artist, q)
+			}
 		}
 	}
 	// Artist weights count distinct credits, whereas songs count editions.
@@ -257,7 +271,7 @@ func (h Hit) rank(q string) relevance {
 		} else {
 			// A one-off of that exact name doesn't beat a well-known work
 			// whose translated or romanized title it is.
-			r.field = 7
+			r.field, r.part = 7, false
 		}
 	}
 	switch h.Entry.Kind {
@@ -319,6 +333,19 @@ func Rank(hits []Hit, key string) {
 				scores[h.id()] = r
 				break
 			}
+		}
+	}
+	// People type a surname, or only the first of several artists, so any words
+	// of a credit will do. But if a known title has all the words, that's what
+	// they mean: “plastic love” isn't “Love” by John Lennon / Plastic Ono Band.
+	titled := false
+	for _, r := range scores {
+		titled = titled || r.titled && r.established == 1 && r.artist == 0
+	}
+	for id, r := range scores {
+		if titled && r.part {
+			r.artist = -1
+			scores[id] = r
 		}
 	}
 	order := func(x, y Hit) int {

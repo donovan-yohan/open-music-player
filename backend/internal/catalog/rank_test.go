@@ -246,6 +246,16 @@ func TestRankForListeners(t *testing.T) {
 		{"initials", "abcd", []Hit{
 			named(Song, "known", "A.B.C.D.", "Second", 296, "b"), named(Artist, "act", "ABCD", "", 7), named(Song, "cover", "ABCD", "Third", 4, "c"),
 		}},
+		{"a title against a word of a longer credit", "paper tide", []Hit{
+			named(Song, "translated", "紙の潮", "灯", 16, "j").alias("Paper Tide"), named(Song, "exact", "Paper Tide", "Second", 5, "b"),
+			named(Song, "stray", "Tide", "John Hale / Paper Boat Band", 60, "jh", "pb"), named(Song, "oneoff", "Paper Tide", "Third", 1, "c"),
+		}},
+		{"an article isn't a name", "the gull", []Hit{
+			named(Song, "exact", "The Gull", "Second", 5, "b"), named(Song, "stray", "Gull", "The Oar", 60, "o"),
+		}},
+		{"a lead artist without the guest", "low tide the lanterns", []Hit{
+			named(Song, "duet", "Low Tide", "The Lanterns feat. Gull", 90, "band", "gull"), named(Song, "alone", "Low Tide", "The Lanterns", 4, "band"),
+		}},
 		{"punctuation only", "!!!", []Hit{named(Artist, "marks", "!!!", "", 11), named(Song, "words", "Hello", "!!!", 90, "x")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
