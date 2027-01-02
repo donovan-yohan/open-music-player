@@ -81,7 +81,7 @@ internal val ImportSubmitBindingKey=SemanticsPropertyKey<ImportSubmitBinding>("I
         }}
         // Songs added from Discover keep their own name here, whatever upload they came from.
         items(songs,key={"song:${it.song.recording.value}"}) {songRow(it)}
-        val named=songs.flatMapTo(mutableSetOf()) {add->add.chain.flatMap {listOfNotNull(it.job)+it.replaced}}
+        val named=songs.flatMapTo(mutableSetOf()) {add->add.chain.flatMap {listOfNotNull(it.job)+it.replaced+it.earlier}}
         items(state.recent.filter {it.id !in named},key={it.id.value}) {job ->
             SoundQRow(if(job.provider=="youtube")"YouTube import" else "SoundCloud import","${importStatus(job.status)} · ${job.progress}%",state.selected===job,{onSelect(job)})
         }

@@ -42,6 +42,9 @@ private enum class LinkProblem { Unsupported, Protected, Empty, Failed }
 /** One question to the providers: words or a link, and only one provider when it is asked again after failing. */
 private class UploadSearch(val text: String?, val provider: SourceProvider? = null, val typed: Boolean = false)
 
+/** What came of using [upload], on its row. [bad] when it did not work. */
+private class Answer(val upload: Upload, val note: String, val bad: Boolean = true)
+
 private fun isLink(text: String) = text.trim().let { it.startsWith("https://", true) || it.startsWith("http://", true) }
 
 /** What the sheet has found so far. Rows keep their order; a provider asked again adds its rows at the end. */
@@ -57,7 +60,7 @@ private class SourceSearch(request: SourceRequest) {
     var link by mutableStateOf<LinkProblem?>(null)
     var filter by mutableStateOf<SourceProvider?>(null)
     var selected by mutableStateOf<Upload?>(null)
-    var refused by mutableStateOf<Pair<Upload, String>?>(null)
+    var refused by mutableStateOf<Answer?>(null)
     var last: UploadSearch = UploadSearch(null)
 
     fun edit(value: TextFieldValue) {
@@ -149,7 +152,7 @@ private fun Upload.facts(): UploadFacts {
         }
     }
 
-    fun refuse(upload: Upload, note: String) { state.refused = upload to note; actions.announce(spoken(upload.title, note)) }
+    fun refuse(upload: Upload, note: String, bad: Boolean = true) { state.refused = Answer(upload, note, bad); actions.announce(spoken(upload.title, note)) }
     fun sounds(upload: Upload) = playback.source == PlaybackSource.DiscoveryPreview && actions.sounds(song, upload.preview)
     fun hear(upload: Upload) {
         if (visit?.current() != true || using) return
@@ -179,12 +182,18 @@ private fun Upload.facts(): UploadFacts {
                         Audition.Retired -> Unit
                         else -> refuse(upload, DiscoverCopy.COULD_NOT_PLAY)
                     }
-                } else when (val outcome = model.graph.musicAdds.add(scope, song, upload).await()) {
-                    AddOutcome.Accepted -> { actions.announce(DiscoverCopy.adding(song.title)); close() }
-                    AddOutcome.Ignored -> close()
-                    // The sheet stays, so another upload can be chosen.
-                    is AddOutcome.AlreadySaved -> refuse(upload, DiscoverCopy.alreadySaved(outcome.title))
-                    else -> refuse(upload, DiscoverCopy.COULD_NOT_ADD)
+                } else {
+                    // What this account has now, not when the sheet opened: a download may have finished behind it.
+                    val copy = actions.track(request.row)
+                    when (val outcome = model.graph.musicAdds.add(scope, song, upload, copy).await()) {
+                        AddOutcome.Accepted -> { actions.announce(DiscoverCopy.adding(song.title)); close() }
+                        // A newer pick or another account has taken over, and this sheet with it.
+                        AddOutcome.Ignored -> Unit
+                        // The sheet stays, so another upload can be chosen.
+                        AddOutcome.AlreadyYours -> refuse(upload, DiscoverCopy.ALREADY_YOURS, bad = false)
+                        is AddOutcome.AlreadySaved -> refuse(upload, DiscoverCopy.alreadySaved(outcome.title))
+                        else -> refuse(upload, if (copy != null) DiscoverCopy.couldNotReplace(song.title) else DiscoverCopy.COULD_NOT_ADD)
+                    }
                 }
             } finally { using = false }
         }
@@ -229,14 +238,15 @@ private fun Upload.facts(): UploadFacts {
                 found != null -> {
                     items(rows, key = { it.source.url }) { upload ->
                         val chosen = upload === selected
-                        val refused = state.refused?.takeIf { it.first === upload }?.second
+                        val answer = state.refused?.takeIf { it.upload === upload }
+                        val refused = answer?.note
                             ?: request.marked?.takeIf { it.first.url == upload.source.url && state.refused == null }?.second
                         val automatic = DiscoverCopy.AUTOMATIC.takeIf { request.automatic?.url == upload.source.url }
                         val note = refused ?: DiscoverCopy.OTHER_VERSION.takeIf { chosen && upload.differs } ?: automatic
                         val facts = upload.facts()
                         UploadRow(facts, model.graph.mediaClient, visit ?: request, { visit?.current() == true }, {
                             if (!using) { state.selected = upload; if (!chosen) state.refused = null }
-                        }, selected = chosen, enabled = visit != null, note = note, bad = refused != null,
+                        }, selected = chosen, enabled = visit != null, note = note, bad = refused != null && answer?.bad != false,
                             description = spoken(upload.title, upload.uploader, upload.provider.label, upload.durationMs?.let(DiscoverCopy::spokenLength),
                                 facts.spokenDifference, refused ?: DiscoverCopy.OTHER_VERSION.takeIf { upload.differs } ?: automatic)) { cell ->
                             val busy = hearing === upload || using && chosen
@@ -262,14 +272,14 @@ private fun Upload.facts(): UploadFacts {
                 SoundQListActionRow(DiscoverCopy.PASTE, paste, vector = SoundQPlayerIcon.Link)
             }
         }
-        if (rows.isNotEmpty() && (state.link == null)) SourceBar(request.intent, selected, using, large, {
+        if (rows.isNotEmpty() && (state.link == null)) SourceBar(request.intent, song.title.takeIf { actions.row(request.row).trackId != null }, selected, using, large, {
             selected?.let { openUpload(context, it.source) }
         }) { focus.clearFocus(); use() }
     }
 }
 
 /** There from the first results and disabled until something is selected, so the list never moves. */
-@Composable private fun SourceBar(intent: SourceIntent, upload: Upload?, using: Boolean, stacked: Boolean, open: () -> Unit, use: () -> Unit) {
+@Composable private fun SourceBar(intent: SourceIntent, /** The song, when this account already has a copy of it. */ owned: String?, upload: Upload?, using: Boolean, stacked: Boolean, open: () -> Unit, use: () -> Unit) {
     val colors = SoundQ.colors
     val style = SoundQ.typography.title.copy(fontSize = SoundQ.typography.title.fontSize * .93f)
     val enabled = upload != null && !using
@@ -284,11 +294,12 @@ private fun Upload.facts(): UploadFacts {
     @Composable fun Use(modifier: Modifier) = Column(modifier.heightIn(min = if (stacked) 56.dp else 64.dp)
         .background(if (enabled) colors.primary else colors.raised)
         .clickable(enabled = enabled, role = Role.Button, onClick = use)
-        .semantics(mergeDescendants = true) { contentDescription = if (intent == SourceIntent.Play) DiscoverCopy.USE_PLAY_SPOKEN else DiscoverCopy.USE_ADD_SPOKEN }
+        .semantics(mergeDescendants = true) { contentDescription = if (intent == SourceIntent.Play) DiscoverCopy.USE_PLAY_SPOKEN
+            else owned?.let(DiscoverCopy::useReplaceSpoken) ?: DiscoverCopy.USE_ADD_SPOKEN }
         .padding(horizontal = 14.dp, vertical = 6.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
         val ink = if (enabled) colors.onPrimary else colors.disabled
         Text(DiscoverCopy.USE, style = style, color = ink, textAlign = TextAlign.Center)
-        Text(if (intent == SourceIntent.Play) DiscoverCopy.USE_PLAY else DiscoverCopy.USE_ADD,
+        Text(if (intent == SourceIntent.Play) DiscoverCopy.USE_PLAY else if (owned != null) DiscoverCopy.USE_REPLACE else DiscoverCopy.USE_ADD,
             style = SoundQ.typography.caption.copy(fontWeight = FontWeight.Normal), color = ink, textAlign = TextAlign.Center)
     }
     SoundQDivider()

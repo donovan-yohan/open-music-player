@@ -66,6 +66,8 @@ internal object DiscoverCopy {
     const val COULD_NOT_ADD = "Couldn’t add"
     fun alreadySaved(title: String) = "Already saved as $title"
     fun couldNotAdd(song: String) = "Couldn’t add $song"
+    fun couldNotReplace(song: String) = "Couldn’t replace $song. Your copy is still here."
+    const val ALREADY_YOURS = "Already your copy"
     fun openUpload(provider: SourceProvider, title: String) = "Open upload on ${provider.label}: $title"
 
     const val MENU_ADD = "Add to Library"
@@ -138,6 +140,8 @@ internal object DiscoverCopy {
     const val USE_PLAY = "Plays now"
     const val USE_ADD_SPOKEN = "Use this source, adds to Library"
     const val USE_PLAY_SPOKEN = "Use this source, plays now"
+    const val USE_REPLACE = "Replaces your copy"
+    fun useReplaceSpoken(song: String) = "Use this source, replaces your copy of $song"
     fun notSearched(provider: SourceProvider) = "Couldn’t search ${provider.label}"
     const val NONE_SEARCHED = "Couldn’t search YouTube or SoundCloud"
     fun retrySearch(provider: SourceProvider) = "Retry ${provider.label} search"
@@ -154,6 +158,7 @@ internal object DiscoverCopy {
     fun stripAdding(songs: Int) = "Adding $songs songs"
     fun stripAdded(song: String) = "Added $song"
     fun stripAddedSpoken(song: String) = "Added to Library: $song"
+    fun stripReplaced(song: String) = "Replaced $song"
     fun retry(song: String) = "Retry $song"
 
     private fun day(date: LocalDate, month: TextStyle) =

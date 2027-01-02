@@ -3,6 +3,15 @@ package com.soundq.android.data
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
+/** What the app has learned about tracks the server once called saved. Rows keep the answer they arrived with and look here. */
+internal class LibraryChanges(val gone: Set<TrackId> = emptySet(), /** A copy that was replaced, and the one in its place now. */
+    private val replaced: Map<TrackId, TrackId> = emptyMap()) {
+    val none get() = replaced.isEmpty()
+    fun newest(track: TrackId): TrackId = generateSequence(track) { replaced[it] }.last()
+    /** The copy this account has now, if it still has one. */
+    fun copy(track: TrackId): TrackId? = newest(track).takeIf { it !in gone }
+}
+
 /**
  * Tracks that left this account's Library after the server had called them saved. Discover's rows keep the answer they
  * arrived with, so this is what lets them offer Add again without asking anything.
@@ -12,31 +21,40 @@ import kotlinx.coroutines.flow.StateFlow
  */
 internal class LibraryPresence(private val session: AccountSession) {
     private class Scan(val order: Any, val asked: Long, val total: Int) { val tracks = mutableSetOf<TrackId>() }
-    private val mutable = MutableStateFlow<Set<TrackId>>(emptySet())
-    val gone: StateFlow<Set<TrackId>> = mutable
-    /** Called without this object's lock, after [gone] holds them. */
+    private val mutable = MutableStateFlow(LibraryChanges())
+    val changes: StateFlow<LibraryChanges> = mutable
+    /** Called without this object's lock, after [changes] holds them. */
     @Volatile internal var onGone: (AccountScope, Set<TrackId>) -> Unit = { _, _ -> }
     private var owner: AccountScope? = null
     private var clock = 0L
     private val claimed = mutableMapOf<TrackId, Long>()
     private val left = mutableMapOf<TrackId, Long>()
+    private val replaced = mutableMapOf<TrackId, TrackId>()
     private var scan: Scan? = null
 
     /** Take this before a request leaves. */
     @Synchronized fun now() = ++clock
-    @Synchronized fun retire() { owner = null; claimed.clear(); left.clear(); scan = null; mutable.value = emptySet() }
+    @Synchronized fun retire() { owner = null; claimed.clear(); left.clear(); replaced.clear(); scan = null; publish() }
     private fun enter(scope: AccountScope): Boolean {
         if (!session.previewOwnerCurrent(scope)) return false
         if (owner?.let { it.owner === scope.owner && it.epoch == scope.epoch && it.accountId == scope.accountId } != true) { retire(); owner = scope }
         return true
     }
     private fun here(track: TrackId, asked: Long) { if ((left[track] ?: return) < asked) left -= track }
-    private fun publish() { if (mutable.value != left.keys) mutable.value = left.keys.toSet() }
+    private fun publish(always: Boolean = true) { if (always || mutable.value.gone != left.keys) mutable.value = LibraryChanges(left.keys.toSet(), replaced.toMap()) }
 
     /** The server named these as the account's own copies. */
     @Synchronized fun saved(scope: AccountScope, asked: Long, tracks: Collection<TrackId>) {
         if (!enter(scope)) return
         tracks.forEach { claimed[it] = maxOf(asked, claimed[it] ?: 0); here(it, asked) }
+        publish(always = false)
+    }
+    /** A newer pick took [old]'s place in the Library, playlists and likes. That is not a removal, whoever notices first. */
+    @Synchronized fun replaced(scope: AccountScope, old: TrackId, new: TrackId) {
+        if (!enter(scope) || old == new) return
+        claimed -= old; left -= old
+        // The same upload can come back later as the track that was replaced before.
+        replaced -= new; replaced[old] = new
         publish()
     }
     /** The server took it out because this listener asked. */
@@ -62,7 +80,7 @@ internal class LibraryPresence(private val session: AccountSession) {
         return missing
     }
     private fun gone(scope: AccountScope, learn: () -> Set<TrackId>) {
-        val news = synchronized(this) { if (!enter(scope)) return; learn().also { publish() } }
+        val news = synchronized(this) { if (!enter(scope)) return; learn().also { publish(always = false) } }
         if (news.isNotEmpty()) onGone(scope, news)
     }
 }

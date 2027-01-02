@@ -97,7 +97,11 @@ class AppGraph internal constructor(context: Context, val endpoint: ApiEndpoint,
     internal val catalogEdits = com.soundq.android.data.discovery.CatalogEdits(api, io, ::refreshCatalogLibrary) { scope, copy ->
         catalogNow.value?.takeIf { it.scope.epoch == scope.epoch && it.song.copy == copy }?.let { catalogListening?.rejected(it) }
     }
-    internal val musicAdds = com.soundq.android.data.discovery.MusicAdds(api, io, imports::follow, imports::unfollow, ::refreshCatalogLibrary)
+    internal val musicAdds = com.soundq.android.data.discovery.MusicAdds(api, io, imports::follow, imports::unfollow) { scope, track, old ->
+        track?.let { rememberCatalogTrack(scope, it) }
+        refreshCatalogLibrary(scope)
+        old?.let(playlistDetail::replaced)
+    }
     init { io.launch { session.scopeRevision.collect { catalogEdits.retireObsolete(); musicAdds.retireObsolete() } } }
     init { io.launch { musicAdds.observe(imports.jobs) } }
     internal val phoneAudio=com.soundq.android.data.device.PhoneAudioRepository(this, openPhoneAudioStore)

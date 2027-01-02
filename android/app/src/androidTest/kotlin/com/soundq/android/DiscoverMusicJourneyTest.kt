@@ -26,6 +26,8 @@ class DiscoverMusicJourneyTest {
     private lateinit var fallback: Dispatcher
     private lateinit var server: DiscoverMusicFixture
     private lateinit var covers: CoverFixture
+    /** A save reads its own length, the list and every other saved song, once each. */
+    private var libraryReads = 12
 
     @Before fun start() {
         fallback = ProductTransportFixture.server.dispatcher
@@ -40,7 +42,7 @@ class DiscoverMusicJourneyTest {
         // Downloads are followed on a timer. Everything else is asked for by a tap or one change, never by an answer.
         val routes = server.routes.toSortedMap()
         android.util.Log.i("DiscoverRoutes", routes.toString())
-        val busy = routes.filter { (route, count) -> count > if (route.startsWith("GET /downloads")) 40 else 12 }
+        val busy = routes.filter { (route, count) -> count > if (route.startsWith("GET /downloads")) 40 else if (route == "GET /library") libraryReads else 12 }
         ProductTransportFixture.server.dispatcher = fallback
         covers.close()
         val vm = model
@@ -674,7 +676,6 @@ class DiscoverMusicJourneyTest {
         server.finishImports = false
         val video = server.uploads().getJSONObject(1)
         server.used = mapOf(video.getString("url") to "Ever2Late!")
-        fun upload(row: org.json.JSONObject) = isSelectable() and hasContentDescription("${row.getString("title")}, ${row.getString("uploader")}, ${if (row.getString("provider") == "youtube") "YouTube" else "SoundCloud"}", substring = true)
         openWhyKiiiKiii()
         tap(popOffAdd)
         waitFor(sheet)
@@ -705,6 +706,100 @@ class DiscoverMusicJourneyTest {
         server.finishImports = true
         see("Added Pop Off Pop Off")
         waitFor(hasContentDescription("In Library: Pop Off Pop Off"))
+    }
+
+    private fun upload(row: org.json.JSONObject) = isSelectable() and hasContentDescription("${row.getString("title")}, ${row.getString("uploader")}, ${if (row.getString("provider") == "youtube") "YouTube" else "SoundCloud"}", substring = true)
+    private fun chooseAgain() { tap(named("More for Pop Off Pop Off, KiiiKiii")); tapText("Choose source"); waitFor(sheet) }
+    private val replaces get() = named("Use this source, replaces your copy of Pop Off Pop Off")
+    private fun strip(text: String) = hasText(text) and hasAnySibling(hasContentDescription("Dismiss import progress"))
+
+    /** Changing your mind is never ignored, whatever finished behind the sheet, and your copy plays until the new one is there. */
+    @Test fun aChangedMindReplacesTheCopyYouHave() {
+        libraryReads = 16 // Three saves, and a fourth attempt that fails.
+        server.finishImports = false
+        fun url(index: Int) = server.uploads().getJSONObject(index).getString("url")
+        fun picked() = server.adds().mapNotNull { it.body!!.optString("url").ifEmpty { null } }
+        openWhyKiiiKiii()
+        tap(popOffAdd)
+        waitFor(sheet)
+        tap(upload(server.uploads().getJSONObject(0)))
+        compose.onNodeWithContentDescription("Use this source, adds to Library").performClick()
+        until("the sheet closes") { !shown(sheet) }
+
+        chooseAgain()
+        waitFor(upload(server.uploads().getJSONObject(2)))
+        assertTrue(shown(named("Use this source, adds to Library")))
+        server.finishImports = true
+        until("the first upload is saved behind the sheet", 20_000) { app.graph.musicAdds.state.value.values.single().track != null }
+        val old = server.saved.getValue(POP_OFF)
+        waitFor(replaces)
+        assertTrue(shown(hasText("Replaces your copy")))
+        server.finishImports = false
+        tap(upload(server.uploads().getJSONObject(2)))
+        capture("choose-source-replaces")
+        tap(replaces)
+        until("the newest pick is sent") { picked() == listOf(url(0), url(2)) }
+        until("the sheet closes") { !shown(sheet) }
+        waitFor(hasContentDescription("Adding to Library: Pop Off Pop Off"))
+        assertFalse("Nothing is replaced yet", shown(hasText("Replaced", substring = true)))
+
+        // The old copy plays meanwhile, here and further down the queue.
+        tap(hasContentDescription("Track 3, Pop Off Pop Off", substring = true) and hasClickAction())
+        val vm = model
+        fun queue() = vm.playback.value.queue.map { it.trackId }
+        until("the copy you have still plays", 20_000) { vm.playback.value.let { it.source == PlaybackSource.Queue && it.isPlaying } && queue() == listOf(old) }
+        tap(named("More for Pop Off Pop Off, KiiiKiii"))
+        assertTrue(shown(hasText("Choose source") and hasClickAction()))
+        capture("song-menu-saved")
+        tapText("Play next")
+        until("it is queued once more") { queue() == listOf(old, old) }
+
+        server.finishImports = true
+        waitFor(strip("Replaced Pop Off Pop Off"), 20)
+        val new = server.saved.getValue(POP_OFF)
+        assertNotEquals(old, new)
+        waitFor(hasContentDescription("In Library: Pop Off Pop Off"))
+        assertFalse("The old copy did not leave; it was replaced", shown(popOffAdd))
+        until("what comes later in the queue is the new copy") { queue().last() == new }
+        assertTrue("The song that is sounding is not cut off", vm.playback.value.isPlaying && queue() == listOf(old, new))
+        compose.runOnIdle { vm.controller.toggle() }
+        until("a pause is the moment to change it") { queue() == listOf(new, new) }
+        compose.runOnIdle { vm.controller.toggle() }
+        until("the new copy plays", 20_000) { vm.playback.value.isPlaying }
+        assertTrue("Nothing asks for the old one again", server.sent("/playback/urls").takeLastWhile { it.body!!.getJSONArray("trackIds").getLong(0) != old }.isNotEmpty())
+        compose.runOnIdle { vm.controller.toggle() }
+        capture("release-replaced")
+
+        // The upload you already have changes nothing, and says so.
+        chooseAgain()
+        tap(upload(server.uploads().getJSONObject(2)))
+        tap(replaces)
+        see("Already your copy")
+        assertTrue("Another upload can still be chosen", shown(sheet))
+        assertEquals(new, server.saved.getValue(POP_OFF))
+        capture("choose-source-already-yours")
+
+        // A new download that fails leaves the copy alone and offers both ways on.
+        server.failImports = true
+        tap(upload(server.uploads().getJSONObject(1)))
+        tap(replaces)
+        until("the sheet closes") { !shown(sheet) }
+        waitFor(strip("Couldn’t replace Pop Off Pop Off. Your copy is still here."), 20)
+        waitFor(hasContentDescription("In Library: Pop Off Pop Off"))
+        capture("replace-failed")
+        tap(named("Open Imports"))
+        waitFor(named("Retry Pop Off Pop Off")); assertTrue(shown(named("Choose source for Pop Off Pop Off")))
+        assertTrue(shown(hasText("Couldn’t replace Pop Off Pop Off. Your copy is still here.")))
+        capture("imports-replace-failed")
+        server.failImports = false
+        tap(named("Retry Pop Off Pop Off"))
+        until("the same upload is asked for again") { picked().takeLast(2) == listOf(url(1), url(1)) }
+        until("the retry is saved", 20_000) { server.saved.getValue(POP_OFF) !in setOf(old, new) }
+        compose.onNodeWithContentDescription("Close Imports").performClick()
+        find("discover-list", hasContentDescription("In Library: Pop Off Pop Off"))
+
+        tab("Library")
+        until("one song, the new one") { app.graph.library.state.value.rows.map { it.id.value } == listOf(server.saved.getValue(POP_OFF)) }
     }
 
     /** A matched upload without audio is marked, and a different one plays without another tap on the song. */

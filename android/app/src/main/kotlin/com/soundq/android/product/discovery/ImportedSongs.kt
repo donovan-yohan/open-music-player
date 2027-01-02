@@ -1,6 +1,7 @@
 package com.soundq.android.product.discovery
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
@@ -21,9 +22,12 @@ internal class ImportedSongs(private val model: ProductViewModel, private val ho
         val place = remember(host, song) { SongPlace(host.current) }
         Column {
             MusicSongRow(song, host, place)
+            val kept = add.phase == AddPhase.Failed && host.actions.row(song).trackId != null
+            if (kept) Text(DiscoverCopy.couldNotReplace(add.song.title), Modifier.padding(start = SoundQ.spacing.gutter, end = SoundQ.spacing.gutter, top = SoundQ.spacing.small),
+                style = SoundQ.typography.caption, color = SoundQ.colors.error)
             if (add.phase == AddPhase.Failed) Row(Modifier.fillMaxWidth().padding(horizontal = SoundQ.spacing.gutter, vertical = SoundQ.spacing.small),
                 horizontalArrangement = Arrangement.spacedBy(SoundQ.spacing.small)) {
-                SoundQButton(DiscoverCopy.RETRY, { host.actions.add(song, place) }, Modifier.semantics { contentDescription = DiscoverCopy.retry(add.song.title) },
+                SoundQButton(DiscoverCopy.RETRY, { host.actions.retry(song, place) }, Modifier.semantics { contentDescription = DiscoverCopy.retry(add.song.title) },
                     SoundQButtonVariant.Secondary)
                 SoundQButton(DiscoverCopy.CHOOSE, { host.actions.choose(song, place) },
                     Modifier.semantics { contentDescription = DiscoverCopy.chooseFor(add.song.title) }, SoundQButtonVariant.Secondary)

@@ -27,6 +27,21 @@ class PlaylistDetailTest {
             assertEquals(1, fixture.server.requestCount)
         }
     }
+
+    /** A newer pick changes a song's track in the account's playlists. The page that is open follows, quietly. */
+    @Test fun anOpenPlaylistFollowsAReplacedCopyAndKeepsItsSongsIfThatFails() {
+        HttpsFixture().use { fixture ->
+            val repository = PlaylistDetailRepository(SoundQApi(playlistSession(fixture), fixture.client))
+            fun shown() = repository.state.value.let { state -> assertFalse(state.loading); assertNull(state.error); state.detail!!.tracks.map { it.id.value } }
+            fixture.reply(playlistDetail()); repository.open(PlaylistId(41))
+            repository.replaced(TrackId(5))
+            assertEquals("A playlist without it is not read again", 1, fixture.server.requestCount)
+            fixture.reply("{}", 503); repository.replaced(TrackId(9))
+            assertEquals(listOf(9L, 7L), shown())
+            fixture.reply(playlistDetail().replace("\"id\":9,", "\"id\":12,")); repository.replaced(TrackId(9))
+            assertEquals(listOf(12L, 7L), shown())
+        }
+    }
 }
 
 internal fun playlistDetail(id: Long = 41): String = """{"id":$id,"name":"Night route","description":"Night listening","coverUrl":"","isPublic":false,"trackCount":2,"durationMs":243000,"tracks":[{"id":9,"title":"海辺 — Étude","artist":"Fixture artist","album":"Fixture album","durationMs":123000},{"id":7,"title":"Second","artist":"Fixture artist","durationMs":120000}]}"""

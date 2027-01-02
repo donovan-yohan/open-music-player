@@ -28,11 +28,16 @@ internal data class SongAdd(val song: SongFacts, val phase: AddPhase = AddPhase.
     val usedBy: String? = null,
     /** What the server was last asked for. Null means its own match. */
     val sent: ImportSource? = null,
+    /** The copy this account had when it picked another upload. It stays, and plays, until the new one takes its place. */
+    val copy: TrackId? = null,
     /** Downloads that a newer choice took over. */
     val replaced: Set<ImportJobId> = emptySet(),
+    /** This song's downloads that had already ended, well or badly, when it was asked for again. */
+    val earlier: Set<ImportJobId> = emptySet(),
     /** The add still running while a newer choice waits for the server's answer. */
     internal val before: SongAdd? = null, internal val order: Long = 0) {
     val busy get() = phase == AddPhase.Sending || phase == AddPhase.Working
+    val replaces get() = copy != null
     /** This add, then any it is replacing. */
     internal val chain get() = generateSequence(this) { it.before }
     internal fun with(order: Long, change: (SongAdd) -> SongAdd): SongAdd? =
@@ -46,6 +51,8 @@ internal sealed interface AddOutcome {
     data object Failed : AddOutcome
     /** One upload is never two songs. [title] is the song this account saved it as. */
     data class AlreadySaved(val title: String) : AddOutcome
+    /** The upload picked is the one this account's copy came from. */
+    data object AlreadyYours : AddOutcome
     /** Already in hand, or the listener chose something newer. */
     data object Ignored : AddOutcome
     /** This server has no such request. */
@@ -60,21 +67,22 @@ internal class MusicAdds(private val api: SoundQApi, private val io: CoroutineSc
     private val follow: (AccountScope, ImportJobId) -> ImportStatus?,
     /** Stops watching a job a newer choice replaced. */
     private val drop: (ImportJobId) -> Unit,
-    private val saved: (AccountScope) -> Unit) {
+    /** The Library changed: the new copy, when the server described it, and the one whose place it took. */
+    private val saved: (AccountScope, Track?, TrackId?) -> Unit) {
     private val mutable = MutableStateFlow<Map<RecordingMbid, SongAdd>>(emptyMap())
     val state: StateFlow<Map<RecordingMbid, SongAdd>> = mutable
     private var owner: AccountScope? = null
     private var orders = 0L
     private val batches = mutableMapOf<String, Long>()
     private val matched = mutableMapOf<RecordingMbid, ImportSource>()
-    private val sending = mutableMapOf<RecordingMbid, Job>()
+    private val sending = mutableMapOf<RecordingMbid, Deferred<AddOutcome>>()
     private var checking = false
     /** Library news that arrived while a check was open. Any amount of it is one more look. */
     private var owed: AccountScope? = null
     /** The song and upload last sent to the player as a preview. The player itself says whether it still sounds. */
     val sounding = MutableStateFlow<Pair<RecordingMbid, ImportSource>?>(null)
-    /** Tracks that left the Library, here or on another device. No row may offer to play them. */
-    val gone get() = api.presence.gone
+    /** Tracks that left the Library or were replaced, here or on another device. Every row asks it for the copy to play. */
+    val changes get() = api.presence.changes
     init { api.presence.onGone = ::forget }
 
     @Synchronized fun retire() { api.presence.retire(); owner = null; mutable.value = emptyMap(); batches.clear(); matched.clear(); sending.clear(); owed = null; sounding.value = null }
@@ -117,39 +125,48 @@ internal class MusicAdds(private val api: SoundQApi, private val io: CoroutineSc
     }
 
     /**
-     * The tap is the account's, not the page's. A lost reply is never sent again; the listener may tap Add again. Another
-     * upload for a song that is still downloading takes over, after the first request has its answer.
+     * The tap is the account's, not the page's. A lost reply is never sent again; the listener may tap Add again. An
+     * upload the listener picks is always sent, whatever was saved or started before it, and after any earlier request has
+     * its answer. [copy] is what the account has of this song at the moment of the tap.
      */
-    @Synchronized fun add(scope: AccountScope, song: SongFacts, upload: Upload?): Deferred<AddOutcome> {
+    @Synchronized fun add(scope: AccountScope, song: SongFacts, upload: Upload?, copy: TrackId? = null): Deferred<AddOutcome> {
         val recording = song.recording
         if (!enter(scope)) return CompletableDeferred(AddOutcome.Ignored)
         val prior = mutable.value[recording]
-        if (prior?.phase == AddPhase.Saved || prior?.busy == true && (upload == null || upload.source.url == prior.sent?.url))
-            return CompletableDeferred(AddOutcome.Ignored)
+        val earlier = sending[recording]
+        if (upload == null && (prior?.phase == AddPhase.Saved || prior?.busy == true)) return CompletableDeferred(AddOutcome.Ignored)
+        // The very same request is still waiting for its answer.
+        if (upload != null && prior?.phase == AddPhase.Sending && prior.sent?.url == upload.source.url && earlier != null) return earlier
         val order = ++orders
         mutable.value += recording to SongAdd(song, AddPhase.Sending, pick = upload, sent = upload?.source,
-            replaced = prior?.replaced.orEmpty(), before = prior?.takeIf { it.busy }, order = order)
-        val earlier = sending[recording]
+            copy = copy ?: (prior?.track ?: prior?.copy)?.let(changes.value::copy),
+            lengthMs = prior?.lengthMs,
+            replaced = prior?.replaced.orEmpty(), earlier = prior?.earlier.orEmpty() + listOfNotNull(prior?.job?.takeIf { !prior.busy }), before = prior?.takeIf { it.busy || it.phase == AddPhase.Saved }, order = order)
         return io.async { earlier?.join(); send(scope, song, upload, order) }.also { sending[recording] = it }
     }
 
     private fun send(scope: AccountScope, song: SongFacts, upload: Upload?, order: Long): AddOutcome {
         val recording = song.recording
         val sent = AtomicBoolean()
-        fun waiting() = synchronized(this) { mutable.value[recording]?.chain?.firstOrNull { it.order == order }?.before?.job }
+        fun waiting() = synchronized(this) { mutable.value[recording]?.chain?.firstOrNull { it.order == order }?.before?.takeIf { it.phase != AddPhase.Saved }?.job }
         val outcome = try {
             val receipt = api.musicReads.add(scope, recording, upload?.source, song.edition, song.index,
                 dispatch = { newest(scope, recording, order) && sent.compareAndSet(false, true) }, valid = { owns(scope) })
             when (receipt) {
-                is AddReceipt.Owned -> finish(scope, recording, order, receipt.track)
+                is AddReceipt.Owned -> {
+                    // Going back to the copy you have takes back a newer pick.
+                    if (upload != null) waiting()?.let { old -> put(scope, recording, order) { it.copy(replaced = it.replaced + old) }; drop(old) }
+                    finish(scope, recording, order, receipt.track, picked = upload == null)
+                    if (upload != null) AddOutcome.AlreadyYours else AddOutcome.Accepted
+                }
                 is AddReceipt.Job -> {
                     val old = waiting()?.takeIf { it != receipt.id }
                     put(scope, recording, order) { it.copy(phase = AddPhase.Working, job = receipt.id, before = null, replaced = it.replaced + listOfNotNull(old)) }
                     old?.let(drop)
                     follow(scope, receipt.id)?.let { settle(scope, recording, order, receipt.id, it) }
+                    AddOutcome.Accepted
                 }
             }
-            AddOutcome.Accepted
         } catch (refused: MusicRefused) {
             // A source the listener chose cannot be "not found" by matching; it simply could not be added.
             val need = when (refused.reason.takeIf { upload == null }) {
@@ -176,14 +193,21 @@ internal class MusicAdds(private val api: SoundQApi, private val io: CoroutineSc
         return synchronized(this) { val now = mutable.value[recording]?.order; if (now != null && now > order) AddOutcome.Ignored else outcome }
     }
 
-    private fun finish(scope: AccountScope, recording: RecordingMbid, order: Long, track: TrackId) {
+    /** [picked] is false when the server only named the copy that was already there. */
+    private fun finish(scope: AccountScope, recording: RecordingMbid, order: Long, track: TrackId, picked: Boolean = true) {
         // The job's own answer and the import observer can both report the same finished download.
-        if (synchronized(this) { mutable.value[recording]?.chain?.firstOrNull { it.order == order }?.let { it.phase == AddPhase.Saved && it.track == track } } == true) return
+        val mine = synchronized(this) { mutable.value[recording]?.chain?.firstOrNull { it.order == order } }
+        if (mine?.phase == AddPhase.Saved && mine.track == track) return
         // The real audio may be longer or shorter than the song MusicBrainz lists.
-        val length = runCatching { api.music.accountCopy(scope, track) { owns(scope) }?.durationMs }.getOrNull()
+        val found = runCatching { api.music.accountCopy(scope, track) { owns(scope) } }.getOrNull()
         // The same upload can be saved again as the track that was removed earlier.
         if (owns(scope)) api.presence.saved(scope, api.presence.now(), listOf(track))
-        if (put(scope, recording, order) { it.copy(phase = AddPhase.Saved, track = track, lengthMs = length?.takeIf { ms -> ms > 0 }, before = null) }) saved(scope)
+        val old = mine?.copy
+        // Rows and the player must know where the song went before anything can say that the old copy is missing.
+        if (old != null && old != track && owns(scope)) api.presence.replaced(scope, old, track)
+        val done = put(scope, recording, order) { it.before?.takeIf { kept -> !picked && kept.phase == AddPhase.Saved && kept.track == track } ?: it.copy(phase = AddPhase.Saved, track = track, copy = old?.takeIf { old -> picked && old != track },
+            lengthMs = found?.durationMs?.takeIf { ms -> ms > 0 }, before = null) }
+        if (done && old != track) saved(scope, found, old)
     }
 
     /** Follows accepted jobs through the one import observer. Only a job with a track is in the Library. */
@@ -235,7 +259,8 @@ internal class MusicAdds(private val api: SoundQApi, private val io: CoroutineSc
     @Synchronized fun batch(progress: ImportBatchProgress): List<SongAdd>? {
         val mine = mutable.value.values.mapNotNull { add -> add.chain.firstOrNull { it.job != null } }
             .filter { batches.getOrPut(it.job!!.value) { progress.identity } == progress.identity }.sortedBy { it.order }
-        return mine.takeIf { it.isNotEmpty() && it.size == progress.active + progress.complete + progress.failed + progress.unknown }
+        val jobs = mine.sumOf { add -> 1 + (add.earlier - setOfNotNull(add.job)).count { batches[it.value] == progress.identity } }
+        return mine.takeIf { it.isNotEmpty() && jobs == progress.active + progress.complete + progress.failed + progress.unknown }
     }
     /** Songs with an import, newest first. Imports names them instead of their provider. */
     fun started(scope: AccountScope, all: Map<RecordingMbid, SongAdd>) =

@@ -60,6 +60,16 @@ class PlaylistDetailRepository(private val api: SoundQApi) {
         }
         return true
     }
+    /** The server put another copy in [track]'s place. The open playlist is read again, and stays as it is if that fails. */
+    internal fun replaced(track: TrackId) {
+        val (request, before) = synchronized(this) {
+            val shown = mutable.value.detail?.takeIf { detail -> !mutable.value.loading && detail.tracks.any { it.id == track } } ?: return
+            (selected ?: return) to shown
+        }
+        fun owns() = synchronized(this) { selected === request && version == request.version && mutable.value.detail === before && api.session.current(request.scope) }
+        val after = try { api.playlistDetail(request.scope, request.id, ::owns) } catch (_: Exception) { return }
+        synchronized(this) { if (owns()) publishManagement(before, after) }
+    }
     fun open(id: PlaylistId) { select(id)?.let(::load) }
     fun load(request: PlaylistDetailRequest) {
         fun owns() = synchronized(this) { selected === request && version == request.version && api.session.current(request.scope) }

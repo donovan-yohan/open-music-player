@@ -2959,7 +2959,9 @@ internal class NativeCallbackPlayer(
     private fun applyReplaceMediaItems(fromIndex: Int, toIndex: Int, mediaItems: List<MediaItem>, replay: NaturalCommands?): ListenableFuture<*> {
         if (preview != null) return done()
         val next = items.toMutableList().apply { subList(fromIndex, toIndex).clear(); addAll(fromIndex, mediaItems) }
-        return mutate(next, rebuilt(next, fromIndex), fromIndex, replay, index !in fromIndex until toIndex)
+        // One row for another keeps its turn, in a shuffled queue too.
+        val sameTurns = mediaItems.size == toIndex - fromIndex
+        return mutate(next, if (sameTurns) order else rebuilt(next, fromIndex), fromIndex, replay, index !in fromIndex until toIndex)
     }
 
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {

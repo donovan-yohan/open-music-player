@@ -65,7 +65,11 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
     @Volatile var used: Map<String, String> = emptyMap()
     /** Recording to Library track. A chosen upload counts, because it is this account's. */
     val saved = ConcurrentHashMap<String, Long>()
-    private class Job(val recording: String, val body: JSONObject)
+    private class Job(val recording: String, val body: JSONObject) { @Volatile var track: Long? = null }
+    /** The upload each saved song came from, which decides whether another pick replaces it. */
+    private val uploadOf = ConcurrentHashMap<String, String>()
+    /** Tracks a newer pick took the place of. Nothing plays them any more. */
+    val superseded: MutableSet<Long> = ConcurrentHashMap.newKeySet()
     private val jobs = ConcurrentHashMap<String, Job>()
     private val replaced = ConcurrentHashMap.newKeySet<String>()
     private val library = CopyOnWriteArrayList<JSONObject>()
@@ -100,7 +104,7 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
         val reads = Regex("/catalog/recordings/([0-9a-f-]{36})/(uploads|add)").matchEntire(path)
         val mine = path == "/me/discovery/picks" && picks || path == "/discover/music" || path.startsWith("/discover/releases/") || reads != null || path == "/discovery/preview" ||
             path == "/discovery/search" || path == "/source-selections" || path == "/queue/items" && request.method == "POST" || path == "/discovery/podcasts" || path.startsWith("/downloads/") && path.removePrefix("/downloads/").let { jobs.containsKey(it) || it == UPLOAD_JOB } || path == "/library" ||
-            request.method == "DELETE" && path.startsWith("/library/tracks/")
+            request.method == "DELETE" && path.startsWith("/library/tracks/") || path == "/playback/urls"
         if (!mine) return fallback.dispatch(request)
         val body = request.body?.takeIf { it.size > 0 }?.let { JSONObject(it.utf8()) }
         sent += Sent(request.method, path, query, body)
@@ -119,6 +123,7 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
             path == "/discovery/search" -> providers(query)
             path == "/source-selections" -> select(checkNotNull(body))
             path == "/queue/items" -> json("""{"queue":{"items":[]},"downloadJobId":"$UPLOAD_JOB","idempotent":false}""", 202)
+            path == "/playback/urls" -> if (checkNotNull(body).getJSONArray("trackIds").getLong(0) in superseded) refusal("TRACK_NOT_FOUND", 404) else fallback.dispatch(request)
             path == "/discovery/podcasts" -> json("""{"results":[],"partial":false}""")
             request.method == "DELETE" -> { removeTrack(path.substringAfterLast('/').toLong()); MockResponse.Builder().code(204).build() }
             path == "/library" -> if (!keeps) fallback.dispatch(request) else library(query)
@@ -195,7 +200,11 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
     }
 
     private fun add(recording: String, body: JSONObject): MockResponse {
-        saved[recording]?.let { return json(JSONObject().put("trackId", it).put("recordingMbid", recording)) }
+        saved[recording]?.takeIf { !body.has("url") || uploadOf[recording] == body.getString("url") }?.let {
+            // Taking the copy you have takes back a newer pick.
+            if (body.has("url")) jobs.filterValues { job -> job.recording == recording && job.track == null }.keys.forEach { id -> replaced += id }
+            return json(JSONObject().put("trackId", it).put("recordingMbid", recording))
+        }
         if (!body.has("url") && uploadsFail.size == 2) return refusal("SOURCES_UNAVAILABLE", 503)
         if (!body.has("url") && automatic == null) return refusal("NO_SOURCE_FOUND", 409)
         used[body.optString("url")]?.let { title ->
@@ -225,10 +234,15 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
         if (id in replaced) return json(JSONObject().put("job_id", id).put("status", "failed").put("progress", 40).put("track_id", JSONObject.NULL)
             .put("source_type", "youtube").put("created_at", "2026-12-29T12:00:00Z"))
         val done = finishImports && !failImports
-        if (done) saved.computeIfAbsent(job.recording) { 90L + saved.size }.also { track -> if (library.none { it.getLong("id") == track }) keep(job, track) }
+        if (done) synchronized(this) { if (job.track == null) {
+            val old = saved[job.recording]
+            val track = generateSequence(90L) { it + 1 }.first { next -> next != old && next !in superseded && library.none { it.getLong("id") == next } }
+            old?.let { superseded += it; library.removeAll { row -> row.getLong("id") == it } }
+            keep(job, track); saved[job.recording] = track; uploadOf[job.recording] = job.body.optString("url"); job.track = track
+        } }
         val status = if (failImports) "failed" else if (done) "complete" else "downloading"
         return json(JSONObject().put("job_id", id).put("status", status).put("progress", if (done) 100 else 40)
-            .put("track_id", if (done) saved.getValue(job.recording) else JSONObject.NULL).put("source_type", "youtube").put("created_at", "2026-12-29T12:00:00Z"))
+            .put("track_id", if (done) job.track else JSONObject.NULL).put("source_type", "youtube").put("created_at", "2026-12-29T12:00:00Z"))
     }
 
     /** Like the server: the song's own facts and its real audio length. The upload's words never reach the Library. */

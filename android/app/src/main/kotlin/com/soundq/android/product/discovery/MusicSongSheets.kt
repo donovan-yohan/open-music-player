@@ -73,10 +73,8 @@ import kotlinx.coroutines.withContext
         if (track != null) {
             MenuRow(DiscoverCopy.MENU_NEXT, SoundQIcon.AddQueue) { owned { model.controller.enqueue(it, next = true) } }
             MenuRow(DiscoverCopy.MENU_PLAYLIST, SoundQIcon.List) { owned { addToPlaylist(it, inLibrary) } }
-        } else {
-            MenuRow(DiscoverCopy.MENU_ADD, SoundQIcon.Plus) { actions.closeMenu(); actions.add(song, place) }
-            MenuRow(DiscoverCopy.MENU_CHOOSE, SoundQIcon.Search) { actions.closeMenu(); actions.choose(song, place) }
-        }
+        } else MenuRow(DiscoverCopy.MENU_ADD, SoundQIcon.Plus) { actions.closeMenu(); actions.add(song, place) }
+        MenuRow(DiscoverCopy.MENU_CHOOSE, SoundQIcon.Search) { actions.closeMenu(); actions.choose(song, place) }
         val album = song.album
         if (openAlbum != null && album != null) MenuRow(DiscoverCopy.MENU_ALBUM, SoundQIcon.Note) { actions.closeMenu(); openAlbum(album, song.facts) }
         if (openArtist != null) song.artists.firstOrNull()?.let { artist ->
