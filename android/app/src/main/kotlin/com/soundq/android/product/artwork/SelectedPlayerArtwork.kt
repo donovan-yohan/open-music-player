@@ -73,7 +73,8 @@ internal class SelectedPlayerArtwork(
         }
         return Lease(row,alive).also {if(it.current())leases.add(it)}
     }
-    internal inner class Lease internal constructor(private val row:LibraryArtwork.Row,
+    // Stable: see LibraryArtwork.Row.
+    @androidx.compose.runtime.Stable internal inner class Lease internal constructor(private val row:LibraryArtwork.Row,
         private val alive:java.util.concurrent.atomic.AtomicBoolean):AutoCloseable {
         val state:StateFlow<Bitmap?> = row.state
         fun current():Boolean {if(!alive.get()||!row.current()){close();return false};return true}

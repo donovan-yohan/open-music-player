@@ -65,7 +65,8 @@ internal class RadarArtworkPool(
             lease.startWork(lookahead=true)
         }
     }
-    internal inner class Lease internal constructor(private val key:Key?,private val valid:()->Boolean):AutoCloseable {
+    // Stable: see LibraryArtwork.Row.
+    @Stable internal inner class Lease internal constructor(private val key:Key?,private val valid:()->Boolean):AutoCloseable {
         private var alive=true
         private var started=false
         private var work:Work?=null

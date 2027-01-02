@@ -122,7 +122,8 @@ internal class LibraryArtwork(
         draining=true
         try {rows.toList().filter {!it.visible&&it.requested}.forEach {it.start()}} finally {draining=false}
     }
-    internal inner class Row(private val scope:AccountScope?,private val track:Track?,private val eligible:()->Boolean,
+    // Stable: Compose gives an inner class no stability field, but a partial rebuild reads one and crashes.
+    @androidx.compose.runtime.Stable internal inner class Row(private val scope:AccountScope?,private val track:Track?,private val eligible:()->Boolean,
         internal val maxSide:Int,private val decoder:(ByteArray)->Bitmap?,internal var visible:Boolean):AutoCloseable {
         private val mutable=MutableStateFlow<Bitmap?>(null)
         val state:StateFlow<Bitmap?> = mutable
