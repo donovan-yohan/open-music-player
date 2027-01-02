@@ -6,8 +6,10 @@ import '../settings/listening_imports_screen.dart';
 import '../../core/discovery/takeout.dart';
 import 'catalog_rows.dart';
 import 'discover_adds.dart';
+import 'discover_copy.dart';
 import 'discover_rows.dart';
 import 'discover_song.dart';
+import 'discover_widgets.dart';
 
 /// A blank Discover visit owns both shelves, even when an absent catalog
 /// moves the visit into the standalone search layout.
@@ -17,11 +19,16 @@ class PersonalPicksSection extends StatefulWidget {
       required this.api,
       required this.current,
       required this.findSources,
-      this.openOriginal});
+      this.openOriginal,
+      this.alone = false});
   final CatalogApi api;
   final bool Function() current;
   final ValueChanged<CatalogEntry> findSources;
   final OpenOriginal? openOriginal;
+
+  /// Nothing else is on the page, so an account without picks is told how they
+  /// come about.
+  final bool alone;
 
   @override
   State<PersonalPicksSection> createState() => _PersonalPicksSectionState();
@@ -45,6 +52,7 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
     super.initState();
     widget.api.changes.addListener(_applyChange);
     widget.api.musicRoute.addListener(_learned);
+    widget.api.savedCopies.addListener(_firstSong);
     _load();
   }
 
@@ -52,7 +60,13 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
   void dispose() {
     widget.api.changes.removeListener(_applyChange);
     widget.api.musicRoute.removeListener(_learned);
+    widget.api.savedCopies.removeListener(_firstSong);
     super.dispose();
+  }
+
+  /// Picks need a song to go by. What stands there stays until they arrive.
+  void _firstSong() {
+    if (_picks?.status == PickStatus.noProfile) _load(quietly: true);
   }
 
   void _learned() {
@@ -115,14 +129,14 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
     }
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool quietly = false}) async {
     if (!_active || _loading) return;
     // Whoever asks for another list is done with this one, so a late answer
     // about one of its songs waits on the row.
     DiscoverAdds.of(widget.api).attend();
     setState(() {
       _loading = true;
-      _picks = null;
+      if (!quietly) _picks = null;
       _expanded.clear();
     });
     try {
@@ -154,15 +168,24 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
   Widget build(BuildContext context) {
     super.build(context);
     if (!_active || _unsupported) return const SizedBox.shrink();
-    if (_loading) {
+    final picks = _picks;
+    if (_loading && picks == null) {
       return const CatalogNotice('Checking recommendations…');
     }
-    final picks = _picks;
     if (picks == null) {
       return CatalogNotice('Could not load recommendations', retry: _load);
     }
     final setup = picks.status == PickStatus.noProfile;
-    if (!supportsTakeout && setup) return const SizedBox.shrink();
+    if (!supportsTakeout && setup) {
+      return widget.alone
+          ? Padding(
+              padding: const EdgeInsets.all(16),
+              child: Text(DiscoverCopy.noPicksYet,
+                  style: DiscoverText.of(context)
+                      .body
+                      .copyWith(color: DiscoverColors.of(context).muted)))
+          : const SizedBox.shrink();
+    }
     final message = switch (picks.status) {
       PickStatus.noProfile =>
         'Tune recommendations with YouTube Music or Spotify.',

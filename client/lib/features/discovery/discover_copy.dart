@@ -74,6 +74,7 @@ abstract final class DiscoverCopy {
   static String addedSpoken(String song) => 'In Library: $song';
   static String moreFor(String song, [String? artist, String? version]) =>
       'More for ${_list([song, artist, version])}';
+  static const noPicksYet = 'Save a song and picks for you show up here.';
   static const needsSource = 'Needs a source';
   static String needsSourceSpoken(String song) => '$needsSource: $song';
   static const couldNotAdd = 'Couldn’t add';

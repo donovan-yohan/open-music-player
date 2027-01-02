@@ -1384,6 +1384,7 @@ class _SearchScreenState extends State<SearchScreen> {
         api: catalog,
         current: current,
         openOriginal: widget.externalUrlLauncher,
+        alone: _noCatalog,
         findSources: (song) {
           if (!current()) return;
           final text =
