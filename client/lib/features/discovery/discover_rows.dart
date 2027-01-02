@@ -21,42 +21,10 @@ class MusicRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => switch (row.kind) {
-        CatalogKind.song => _song(context),
+        CatalogKind.song => SongRow(DiscoverSong.row(row), ofArtist: ofArtist),
         CatalogKind.album => _release(context),
         CatalogKind.artist => _artist(context),
       };
-
-  Widget _song(BuildContext context) => SongControls(
-      song: DiscoverSong.row(row),
-      builder: (context, control) {
-        final song = DiscoverSong.row(row);
-        final length = song.durationMs == null
-            ? null
-            : DiscoverCopy.length(song.durationMs!);
-        return DiscoverRow(
-            cover: DiscoverCover(song.covers),
-            title: song.title,
-            label: DiscoverCopy.spoken([
-              song.title,
-              song.artist,
-              song.album,
-              DiscoverCopy.spokenLength(song.durationMs),
-              song.version
-            ]),
-            lines: [
-              DiscoverCopy.dots([if (!ofArtist) song.artist, song.album])
-            ],
-            wideLines: [(ofArtist ? song.album : song.artist) ?? ''],
-            column: ofArtist ? null : song.album ?? '',
-            length: length ?? (discoverWide(context) ? '' : null),
-            note: song.version,
-            status: control.status,
-            trackId: control.trackId?.toString() ??
-                (song.catalogCopy ? song.entry!.mediaId : null),
-            focusNode: control.focusNode,
-            actions: control.actions,
-            onTap: control.onTap);
-      });
 
   static const _opens = [
     SizedBox.square(
@@ -107,6 +75,47 @@ class MusicRow extends StatelessWidget {
             context, entry.catalog.client, entry.mbid,
             header: ArtistHeader(name: entry.title, about: entry.version))));
   }
+}
+
+/// One recording, wherever it is listed: its cover, its words, then Add and
+/// More.
+class SongRow extends StatelessWidget {
+  const SongRow(this.song, {super.key, this.ofArtist = false});
+  final DiscoverSong song;
+  final bool ofArtist;
+
+  @override
+  Widget build(BuildContext context) => SongControls(
+      song: song,
+      builder: (context, control) {
+        final length = song.durationMs == null
+            ? null
+            : DiscoverCopy.length(song.durationMs!);
+        return DiscoverRow(
+            cover: DiscoverCover(song.covers),
+            title: song.title,
+            label: DiscoverCopy.spoken([
+              song.title,
+              song.artist,
+              song.album,
+              DiscoverCopy.spokenLength(song.durationMs),
+              song.version,
+              control.status
+            ]),
+            lines: [
+              DiscoverCopy.dots([if (!ofArtist) song.artist, song.album])
+            ],
+            wideLines: [(ofArtist ? song.album : song.artist) ?? ''],
+            column: ofArtist ? null : song.album ?? '',
+            length: length ?? (discoverWide(context) ? '' : null),
+            note: song.version,
+            status: control.status,
+            trackId: control.trackId?.toString() ??
+                (song.catalogCopy ? song.entry!.mediaId : null),
+            focusNode: control.focusNode,
+            actions: control.actions,
+            onTap: control.onTap);
+      });
 }
 
 /// The failure a reader can act on: their own connection, or the search.

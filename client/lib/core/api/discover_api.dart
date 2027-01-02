@@ -264,6 +264,22 @@ extension DiscoverMusicApi on CatalogApi {
     }
   }
 
+  /// Whether to offer what only the music routes can do. Any earlier answer
+  /// settles it. Otherwise the route is asked with no words, which a server
+  /// that has it refuses before looking anything up. No answer is an outage,
+  /// and an outage never opens the older path.
+  Future<bool> hasMusicRoute() async {
+    if (_musicRoute.value == null) {
+      try {
+        await _json('/discover/music',
+            accepts: const {200}, budget: const Duration(seconds: 5));
+      } catch (_) {
+        // The answer, if there was one, is in [musicRoute].
+      }
+    }
+    return _musicRoute.value != false;
+  }
+
   Future<MusicPage> music(
       {String query = '',
       CatalogKind? kind,

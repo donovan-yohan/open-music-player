@@ -1392,7 +1392,9 @@ class _SearchScreenState extends State<SearchScreen> {
           _runSearch(query: text, uploads: true);
         });
     if (_noCatalog) {
-      return ListView(padding: EdgeInsets.zero, children: [personal]);
+      // Room for the strip that reports an Add.
+      return ListView(
+          padding: const EdgeInsets.only(bottom: 56), children: [personal]);
     }
     return CatalogBrowser(
         key: ObjectKey(catalog),

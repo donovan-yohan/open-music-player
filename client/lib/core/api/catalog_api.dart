@@ -64,6 +64,11 @@ final class CatalogApi {
   final changes = ValueNotifier<CatalogChange?>(null);
   ({Object owner, Future<PersonalPicks> result})? _picksRead;
   ({String revision, Future<void> settled})? _artistMatch;
+  final _musicRoute = ValueNotifier<bool?>(null);
+
+  /// Whether this server has the music routes, as far as its own answers have
+  /// said. A proxy's 404 or an outage says nothing either way.
+  ValueListenable<bool?> get musicRoute => _musicRoute;
   final _podcastsConfigured = ValueNotifier(false);
   ValueListenable<bool> get podcastsConfigured => _podcastsConfigured;
   final _writing = <String>{};
@@ -191,8 +196,15 @@ final class CatalogApi {
         return chunk;
       });
       if (accepts != null && !accepts.contains(response.statusCode)) {
-        throw await _refusal(response);
+        final refusal = await _refusal(response);
+        if (refusal.problem == DiscoverProblem.routeMissing) {
+          _musicRoute.value = false;
+        } else if (path.startsWith('/discover/') && refusal.errorCode != null) {
+          _musicRoute.value = true;
+        }
+        throw refusal;
       }
+      if (path.startsWith('/discover/')) _musicRoute.value = true;
       if (response.statusCode == 404) {
         final absent = await _indexAbsent(response);
         _check(active());
