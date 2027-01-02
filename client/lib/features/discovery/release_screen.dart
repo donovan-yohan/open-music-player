@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/material.dart';
+import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/api/api_client.dart';
@@ -51,15 +52,52 @@ class _ReleaseScreenState extends State<ReleaseScreen> {
   @override
   void initState() {
     super.initState();
+    _adds.addListener(_measure);
+    _enter();
+  }
+
+  void _enter() {
+    _group = _wanted = _older = _page = null;
     switch (widget.release) {
       case ReleaseByGroup(:final id):
         _group = id;
       case ReleaseByEdition(:final id):
         _wanted = id;
     }
-    _adds.addListener(_measure);
     unawaited(_load());
   }
+
+  /// The router keeps one page for whichever release its address names.
+  @override
+  void didUpdateWidget(ReleaseScreen old) {
+    super.didUpdateWidget(old);
+    final same = switch ((old.release, widget.release)) {
+      (ReleaseByGroup(id: final was), ReleaseByGroup(:final id)) =>
+        id == was || id == _group,
+      (ReleaseByEdition(id: final was), ReleaseByEdition(:final id)) =>
+        id == was,
+      _ => false,
+    };
+    if (!same) _enter();
+  }
+
+  GoRouter? _router;
+
+  /// A merged release is the one it became, in its address too. That waits
+  /// for as long as another page is on top.
+  void _rename() {
+    _router?.routerDelegate.removeListener(_renameSoon);
+    _router = null;
+    final group = _page?.group;
+    if (!mounted || group == null) return;
+    if (widget.release case ReleaseByGroup(:final id) when id != group) {
+      if (renameRelease(context, id, group, widget.header)) return;
+      _router = GoRouter.of(context)..routerDelegate.addListener(_renameSoon);
+    }
+  }
+
+  void _renameSoon() =>
+      WidgetsBinding.instance.addPostFrameCallback((_) => _rename());
 
   DiscoverAdds get _adds => DiscoverAdds.of(_api);
 
@@ -86,6 +124,7 @@ class _ReleaseScreenState extends State<ReleaseScreen> {
 
   @override
   void dispose() {
+    _router?.routerDelegate.removeListener(_renameSoon);
     _adds.removeListener(_measure);
     _request?.cancel();
     super.dispose();
@@ -100,8 +139,10 @@ class _ReleaseScreenState extends State<ReleaseScreen> {
       _group = group;
       final page = await _ask((request) => _api.release(group,
           edition: _wanted, current: request.current, cancel: request.cancel));
+      _group = page.group;
       setState(() => _page = page);
       _measure(again: true);
+      _rename();
     } on _Superseded {
       return;
     } catch (error) {

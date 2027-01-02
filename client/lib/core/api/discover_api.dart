@@ -408,10 +408,9 @@ extension DiscoverMusicApi on CatalogApi {
             json['editionsTruncated'] == true,
             List.unmodifiable((json['tracks'] as List)
                 .map((track) => ReleaseTrack._parse(track))));
-        if (page.group != group ||
-            (edition != null && page.edition.id != edition)) {
-          _invalid();
-        }
+        // A release that was merged into another answers as that one. An edition
+        // is never anything but itself.
+        if (edition != null && page.edition.id != edition) _invalid();
         return page;
       });
 

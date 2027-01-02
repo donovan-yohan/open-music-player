@@ -109,6 +109,24 @@ Future<void> openRelease(
         header.toMap(),
         () => ReleaseScreen(client: client, release: release, header: header));
 
+/// Gives the page of release [from] the address of the one it was merged into,
+/// in the same step of the history. Does nothing, and says so, while another
+/// page is on top.
+bool renameRelease(BuildContext context, ReleaseGroupId from, ReleaseGroupId to,
+    ReleaseHeader header) {
+  final router = GoRouter.maybeOf(context);
+  if (router == null) return true;
+  final top = router.routerDelegate.currentConfiguration.last.matchedLocation;
+  if (top != '$_releases/${from.value}') return false;
+  final address = '$_releases/${to.value}';
+  Router.neglect(
+      context,
+      () => router.canPop()
+          ? router.replace(address, extra: header.toMap())
+          : router.go(address, extra: header.toMap()));
+  return true;
+}
+
 /// Leaves a page. Opened from its own address it has nothing under it.
 void leaveDiscoverPage(BuildContext context) {
   final router = GoRouter.maybeOf(context);
