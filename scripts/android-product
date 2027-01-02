@@ -69,7 +69,7 @@ def test_tasks(only):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("apk", "build", "test", "lint", "check", "preflight"))
+    parser.add_argument("action", choices=("apk", "build", "release", "test", "lint", "check", "preflight"))
     parser.add_argument("--only", action="append", metavar="CLASS[.METHOD]",
                         help="with test: run just this class or method; repeatable")
     args, extra = parser.parse_known_args()
@@ -150,6 +150,9 @@ def main():
     if args.action == "apk":
         # The app alone, for looking at a change. The test APK is a second full compile.
         tasks.append(":app:assembleDebug")
+    if args.action == "release":
+        # Unsigned. The private phone path signs outside Gradle, after assembly.
+        tasks.append(":app:assembleRelease")
     if args.action in ("lint", "check"):
         tasks += [":app:lintDebug", ":designsystem:lintDebug"]
     run(["./gradlew", *tasks, *gradle_options(extra)], env)

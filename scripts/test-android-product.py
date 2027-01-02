@@ -96,6 +96,19 @@ class ProductTemporaryDirectoryTest(unittest.TestCase):
         self.assertTrue(any('scripts/test-native-mix.py' in call for call, _ in calls))
         self.assertFalse(any('install' in arg.lower() for call, _ in calls for arg in call))
 
+    def test_release_assembles_only_the_non_debug_application(self):
+        from unittest.mock import patch
+        calls = []
+        env = dict(TMPDIR=str(self.root), JAVA_HOME=str(self.root), ANDROID_HOME=str(self.root),
+                   GRADLE_USER_HOME=str(self.root), OMP_API_BASE_URL='https://fixture.invalid/api/v1',
+                   OMP_SOURCE_REF='synthetic-release', OMP_BUILD_ID='synthetic-release')
+        with patch.dict(os.environ, env, clear=True), \
+                patch.dict(MODULE['main'].__globals__, run=lambda args, _: calls.append(args)), \
+                patch('sys.argv', [str(HARNESS), 'release']), patch('subprocess.run'):
+            MODULE['main']()
+        self.assertEqual([':app:assembleRelease'], [t for t in calls[-1] if t.startswith(':')])
+        self.assertFalse(any('install' in arg.lower() for call in calls for arg in call))
+
     def test_design_failure_stops_before_host_or_gradle(self):
         from unittest.mock import patch
         env = dict(os.environ, TMPDIR=str(self.root), JAVA_HOME=str(self.root),

@@ -12,7 +12,7 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Android 11+ hides this provider otherwise, and a car would never be detected. -->
     <queries><provider android:authorities="androidx.car.app.connection" /></queries>
-    <application android:name=".SoundQApplication" android:usesCleartextTraffic="false" android:label="SoundQ Preview" android:theme="@style/Theme.SoundQ" android:allowBackup="false" android:fullBackupContent="false" android:dataExtractionRules="@xml/data_extraction_rules" android:icon="@drawable/soundq_logo" android:supportsRtl="true">
+    <application android:name=".SoundQApplication" android:usesCleartextTraffic="false" android:label="${appLabel}" android:theme="@style/Theme.SoundQ" android:allowBackup="false" android:fullBackupContent="false" android:dataExtractionRules="@xml/data_extraction_rules" android:icon="@drawable/soundq_logo" android:supportsRtl="true">
         <activity android:name=".MainActivity" android:configChanges="uiMode" android:exported="true" android:launchMode="singleTop" android:windowSoftInputMode="adjustResize">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
             <intent-filter><action android:name="android.intent.action.SEND" /><category android:name="android.intent.category.DEFAULT" /><data android:mimeType="text/plain" /></intent-filter>

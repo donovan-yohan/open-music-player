@@ -16,7 +16,8 @@ loader.exec_module(cycle)
 
 class Planner(unittest.TestCase):
     def test_each_affected_component_keeps_its_device_gate(self):
-        for components in [{'client'}, {'native'}, {'native', 'client'}, {'native', 'client', 'backend'}]:
+        for components in [{'client'}, {'native'}, {'native', 'client'}, {'native', 'client', 'backend'},
+                           {'android-product'}, {'android-product', 'client', 'native'}]:
             for include in [False, True]:
                 for required in [False, True]:
                     with self.subTest(components=components, include=include, required=required):
@@ -24,10 +25,10 @@ class Planner(unittest.TestCase):
                                                        include_device=include, requires_android_dogfood=required)
                         automatic = {g.command for g in auto}
                         held = {g.command for g in manual}
-                        dogfood = ('scripts/dogfood-android', 'all')
-                        flutter = 'client' in components
-                        self.assertEqual(dogfood in automatic, flutter and include)
-                        self.assertEqual(dogfood in held, flutter and required and not include)
+                        self.assertFalse(any(cmd[0] == 'scripts/dogfood-android' for cmd in automatic))
+                        self.assertEqual(('scripts/dogfood-android', 'install') in held,
+                                         'android-product' in components)
+                        self.assertEqual(('scripts/build', 'client-web') in held, required and 'client' in components)
                         self.assertEqual(('scripts/test', 'native') in automatic, 'native' in components)
                         if 'native' in components:
                             native = [g for g in manual if g.command == ('python3', 'scripts/native-client', 'all')]

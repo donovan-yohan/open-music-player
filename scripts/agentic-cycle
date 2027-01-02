@@ -283,7 +283,7 @@ def plan_gates(
         ])
         if include_build:
             gates.append(Gate("Android Compose APKs", ("scripts/build", "android-product"), "Product and instrumentation assembly, never installation"))
-        manual.append(Gate("Android Compose runtime", ("scripts/dogfood-android", "all"), "Separately authorized exact native target/artifact and compatible signer required; --include-device alone never grants installation. See android/README.md"))
+        manual.append(Gate("Android Compose runtime", ("scripts/dogfood-android", "install"), "Separately authorized exact native target/artifact and compatible signer required; --include-device alone never grants installation. See android/README.md"))
 
     if "native" in components:
         gates.append(Gate("native core tests", ("scripts/test", "native"), "Rust ABI/lifecycle regression suite"))
@@ -499,7 +499,7 @@ def self_test() -> int:
                 components, include_build=False, include_smoke=False,
                 include_device=include_device, requires_android_dogfood=True,
             )
-            dogfood = ("scripts/dogfood-android", "all")
+            dogfood = ("scripts/dogfood-android", "install")
             if dogfood in {g.command for g in gates}:
                 failures.append(f"{components}: native install must remain separately authorized")
             if (dogfood in {g.command for g in manual}) != ("android-product" in components):
