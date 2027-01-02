@@ -113,6 +113,11 @@ func ExportTracklists(ctx context.Context, db *sql.DB, dst io.Writer) (Stats, er
 		return Stats{}, err
 	}
 	defer tx.Rollback()
+	// Every read below is a small list of IDs. PostgreSQL expects many more rows
+	// than there are and would rather scan all recordings for each page.
+	if _, err := tx.ExecContext(ctx, `SET LOCAL enable_seqscan=off; SET LOCAL enable_hashjoin=off; SET LOCAL enable_mergejoin=off`); err != nil {
+		return Stats{}, fmt.Errorf("plan keyed reads: %w", err)
+	}
 	out, err := newStream(dst, h, maxTracklistLine)
 	if err != nil {
 		return Stats{}, err
