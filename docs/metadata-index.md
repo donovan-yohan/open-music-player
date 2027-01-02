@@ -36,7 +36,24 @@ key. An exact artist is followed by their own songs and albums. Otherwise
 popular releases come before one-off copies with the same name. "Popular"
 means how often MusicBrainz says a recording was issued, not how often people
 play it. `match` is `strong` when the first result fits the words typed,
-`weak` for scattered words or a corrected typo, and `none` for no results.
+`weak` for scattered words, a corrected typo or a guess, and `none` for no
+results.
+
+If nothing fits all the words, the search looks for an artist and one of their
+titles, in either order:
+
+- **Another name.** Any name MusicBrainz lists for the artist works with a
+  title, such as 아이유 밤편지 for a song credited to IU.
+- **One wrong letter.** In a name's word of four or more Latin letters, one
+  letter can be missing, extra, different or swapped with the next. The name
+  can be typed alone or with a complete title. The artist must be well known,
+  and their work issued at least twice as often as that of anyone else the
+  name could mean. Otherwise nothing is guessed. A guess comes after every row
+  that has the words typed, and is always `weak`.
+
+A title that has all the words comes before a title that needs part of an
+artist's name to have them, so "plastic love" isn't a song called Love by the
+Plastic Ono Band.
 
 With `artistMbid`, the same route lists or searches one artist's songs or
 albums by their MusicBrainz ID. An artist of the same name is never mixed in.

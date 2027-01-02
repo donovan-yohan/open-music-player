@@ -98,12 +98,17 @@ func (q Phrase) NearTitles() []string {
 type Hit struct {
 	Record Record
 	Entry  Entry
+	// Credit is the artist's other name, if the listener typed that one:
+	// "아이유" finds songs that are credited only to IU.
+	Credit string
+	Guess  bool // found by a name like the one typed, so never a strong match
 }
 
 type relevance struct {
 	group                                                            int // within the work of an exact artist; see Rank
 	field, edition, established, artist, owned, weight, song, length int
 	id                                                               string
+	titled, part                                                     bool // all the words are in the title, or in it and only part of the credit
 }
 
 // A typed prefix may straddle the credit and title in either order. Match
@@ -149,6 +154,16 @@ func titleCredit(title, artist, q string) int {
 		}
 	}
 	return best
+}
+
+// inPart reports whether the words beside the title are only some of the credit.
+func inPart(title, artist, q string) bool {
+	for _, credit := range []string{artist, strings.TrimPrefix(artist, "the ")} {
+		if q == title+" "+credit || q == credit+" "+title {
+			return false
+		}
+	}
+	return title != q
 }
 
 // Incidental words such as 'the' in a credit must not select a live take
@@ -199,18 +214,19 @@ func foldTitle(s string) string {
 
 func (h Hit) rank(q string) relevance {
 	title := foldTitle(h.Entry.Title)
-	artist := textfold.Words(h.Entry.Artist)
+	artist := textfold.Words(cmp.Or(h.Credit, h.Entry.Artist))
 	if h.Entry.Kind == Artist && !strings.HasPrefix(q, "the ") {
 		title = strings.TrimPrefix(title, "the ") // “beatles”
 	}
 	if initials := strings.ReplaceAll(title, " ", ""); len(title) > 1 && len(title) == 2*len(initials)-1 && initials == q {
 		title = q // “Y.M.C.A.”
 	}
-	r := relevance{weight: h.Record.Weight, length: utf8.RuneCountInString(title), id: h.Entry.MBID}
+	r := relevance{weight: h.Record.Weight, length: utf8.RuneCountInString(title), titled: title == q, id: h.Entry.MBID}
 	if h.Entry.TrackID != 0 {
 		r.owned = 1
 	}
 	r.field = titleCredit(title, artist, q)
+	r.part = r.field == 8 && inPart(title, artist, q)
 	if r.field == 0 {
 		switch {
 		case title == "the "+q:
@@ -238,14 +254,16 @@ func (h Hit) rank(q string) relevance {
 			// Nobody types 紅蓮華 on a Latin keyboard, so reach decides
 			// between it and a cover spelled “Gurenge”. In one script an
 			// alias is often just a variant: “Angel” isn't “Angels”.
-			r.field = 8
+			r.field, r.part, r.titled = 8, false, true
 		} else if alias == q {
 			r.field = max(r.field, 7)
 		} else if strings.HasPrefix(alias, q) {
 			r.field = max(r.field, 4)
 		} else {
 			// Localized names and shorter official titles can be credited too.
-			r.field = max(r.field, titleCredit(alias, artist, q))
+			if field := titleCredit(alias, artist, q); field > r.field {
+				r.field, r.part = field, field == 8 && inPart(alias, artist, q)
+			}
 		}
 	}
 	// Artist weights count distinct credits, whereas songs count editions.
@@ -257,7 +275,7 @@ func (h Hit) rank(q string) relevance {
 		} else {
 			// A one-off of that exact name doesn't beat a well-known work
 			// whose translated or romanized title it is.
-			r.field = 7
+			r.field, r.part = 7, false
 		}
 	}
 	switch h.Entry.Kind {
@@ -283,6 +301,10 @@ func (h Hit) Answers(key string) bool { return h.rank(key).established == 1 }
 
 // Starts reports whether the title or the title and credit begin that way.
 func (h Hit) Starts(key string) bool { return h.rank(key).field >= 5 }
+
+// Fits reports whether the words begin, or appear together in, the title, or
+// name the title and the credit, or the artist.
+func (h Hit) Fits(key string) bool { return !h.Guess && h.rank(key).field >= 2 }
 
 func (h Hit) id() [2]string { return [2]string{h.Entry.Kind, h.Entry.MBID} }
 
@@ -319,6 +341,19 @@ func Rank(hits []Hit, key string) {
 				scores[h.id()] = r
 				break
 			}
+		}
+	}
+	// People type a surname, or only the first of several artists, so any words
+	// of a credit will do. But if a known title has all the words, that's what
+	// they mean: “plastic love” isn't “Love” by John Lennon / Plastic Ono Band.
+	titled := false
+	for _, r := range scores {
+		titled = titled || r.titled && r.established == 1 && r.artist == 0
+	}
+	for id, r := range scores {
+		if titled && r.part {
+			r.artist = -1
+			scores[id] = r
 		}
 	}
 	order := func(x, y Hit) int {
@@ -417,6 +452,7 @@ const (
 // first row. Strong means the typed words begin, or appear together in, its
 // title, or name the title and the credit, or its artist. Words scattered
 // over the title, credit and version note, and corrected typos, are weak.
+// Guesses come after everything that was found by the words themselves.
 func Leading(ranked []Hit, kind, key string) ([]Hit, string) {
 	if key == "" && len(ranked) > 0 {
 		return ranked, Strong // a list by identity, not a guess from words
@@ -436,7 +472,7 @@ func Leading(ranked []Hit, kind, key string) ([]Hit, string) {
 	var rows, repeats []Hit
 	seen := make(map[string]bool)
 	for i, h := range ranked {
-		if i == own+1 {
+		if i == own+1 || i > 0 && h.Guess && !ranked[i-1].Guess {
 			rows, repeats = append(rows, repeats...), nil
 		}
 		if kind != "" && kind != "all" && h.Entry.Kind != kind {
@@ -456,13 +492,10 @@ func Leading(ranked []Hit, kind, key string) ([]Hit, string) {
 		return nil, None
 	}
 	rows = append(rows, repeats...)
-	field := rows[0].rank(key).field
 	// "아이유" can find IU, whose songs are credited only as IU.
-	if leader := ranked[0]; leader.Entry.Kind == Artist && rows[0].by(leader) {
-		field = max(field, leader.rank(key).field)
+	leader := ranked[0]
+	if rows[0].Fits(key) || leader.Entry.Kind == Artist && rows[0].by(leader) && leader.Fits(key) {
+		return rows, Strong
 	}
-	if field < 2 {
-		return rows, Weak
-	}
-	return rows, Strong
+	return rows, Weak
 }

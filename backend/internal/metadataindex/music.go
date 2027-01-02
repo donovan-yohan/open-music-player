@@ -89,6 +89,7 @@ func typed(key string, texts ...string) bool {
 }
 
 func (s *Selections) music(ctx context.Context, kind, key string) ([]catalog.Hit, error) {
+	asked := key
 	// Every search reads all kinds, then shows the one asked for: "aespa" in
 	// Songs means the songs by aespa, not songs that happen to be called that.
 	kinds := []string{catalog.Artist, catalog.Album, catalog.Song}
@@ -156,6 +157,8 @@ func (s *Selections) music(ctx context.Context, kind, key string) ([]catalog.Hit
 		}
 	}
 
+	real := len(hits) // what follows are corrections
+
 	// One slipped key. Rank by the corrected name, so "radiohaed" lists
 	// Radiohead's music, but let the caller grade what was really typed.
 	if (len(hits) == 0 || !hits[0].Starts(key)) && len([]rune(key)) <= 48 {
@@ -194,7 +197,7 @@ func (s *Selections) music(ctx context.Context, kind, key string) ([]catalog.Hit
 
 	// The words may have found an artist by another name, or too few of their
 	// songs. Their own work is a short read by identity.
-	if _, match := catalog.Leading(hits, "", key); match == catalog.Strong && hits[0].Entry.Kind == catalog.Artist && len(kinds) > 1 {
+	if len(hits) > 0 && hits[0].Entry.Kind == catalog.Artist && hits[0].Fits(key) && len(kinds) > 1 {
 		lanes = lanes[:0]
 		for _, k := range kinds[1:] {
 			lanes = append(lanes, lane{`"` + artistToken(prefix(k), hits[0].Entry.MBID) + `"`, shortlist})
@@ -204,25 +207,67 @@ func (s *Selections) music(ctx context.Context, kind, key string) ([]catalog.Hit
 		}
 		catalog.Rank(hits, key)
 	}
-	return hits, nil
+
+	if len(hits) > 0 && hits[0].Fits(asked) {
+		return hits, nil
+	}
+	// A correction that led to a known artist stands. A guess has to be better
+	// known than any other correction, and never comes before a real match.
+	than := 0
+	if real == 0 {
+		for _, h := range hits {
+			than = max(than, h.Record.Weight)
+		}
+	}
+	if than >= known && hits[0].Entry.Kind == catalog.Artist {
+		return hits, nil
+	}
+	if len(kinds) > 1 {
+		found, err := s.byName(ctx, asked)
+		if err != nil {
+			return nil, err
+		}
+		if len(found) > 0 {
+			hits = join(found, hits)
+			catalog.Rank(hits, asked)
+			return hits, nil
+		}
+	}
+	if real > 0 && key != asked {
+		return hits, nil
+	}
+	guessed, err := s.guess(ctx, asked, len(kinds) > 1, than)
+	if err != nil {
+		return nil, err
+	}
+	if real > 0 {
+		return join(hits, guessed), nil
+	}
+	return join(guessed, hits), nil
+}
+
+// join puts the rows that only the second list has after the first.
+func join(hits, more []catalog.Hit) []catalog.Hit {
+	for _, h := range more {
+		if !slices.ContainsFunc(hits, func(old catalog.Hit) bool {
+			return old.Record.Kind == h.Record.Kind && old.Record.MBID == h.Record.MBID
+		}) {
+			hits = append(hits, h)
+		}
+	}
+	return hits
 }
 
 // artistTitles searches one artist's titles. Only the credited ID puts a row
-// in scope, and a word in the credit is not a word in the title.
+// in scope.
 func (s *Selections) artistTitles(ctx context.Context, kind, artist, key string) ([]catalog.Hit, error) {
-	p := prefix(kind)
-	scope := `"` + artistToken(p, artist) + `"`
-	lanes := []lane{{scope, maxResults}, {scope + ` AND "` + titleToken(p, key) + `"`, 64}}
+	p, all := prefix(kind), scope(kind, artist)
+	lanes := []lane{{all, maxResults}, {all + ` AND "` + titleToken(p, key) + `"`, 64}}
 	if q := match(p, key, false); q != "" {
-		lanes = append(lanes, lane{scope + " AND (" + q + ")", maxResults})
+		lanes = append(lanes, lane{all + " AND (" + q + ")", maxResults})
 	}
 	hits, err := s.index.lanes(ctx, s.ids, lanes...)
-	hits = slices.DeleteFunc(hits, func(h catalog.Hit) bool {
-		return !slices.Contains(h.Record.ArtistMBIDs, artist) ||
-			!slices.ContainsFunc(append(h.Record.Aliases[:len(h.Record.Aliases):len(h.Record.Aliases)], h.Record.Title), func(title string) bool {
-				return strings.Contains(" "+textfold.Words(title), " "+key) || textfold.Fold(title) == key
-			})
-	})
+	hits = slices.DeleteFunc(hits, func(h catalog.Hit) bool { return !titled(h.Record, artist, key) })
 	catalog.Rank(hits, key)
 	return hits, err
 }

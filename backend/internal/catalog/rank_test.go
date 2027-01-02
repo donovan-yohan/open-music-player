@@ -246,6 +246,16 @@ func TestRankForListeners(t *testing.T) {
 		{"initials", "abcd", []Hit{
 			named(Song, "known", "A.B.C.D.", "Second", 296, "b"), named(Artist, "act", "ABCD", "", 7), named(Song, "cover", "ABCD", "Third", 4, "c"),
 		}},
+		{"a title against a word of a longer credit", "paper tide", []Hit{
+			named(Song, "translated", "紙の潮", "灯", 16, "j").alias("Paper Tide"), named(Song, "exact", "Paper Tide", "Second", 5, "b"),
+			named(Song, "stray", "Tide", "John Hale / Paper Boat Band", 60, "jh", "pb"), named(Song, "oneoff", "Paper Tide", "Third", 1, "c"),
+		}},
+		{"an article isn't a name", "the gull", []Hit{
+			named(Song, "exact", "The Gull", "Second", 5, "b"), named(Song, "stray", "Gull", "The Oar", 60, "o"),
+		}},
+		{"a lead artist without the guest", "low tide the lanterns", []Hit{
+			named(Song, "duet", "Low Tide", "The Lanterns feat. Gull", 90, "band", "gull"), named(Song, "alone", "Low Tide", "The Lanterns", 4, "band"),
+		}},
 		{"punctuation only", "!!!", []Hit{named(Artist, "marks", "!!!", "", 11), named(Song, "words", "Hello", "!!!", 90, "x")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -288,6 +298,43 @@ func TestLeadingMatch(t *testing.T) {
 		if match != tc.want || (len(rows) == 0) != (tc.want == None) {
 			t.Errorf("%q in %q: %s with %d rows; want %s", tc.key, tc.kind, match, len(rows), tc.want)
 		}
+	}
+}
+
+// A song found by the artist's other name ranks as if it were credited that way.
+func TestRankByTheNameTyped(t *testing.T) {
+	called := func(h Hit, name string) Hit {
+		h.Credit = name
+		return h
+	}
+	want := []Hit{
+		called(named(Song, "song", "Night Letter", "IU", 20, "iu"), "아이유"),
+		called(named(Song, "live", "Night Letter", "IU", 30, "iu").note("live"), "아이유"),
+		named(Song, "cover", "Night Letter (by 아이유)", "Somebody", 50, "x"),
+	}
+	hits := slices.Clone(want)
+	slices.Reverse(hits)
+	Rank(hits, "아이유 night letter")
+	rows, match := Leading(hits, Song, "아이유 night letter")
+	if !slices.Equal(order(rows), order(want)) || match != Strong {
+		t.Fatalf("%s %v; want strong %v", match, order(rows), order(want))
+	}
+}
+
+// A guess is never as good as what was typed, even if the words happen to fit.
+func TestLeadingGradesAGuess(t *testing.T) {
+	guess := func(h Hit) Hit {
+		h.Guess = true
+		return h
+	}
+	real, repeat := named(Song, "real", "Day of Good", "Act", 2, "act"), named(Song, "repeat", "Day of Good", "Act", 1, "act")
+	act, song := guess(named(Artist, "iu", "Good Day", "", 90)), guess(named(Song, "song", "Good Day", "IU", 20, "iu"))
+	if rows, match := Leading([]Hit{act, song}, "", "good day"); match != Weak || len(rows) != 2 {
+		t.Errorf("a guess is %s", match)
+	}
+	rows, match := Leading([]Hit{real, repeat, act, song}, "", "good day")
+	if want := []string{"real", "repeat", "iu", "song"}; match != Weak || !slices.Equal(order(rows), want) {
+		t.Errorf("%s %v; want weak %v", match, order(rows), want)
 	}
 }
 
