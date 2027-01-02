@@ -339,6 +339,16 @@ class NativePublicationTest(unittest.TestCase):
                 ('plain over preview', 'old', 1, 'Signer mismatch'),
                 ('upgrade', 'stable', 999999, None),
                 ('fresh', None, 0, None),
+                ('fresh API 26', None, 0, None),
+                ('fresh API 27', None, 0, None),
+                ('fresh API 28', None, 0, None),
+                ('fresh API 32', None, 0, None),
+                ('legacy retained metadata', None, 0, 'not readable'),
+                ('legacy truncated metadata', None, 0, 'not readable'),
+                ('legacy wrong package', None, 0, 'not readable'),
+                ('fresh changed API', None, 0, 'changed'),
+                ('fresh unsupported API', None, 0, 'Android API'),
+                ('fresh unknown API', None, 0, 'Android API'),
                 ('fresh not approved', None, 0, 'first install'),
                 ('fresh with legacy trust', None, 0, 'without a signing history'),
                 ('competing app', None, 0, 'already exists'),
@@ -358,6 +368,11 @@ class NativePublicationTest(unittest.TestCase):
                     def device(*args, **kwargs):
                         calls.append(args)
                         if args == ('get-state',): return 'device'
+                        if args == ('shell', 'getprop', 'ro.build.version.sdk'):
+                            if scenario.startswith('fresh API '): return scenario.split()[-1]
+                            if scenario.startswith('legacy '): return '26'
+                            if scenario == 'fresh changed API' and calls.count(args) == 1: return '27'
+                            return {'fresh unsupported API': '25', 'fresh unknown API': ''}.get(scenario, '37')
                         if args == ('shell', 'am', 'get-current-user'):
                             return '10' if scenario == 'other user' else '0'
                         if args == ('shell', 'dumpsys', 'window', 'policy'):
@@ -370,6 +385,15 @@ class NativePublicationTest(unittest.TestCase):
                             return 'List of devices attached\nsynthetic-only device model:Example'
                         if args == ('shell', 'dumpsys', 'package', package):
                             if scenario == 'opaque': return 'pkg=null'
+                            if not installs and scenario.startswith(('fresh API ', 'legacy ')):
+                                missing = '  Unable to find package: ' + package
+                                report = ('Package Changes:\n  Sequence number=1\n  User 0:\n'
+                                          '    seq=0, package=other.app\n\nDexopt state:\n' + missing +
+                                          '\n\nCompiler stats:\n' + missing)
+                                if scenario == 'legacy retained metadata': return 'pkg=null\n' + report
+                                if scenario == 'legacy truncated metadata': return report.split('Compiler stats:')[0]
+                                if scenario == 'legacy wrong package': return report.replace(package, 'other.app', 1)
+                                return report
                             if cert is None and not installs: return 'Unable to find package: ' + package
                             if scenario == 'another profile': return 'User 0: installed=true\nUser 10: installed=true'
                             return 'User 0: installed=true hidden=false'
@@ -394,9 +418,11 @@ class NativePublicationTest(unittest.TestCase):
                             Path(args[2]).write_bytes(device_bytes[0])
                             return ''
                         if args[0] == 'install':
-                            self.assertEqual(('-R' if cert is None else '-r', '--user', '0'), args[1:4])
-                            self.assertEqual(5, len(args))
-                            installs.append(Path(args[4]).read_bytes())
+                            if scenario in ('fresh API 26', 'fresh API 27'):
+                                self.assertEqual(('--user', '0'), args[1:-1])
+                            else:
+                                self.assertEqual(('-R' if cert is None else '-r', '--user', '0'), args[1:-1])
+                            installs.append(Path(args[-1]).read_bytes())
                             if scenario != 'readback mismatch': device_bytes[0] = installs[-1]
                             return 'Success'
                         self.fail(f'unexpected device operation {args}')
@@ -414,7 +440,8 @@ class NativePublicationTest(unittest.TestCase):
                             install(new, digest)
                             self.assertIn('APK SHA256: ' + digest, (root / 'receipts/evidence.md').read_text())
                             self.assertEqual(new.read_bytes(), device_bytes[0])
-                    if scenario in ('fresh', 'only instrumentation', 'upgrade', 'rotation', 'readback mismatch'):
+                    if scenario in ('fresh', 'fresh API 26', 'fresh API 27', 'fresh API 28', 'fresh API 32',
+                                    'only instrumentation', 'upgrade', 'rotation', 'readback mismatch'):
                         self.assertEqual([new.read_bytes()], installs)
                     else:
                         self.assertFalse(installs)

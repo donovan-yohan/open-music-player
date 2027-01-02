@@ -193,7 +193,21 @@ def check_fresh_inventory(user):
                 'A related app already exists; do not install a second one.')
 
 
-def installed_path(user):
+def confirms_absence(metadata, sdk):
+    missing = 'Unable to find package: ' + PACKAGE
+    if metadata == missing:
+        return True
+    # Before Android 13, dumpsys includes the global change log and reports
+    # absence in two sections. Never accept a missing line alongside app data.
+    lines = [line.strip() for line in metadata.splitlines() if line.strip()]
+    return (sdk < 33 and len(lines) >= 6 and lines[0] == 'Package Changes:'
+            and re.fullmatch(r'Sequence number=\d+', lines[1])
+            and all(re.fullmatch(r'User \d+:|No packages changed|seq=\d+, package=[\w.]+', row)
+                    for row in lines[2:-4])
+            and lines[-4:] == ['Dexopt state:', missing, 'Compiler stats:', missing])
+
+
+def install_target(user):
     rows = [line.split() for line in device('devices', '-l').splitlines()]
     states = [row[1] for row in rows if len(row) > 1 and row[0] == setting('ANDROID_SERIAL')]
     require(states == ['device'] and device('get-state') == 'device'
@@ -201,19 +215,21 @@ def installed_path(user):
             'Target or current user changed.')
     policy = device('shell', 'dumpsys', 'window', 'policy')
     require(re.findall(r'^\s*showing=(\w+)\s*$', policy, re.MULTILINE) == ['false'], 'Unlock the requested device.')
+    level = device('shell', 'getprop', 'ro.build.version.sdk')
+    require(re.fullmatch(r'[1-9][0-9]{1,2}', level) and int(level) >= 26, 'Unsupported or unknown Android API level.')
+    sdk = int(level)
     path = device('shell', 'pm', 'path', '--user', user, PACKAGE, check=False)
     metadata = device('shell', 'dumpsys', 'package', PACKAGE)
     if not path:
-        require(metadata == 'Unable to find package: ' + PACKAGE,
-                'Existing package is not readable; preserving it.')
+        require(confirms_absence(metadata, sdk), 'Existing package is not readable; preserving it.')
         require(os.environ.get('OMP_ALLOW_ANDROID_FRESH') == '1', 'Authorize a first install separately.')
         check_fresh_inventory(user)
-        return None
+        return None, sdk
     # A package update replaces the binary for every installed Android profile.
     users = re.findall(r'^\s*User (\d+):[^\n]*\binstalled=true\b', metadata, re.MULTILINE)
     require(users == [user], 'Cannot rule out an update to other profiles.')
     require(re.fullmatch(r'package:/[^\s]+/base\.apk', path), 'Unexpected installed package layout.')
-    return path.removeprefix('package:')
+    return path.removeprefix('package:'), sdk
 
 
 def install(apk, expected):
@@ -227,7 +243,7 @@ def install(apk, expected):
         shutil.copyfile(apk, candidate)
         require(sha(candidate) == expected, 'APK SHA256 mismatch.')
         code, signer, previous = verify(candidate)
-        path = installed_path(user)
+        path, sdk = install_target(user)
         status = 'Fresh install'
         require(path or previous is None, 'A first install needs a release without a signing history.')
         if path:
@@ -247,11 +263,12 @@ def install(apk, expected):
         evidence.mkdir(mode=0o700, parents=True, exist_ok=True)
         require(evidence.is_dir() and not evidence.stat().st_mode & 0o077, 'Use a private evidence directory (0700).')
         if status != 'Already installed':
-            require(installed_path(user) == path, 'Package changed during admission.')
+            require(install_target(user) == (path, sdk), 'Package changed during admission.')
+            # API 26–27 reject -R and default to no replacement. API 28+
+            # defaults to replacement, so explicitly forbid it on first install.
+            flags = ['-r'] if path else (['-R'] if sdk >= 28 else [])
             try:
-                # Android defaults to replacement. A late install must not turn
-                # an approved first install into an unverified update.
-                result = device('install', '-r' if path else '-R', '--user', user, str(candidate))
+                result = device('install', *flags, '--user', user, str(candidate))
             except subprocess.CalledProcessError as error:
                 # Keep the platform reason but not paths, device IDs or other device output.
                 reason = re.search(r'\bINSTALL_(?:PARSE_)?FAILED_[A-Z_]+\b', (error.stderr or '') + (error.stdout or ''))
@@ -259,8 +276,8 @@ def install(apk, expected):
                     raise SystemExit(reason.group() + ': inspect the installed state before retrying.')
                 raise
             require('Success' in result.splitlines(), 'Installation not confirmed. Inspect before retrying.')
-        received = installed_path(user)
-        require(received, 'Installed APK is missing.')
+        received, received_sdk = install_target(user)
+        require(received and received_sdk == sdk, 'Installed APK is missing or the device changed.')
         after = Path(temp) / 'after.apk'
         device('pull', received, str(after))
         require(sha(after) == expected, 'Installed bytes differ from the approved APK.')

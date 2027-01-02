@@ -112,8 +112,9 @@ launcher. Leave those test packages alone. Building never installs. `install`
 requires the separately approved digest and does not choose a device by default.
 A matching APK is a no-op. Different bytes must have a higher code and compatible
 signing identity. Use a signing history only for the code-1 preview transition,
-not for release-to-release updates. `adb install -R` forbids replacement on a
-first install; `-r` updates a verified predecessor in place. The installer
+not for release-to-release updates. First installs forbid replacement: Android
+8.0–8.1 do so by default; Android 9 and later require `adb install -R`. Only a
+verified predecessor can be updated in place with `-r`. The installer
 pulls the resulting APK and checks its digest before recording
 `evidence.md`. If interrupted, inspect the installed APK before retrying. Stop on
 an unexpected user, package, signing or version mismatch. Never uninstall, clear
