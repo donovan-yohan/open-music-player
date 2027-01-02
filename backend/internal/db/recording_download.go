@@ -190,7 +190,11 @@ func replaceCopies(ctx context.Context, tx *sql.Tx, userID uuid.UUID, mbid strin
 		JOIN tracks t ON t.id = l.track_id AND t.private_owner_id IS NULL
 		LEFT JOIN track_metadata_overrides o ON o.user_id = l.user_id AND o.track_id = l.track_id
 		WHERE l.user_id = $1 AND t.id <> $3
-		  AND COALESCE(o.recording->>'mbid', CASE WHEN t.mb_verified THEN t.mb_recording_id::text END) = $2`, userID, mbid, trackID).Scan(pq.Array(&copies)); err != nil {
+		  AND COALESCE(o.recording->>'mbid', CASE WHEN t.mb_verified THEN t.mb_recording_id::text END) = $2
+		  -- Once there is a pick, a verified copy next to it is its own track.
+		  AND (o.recording IS NOT NULL OR NOT EXISTS (SELECT 1 FROM user_library pl
+			JOIN track_metadata_overrides po ON po.user_id = pl.user_id AND po.track_id = pl.track_id
+			WHERE pl.user_id = $1 AND po.recording->>'mbid' = $2))`, userID, mbid, trackID).Scan(pq.Array(&copies)); err != nil {
 		return fmt.Errorf("find copies to replace: %w", err)
 	}
 	for _, old := range copies {
@@ -202,13 +206,17 @@ func replaceCopies(ctx context.Context, tx *sql.Tx, userID uuid.UUID, mbid strin
 }
 
 func replaceCopy(ctx context.Context, tx *sql.Tx, userID uuid.UUID, old, trackID int64) error {
+	// A name typed on the new copy wins over the same one from the old copy. Names
+	// left on a track that is not in the Library are older than both.
+	typed := func(field string) string {
+		return fmt.Sprintf(`%[1]s = CASE WHEN o.recording IS NULL AND EXISTS (SELECT 1 FROM user_library WHERE user_id = $1 AND track_id = $3)
+			THEN COALESCE(o.%[1]s, EXCLUDED.%[1]s) ELSE EXCLUDED.%[1]s END`, field)
+	}
 	for _, statement := range []string{
-		// Names left on a track that is not in the Library are older than these.
 		`WITH old AS (DELETE FROM track_metadata_overrides WHERE user_id = $1 AND track_id = $2 RETURNING title, artist, album, recording)
-			INSERT INTO track_metadata_overrides (user_id, track_id, title, artist, album, recording)
+			INSERT INTO track_metadata_overrides AS o (user_id, track_id, title, artist, album, recording)
 			SELECT $1, $3, title, artist, album, recording FROM old
-			ON CONFLICT (user_id, track_id) DO UPDATE SET title = EXCLUDED.title, artist = EXCLUDED.artist, album = EXCLUDED.album, recording = EXCLUDED.recording
-			WHERE NOT EXISTS (SELECT 1 FROM user_library WHERE user_id = $1 AND track_id = $3)`,
+			ON CONFLICT (user_id, track_id) DO UPDATE SET ` + typed("title") + `, ` + typed("artist") + `, ` + typed("album") + `, recording = EXCLUDED.recording`,
 		`WITH old AS (DELETE FROM track_favorites WHERE user_id = $1 AND track_id = $2 RETURNING created_at)
 			INSERT INTO track_favorites (user_id, track_id, created_at) SELECT $1, $3, created_at FROM old
 			ON CONFLICT (user_id, track_id) DO NOTHING`,
@@ -232,8 +240,7 @@ func replaceCopy(ctx context.Context, tx *sql.Tx, userID uuid.UUID, old, trackID
 	if len(playlists) > 0 {
 		for _, statement := range []string{
 			`UPDATE playlist_import_items i SET track_id = $3, updated_at = NOW()
-				FROM playlist_source_entries e JOIN playlist_source_bindings b ON b.id = e.source_binding_id
-				WHERE b.playlist_id = ANY($1) AND e.track_id = $2 AND i.playlist_source_entry_id = e.id AND i.track_id = $2`,
+				FROM playlist_import_jobs j WHERE j.id = i.import_job_id AND j.playlist_id = ANY($1) AND i.track_id = $2`,
 			`UPDATE playlist_source_entries e SET track_id = $3, updated_at = NOW()
 				FROM playlist_source_bindings b WHERE b.id = e.source_binding_id AND b.playlist_id = ANY($1) AND e.track_id = $2`,
 			// A playlist has a track once. Where the new one is already in, the old one leaves.

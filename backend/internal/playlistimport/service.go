@@ -342,6 +342,10 @@ func (s *Service) StartImport(ctx context.Context, userID uuid.UUID, req ImportR
 	}
 	if snapshot != nil {
 		binding.SnapshotFingerprint = sql.NullString{String: snapshotFingerprint(*snapshot), Valid: true}
+		// A pick can have replaced a track since it was attached.
+		if items, err = s.store.ListItems(ctx, job.ID); err != nil {
+			return nil, fmt.Errorf("list playlist import items: %w", err)
+		}
 		if err := s.bindings.ApplyResolvedMapping(ctx, binding, resolvedMappings(*snapshot, items)); err != nil {
 			return nil, fmt.Errorf("apply playlist source mapping: %w", err)
 		}
