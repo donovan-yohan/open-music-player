@@ -301,6 +301,26 @@ func TestLeadingMatch(t *testing.T) {
 	}
 }
 
+// A song found by the artist's other name ranks as if it were credited that way.
+func TestRankByTheNameTyped(t *testing.T) {
+	called := func(h Hit, name string) Hit {
+		h.Credit = name
+		return h
+	}
+	want := []Hit{
+		called(named(Song, "song", "Night Letter", "IU", 20, "iu"), "아이유"),
+		called(named(Song, "live", "Night Letter", "IU", 30, "iu").note("live"), "아이유"),
+		named(Song, "cover", "Night Letter (by 아이유)", "Somebody", 50, "x"),
+	}
+	hits := slices.Clone(want)
+	slices.Reverse(hits)
+	Rank(hits, "아이유 night letter")
+	rows, match := Leading(hits, Song, "아이유 night letter")
+	if !slices.Equal(order(rows), order(want)) || match != Strong {
+		t.Fatalf("%s %v; want strong %v", match, order(rows), order(want))
+	}
+}
+
 // Unmerged copies of one song go last. They're still separate recordings.
 func TestLeadingListsRepeatsLast(t *testing.T) {
 	a, copyA := named(Song, "a", "Creek", "Act", 9, "act"), named(Song, "copy", "CREEK", "Act", 1, "act")

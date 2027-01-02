@@ -98,6 +98,9 @@ func (q Phrase) NearTitles() []string {
 type Hit struct {
 	Record Record
 	Entry  Entry
+	// Credit is the artist's other name, if the listener typed that one:
+	// "아이유" finds songs that are credited only to IU.
+	Credit string
 }
 
 type relevance struct {
@@ -210,7 +213,7 @@ func foldTitle(s string) string {
 
 func (h Hit) rank(q string) relevance {
 	title := foldTitle(h.Entry.Title)
-	artist := textfold.Words(h.Entry.Artist)
+	artist := textfold.Words(cmp.Or(h.Credit, h.Entry.Artist))
 	if h.Entry.Kind == Artist && !strings.HasPrefix(q, "the ") {
 		title = strings.TrimPrefix(title, "the ") // “beatles”
 	}
@@ -297,6 +300,10 @@ func (h Hit) Answers(key string) bool { return h.rank(key).established == 1 }
 
 // Starts reports whether the title or the title and credit begin that way.
 func (h Hit) Starts(key string) bool { return h.rank(key).field >= 5 }
+
+// Fits reports whether the words begin, or appear together in, the title, or
+// name the title and the credit, or the artist.
+func (h Hit) Fits(key string) bool { return h.rank(key).field >= 2 }
 
 func (h Hit) id() [2]string { return [2]string{h.Entry.Kind, h.Entry.MBID} }
 
@@ -483,13 +490,10 @@ func Leading(ranked []Hit, kind, key string) ([]Hit, string) {
 		return nil, None
 	}
 	rows = append(rows, repeats...)
-	field := rows[0].rank(key).field
 	// "아이유" can find IU, whose songs are credited only as IU.
-	if leader := ranked[0]; leader.Entry.Kind == Artist && rows[0].by(leader) {
-		field = max(field, leader.rank(key).field)
+	leader := ranked[0]
+	if rows[0].Fits(key) || leader.Entry.Kind == Artist && rows[0].by(leader) && leader.Fits(key) {
+		return rows, Strong
 	}
-	if field < 2 {
-		return rows, Weak
-	}
-	return rows, Strong
+	return rows, Weak
 }

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/openmusicplayer/backend/internal/catalog"
+	"github.com/openmusicplayer/backend/internal/metadataindex"
 )
 
 func id(kind string, n int) string {
@@ -82,6 +83,65 @@ func TestMusicAcrossKinds(t *testing.T) {
 	cancel()
 	if _, err := idx.Music(ctx, catalog.Search{Text: "low tide", Limit: 1}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("lost cancellation: %v", err)
+	}
+}
+
+// called is an artist with other names.
+func called(r catalog.Record, names ...string) catalog.Record {
+	r.Aliases = names
+	return r
+}
+
+func first(t *testing.T, idx *metadataindex.Index, kind, text string) ([]string, string) {
+	t.Helper()
+	found, err := idx.Music(t.Context(), catalog.Search{Kind: kind, Text: text, Limit: 20})
+	if err != nil {
+		t.Fatalf("%s %q: %v", kind, text, err)
+	}
+	var got []string
+	for _, r := range found.Results {
+		got = append(got, r.MBID)
+	}
+	return got, found.Match
+}
+
+// A song's words don't include its artist's other names.
+func TestMusicByAnotherNameAndTitle(t *testing.T) {
+	iu, hikaru, band, duo := id("artist", 1), id("artist", 2), id("artist", 3), id("artist", 4)
+	note := func(r catalog.Record, version string) catalog.Record {
+		r.Version = version
+		return r
+	}
+	_, idx := snapshot(t, []catalog.Record{
+		called(row("artist", 1, "IU", "", 30), "아이유", "Lee, Ji-eun"), called(row("artist", 2, "灯ひかる", "", 40), "Akari Hikaru", "Akari"),
+		row("artist", 3, "The Night Letter", "", 3), called(row("artist", 4, "Duo", "", 1), "아이유"),
+		row("song", 1, "밤편지", "IU", 20, iu), row("album", 1, "밤편지", "IU", 9, iu), row("song", 2, "좋은 날", "IU", 25, iu), row("song", 3, "밤편지", "누구", 50, id("artist", 9)),
+		row("song", 4, "First Light", "灯ひかる", 21, hikaru), row("album", 4, "First Light", "灯ひかる", 12, hikaru),
+		note(row("song", 5, "First Light", "灯ひかる", 30, hikaru), "live"), row("song", 6, "First Light (by Akari Hikaru)", "Somebody", 60, id("artist", 9)),
+		row("song", 7, "Duet", "Somebody & 灯ひかる", 5, id("artist", 9), hikaru), row("song", 8, "Duet", "Somebody", 90, id("artist", 9)),
+		row("song", 9, "아이유 좋은 날", "누구", 1, id("artist", 9)), row("song", 10, "Hello", "Duo", 4, duo), row("song", 11, "Hello", "The Night Letter", 9, band),
+	})
+	for _, tc := range []struct {
+		kind, text, match string
+		want              []string
+	}{
+		{"all", "아이유 밤편지", "strong", []string{id("song", 1), id("album", 1)}},
+		{"all", "밤편지 아이유", "strong", []string{id("song", 1), id("album", 1)}},
+		{"album", "아이유 밤편지", "strong", []string{id("album", 1)}},
+		{"song", "lee ji eun 밤편지", "strong", []string{id("song", 1)}},
+		{"all", "아이유 밤편", "strong", []string{id("song", 1), id("album", 1)}},                                                 // still typing
+		{"all", "akari hikaru first light", "strong", []string{id("song", 4), id("album", 4), id("song", 5), id("song", 6)}}, // before a title that only mentions them
+		{"all", "first light akari", "strong", []string{id("song", 4), id("album", 4), id("song", 5), id("song", 6)}},
+		{"all", "duet akari", "strong", []string{id("song", 7)}}, // a guest
+		{"all", "아이유 좋은 날", "strong", []string{id("song", 9)}},   // the whole title, however rare
+		{"all", "아이유 hello", "strong", []string{id("song", 10)}}, // whoever of that name has the song
+		{"all", "아이유 first light", "none", nil},                  // not theirs
+		{"all", "아이유 밤편지 official video", "none", nil},           // an upload's title
+		{"artist", "아이유 밤편지", "none", nil},                       // as for "iu 밤편지"
+	} {
+		if got, match := first(t, idx, tc.kind, tc.text); match != tc.match || !slices.Equal(got, tc.want) {
+			t.Errorf("%s %q: %s %v; want %s %v", tc.kind, tc.text, match, got, tc.match, tc.want)
+		}
 	}
 }
 

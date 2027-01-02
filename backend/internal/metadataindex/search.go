@@ -221,6 +221,9 @@ type lane struct {
 // One statement reads every lane, so several kinds cost one wait for the
 // connection. A row found by more than one lane is returned once.
 func (idx *Index) lanes(ctx context.Context, ids map[string]int64, lanes ...lane) ([]catalog.Hit, error) {
+	if len(lanes) == 0 {
+		return nil, nil
+	}
 	var parts []string
 	var args []any
 	for _, l := range lanes {

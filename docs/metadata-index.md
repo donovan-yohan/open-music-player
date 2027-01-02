@@ -38,6 +38,12 @@ means how often MusicBrainz says a recording was issued, not how often people
 play it. `match` is `strong` when the first result fits the words typed,
 `weak` for scattered words or a corrected typo, and `none` for no results.
 
+If nothing fits all the words, the search looks for an artist and one of their
+titles, in either order:
+
+- **Another name.** Any name MusicBrainz lists for the artist works with a
+  title, such as 아이유 밤편지 for a song credited to IU.
+
 A title that has all the words comes before a title that needs part of an
 artist's name to have them, so "plastic love" isn't a song called Love by the
 Plastic Ono Band.
