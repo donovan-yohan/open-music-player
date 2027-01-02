@@ -227,7 +227,8 @@ class _SearchAdapter implements HttpClientAdapter {
   @override
   Future<ResponseBody> fetch(RequestOptions options,
       Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
-    if (options.path.startsWith('/catalog/')) {
+    if (options.path.startsWith('/catalog/') ||
+        options.path.startsWith('/discover/')) {
       return oldCatalogRoute();
     }
     final isSearch = options.path == '/discovery/search';

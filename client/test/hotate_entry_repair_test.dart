@@ -531,11 +531,16 @@ class _Http extends Fake implements HttpClient {
 }
 
 class _Headers extends Fake implements HttpHeaders {
+  _Headers([this.routeMissing = false]);
+  final bool routeMissing;
   @override
   void set(String name, Object value, {bool preserveHeaderCase = false}) {}
   @override
-  void forEach(void Function(String, List<String>) action) =>
-      action('content-type', ['application/json']);
+  void forEach(void Function(String, List<String>) action) => routeMissing
+      ? (action
+        ..call('content-type', ['text/plain; charset=utf-8'])
+        ..call('x-request-id', ['router']))
+      : action('content-type', ['application/json']);
 }
 
 class _Request extends Fake implements HttpClientRequest {
@@ -556,6 +561,10 @@ class _Request extends Fake implements HttpClientRequest {
       stream.drain<void>();
   @override
   Future<HttpClientResponse> close() async {
+    if (uri.path == '/api/v1/discover/music') {
+      // An older server, so the existing search takes over.
+      return _Response('404 page not found\n', 404, routeMissing: true);
+    }
     if (uri.path == '/api/v1/catalog/releases' ||
         uri.path == '/api/v1/catalog/search') {
       // No snapshot yet. Discover must still find uploads.
@@ -573,8 +582,9 @@ class _Request extends Fake implements HttpClientRequest {
 }
 
 class _Response extends Stream<List<int>> implements HttpClientResponse {
-  _Response(Object body, this.statusCode)
-      : bytes = utf8.encode(jsonEncode(body));
+  _Response(Object body, this.statusCode, {this.routeMissing = false})
+      : bytes = utf8.encode(body is String ? body : jsonEncode(body));
+  final bool routeMissing;
   final List<int> bytes;
   @override
   final int statusCode;
@@ -584,7 +594,7 @@ class _Response extends Stream<List<int>> implements HttpClientResponse {
       Stream.value(bytes).listen(onData,
           onError: onError, onDone: onDone, cancelOnError: cancelOnError);
   @override
-  HttpHeaders get headers => _Headers();
+  HttpHeaders get headers => _Headers(routeMissing);
   @override
   bool get isRedirect => false;
   @override

@@ -81,7 +81,8 @@ void main() {
   });
 
   for (final missing in [true, false]) {
-    testWidgets('one idle check, then music alone when missing=$missing',
+    testWidgets(
+        'one check with the first words, then music alone when missing=$missing',
         (tester) async {
       final wire = CatalogWire((_) => page([song()]),
           podcasts: (_) =>
@@ -92,7 +93,7 @@ void main() {
       expect(find.text('Podcasts'), findsNothing);
       expect(find.text('Signal · Live'), findsOneWidget);
       expect(wire.podcastRequests.single.queryParameters,
-          {'limit': 20, 'offset': 0});
+          {'q': 'CSB june', 'limit': 20, 'offset': 0});
     });
   }
   testWidgets(
@@ -114,9 +115,11 @@ void main() {
       opened.add(uri);
       return true;
     });
-    expect(find.text('Episode 1'), findsOneWidget);
-    expect(find.text('Search music and podcasts'), findsOneWidget);
+    // Podcasts are asked only once their tab or an older server's search is open.
+    expect(wire.podcastRequests, isEmpty);
+    expect(find.text('Podcasts'), findsOneWidget);
     await type(tester, 'CSB june');
+    expect(find.text('Search music and podcasts'), findsOneWidget);
     expect(wire.podcastRequests.last.queryParameters,
         {'q': 'CSB june', 'offset': 0, 'limit': 20});
     expect(wire.requests.last.queryParameters['q'], 'CSB june');
@@ -142,7 +145,7 @@ void main() {
           findsOneWidget);
     }
     expect(wire.podcastRequests.map((r) => r.queryParameters['offset']),
-        [0, 0, 4, 4]);
+        [0, 4, 4]);
     await tester
         .tap(find.descendant(of: list, matching: find.text('Episode 1')));
     await settleCatalog(tester);
@@ -182,7 +185,7 @@ void main() {
     expect(find.text('No matches'), findsNothing);
     await type(tester, 'https://example.invalid/a');
     expect(wire.podcastRequests.map((r) => r.queryParameters['q']),
-        [null, 'CSB june', 'Castle Super Beast june 2026']);
+        ['CSB june', 'Castle Super Beast june 2026']);
   });
   testWidgets(
       'unpublished catalog fallback retains partial podcast search and retry',

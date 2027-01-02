@@ -11,11 +11,19 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/api/api_client.dart';
 import '../../core/api/catalog_api.dart';
+import '../discovery/add_strip.dart';
 import '../discovery/catalog_browser.dart';
+import '../discovery/discover_copy.dart';
+import '../discovery/discover_rows.dart';
+import '../discovery/discover_visit.dart';
+import '../discovery/discover_widgets.dart';
+import '../discovery/song_controls.dart';
+import '../discovery/uploads_tab.dart';
 import '../discovery/personal_picks.dart';
 import '../discovery/podcast_section.dart';
 import '../discovery/catalog_rows.dart';
 import '../../core/storage/search_history.dart';
+import '../../shared/widgets/adaptive_desktop_app_bar.dart';
 import '../../shared/widgets/recent_searches.dart';
 import '../../core/commands/search_focus_controller.dart';
 import '../../core/discovery/discovery_models.dart';
@@ -76,6 +84,7 @@ class _SearchScreenState extends State<SearchScreen> {
 
   late DiscoveryService _discoveryService;
   late CatalogApi _catalog;
+  late DiscoverVisit _visit;
   GlobalKey _personalVisit = GlobalKey();
   late PodcastVisit _podcasts;
   ApiClient? _client;
@@ -85,17 +94,67 @@ class _SearchScreenState extends State<SearchScreen> {
 
   void _resetOwner() {
     if (!mounted) return;
+    _visit.removeListener(_visited);
     _debounceTimer?.cancel();
     _queryController.clear();
     _podcasts.search(null);
     _podcasts.dispose();
     _catalog = CatalogApi(_client!);
-    _podcasts = PodcastVisit(_catalog, widget.externalUrlLauncher)..search('');
+    _podcasts = PodcastVisit(_catalog, widget.externalUrlLauncher);
+    _enter();
     _resetSearch();
     _resetAssist();
     _assistMode = false;
     _blankUnavailable = false;
     _pendingCandidateKeys.clear();
+    setState(() {});
+  }
+
+  /// Takes up this account's visit where it was left.
+  void _enter() {
+    _visit = DiscoverVisit.of(_catalog)..addListener(_visited);
+    _wasOlder = _visit.older;
+    if (_wasOlder) {
+      _podcasts.search('');
+    } else if (_visit.words.isNotEmpty) {
+      _queryController.text = _visit.words;
+      _visit.resume();
+    }
+    _podcasts.addListener(_podcastsGone);
+    _openPodcasts();
+  }
+
+  bool _wasOlder = false;
+
+  /// A server can turn podcasts off. Its tab goes, so the page must not stay
+  /// on it.
+  void _podcastsGone() {
+    if (!mounted ||
+        _podcasts.configured ||
+        _visit.older ||
+        _visit.section != DiscoverSection.podcasts) {
+      return;
+    }
+    _visit.open(DiscoverSection.all);
+  }
+
+  /// Podcasts are asked only while their own tab is open.
+  void _openPodcasts() {
+    if (_visit.older) return;
+    _podcasts.search(!_assistMode && _visit.section == DiscoverSection.podcasts
+        ? _visit.words
+        : null);
+  }
+
+  void _visited() {
+    if (!mounted) return;
+    if (_visit.older && !_wasOlder) {
+      _wasOlder = true;
+      _runSearch(
+          query: _visit.words, uploads: DiscoverVisit.isLink(_visit.words));
+    } else {
+      _openPodcasts();
+    }
     setState(() {});
   }
 
@@ -151,8 +210,8 @@ class _SearchScreenState extends State<SearchScreen> {
       if (previous != null) {
         _resetOwner();
       } else {
-        _podcasts = PodcastVisit(_catalog, widget.externalUrlLauncher)
-          ..search('');
+        _podcasts = PodcastVisit(_catalog, widget.externalUrlLauncher);
+        _enter();
       }
     }
     _discoveryService = DiscoveryService(api);
@@ -173,6 +232,11 @@ class _SearchScreenState extends State<SearchScreen> {
     _pollTimer?.cancel();
     _researchPollTimer?.cancel();
     _client?.authSessionChanges.removeListener(_resetOwner);
+    if (_client != null) {
+      _visit
+        ..removeListener(_visited)
+        ..rest();
+    }
     _uploadRequest?.cancel();
     widget.commandFocusController?.unregister(_queryFocusNode);
     _podcasts.dispose();
@@ -196,6 +260,23 @@ class _SearchScreenState extends State<SearchScreen> {
     }
 
     final next = value.trim();
+    if (!_visit.older) {
+      _debounceTimer?.cancel();
+      setState(() {});
+      if (next == _visit.words || next.isEmpty) {
+        _visit.search(next);
+        return;
+      }
+      _debounceTimer = Timer(
+          _visit.answersLocally
+              ? CatalogBrowser.typingPause(next)
+              : const Duration(milliseconds: 350), () {
+        if (mounted && _queryController.text.trim() == next) {
+          _visit.search(next);
+        }
+      });
+      return;
+    }
     if (next == _query && next.isNotEmpty) return;
     _debounceTimer?.cancel();
     setState(_resetSearch);
@@ -221,6 +302,11 @@ class _SearchScreenState extends State<SearchScreen> {
       {String? query, bool uploads = false, bool legacy = false}) async {
     final text = (query ?? _queryController.text).trim();
     _debounceTimer?.cancel();
+    if (!_visit.older) {
+      _visit.search(text, submitted: true);
+      if (uploads) _visit.open(DiscoverSection.uploads);
+      return;
+    }
     if (text.isEmpty) {
       setState(_resetSearch);
       return;
@@ -1050,6 +1136,7 @@ class _SearchScreenState extends State<SearchScreen> {
   @override
   Widget build(BuildContext context) {
     final queue = context.watch<QueueProvider>();
+    if (!_visit.older) return _discover(context, queue);
     final showLegacy =
         _assistMode || _uploads || (_query.isEmpty && _noCatalog);
     final catalog = _catalog;
@@ -1140,6 +1227,257 @@ class _SearchScreenState extends State<SearchScreen> {
                                           }
                                         })),
         ]));
+  }
+
+  Widget _discover(BuildContext context, QueueProvider queue) {
+    final draft = _queryController.text.trim();
+    return Scaffold(
+        appBar:
+            adaptiveDesktopAppBar(context, title: DiscoverCopy.title, actions: [
+          DiscoverIconButton(
+              icon: Icons.file_download_outlined,
+              tooltip: DiscoverCopy.imports,
+              onPressed: _goToImports),
+          MenuAnchor(
+              controller: _moreMenu,
+              style: discoverMenuStyle(context),
+              alignmentOffset: const Offset(-312, 0),
+              menuChildren: [
+                DiscoverMenuItem(
+                    key: const ValueKey('search_ai_button'),
+                    icon: Icons.auto_awesome,
+                    label: DiscoverCopy.askAi,
+                    last: true,
+                    onPressed: _triggerAssist)
+              ],
+              child: DiscoverIconButton(
+                  key: const ValueKey('discover_more'),
+                  icon: Icons.more_vert,
+                  tooltip: DiscoverCopy.more,
+                  label: DiscoverCopy.moreForDiscover,
+                  onPressed: () =>
+                      _moreMenu.isOpen ? _moreMenu.close() : _moreMenu.open())),
+        ]),
+        body: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          const Divider(height: 1),
+          DiscoverField(
+              fieldKey: const ValueKey('search_assist_input'),
+              controller: _queryController,
+              focusNode: _queryFocusNode,
+              hint: DiscoverCopy.searchMusic,
+              onChanged: _onQueryChanged,
+              onSubmitted: _onSubmit,
+              onClear: () {
+                _queryController.clear();
+                _onQueryChanged('');
+                _queryFocusNode.requestFocus();
+              }),
+          Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: RecentSearches(
+                  controller: _queryController,
+                  focusNode: _queryFocusNode,
+                  store: _history,
+                  onSelected: (query) {
+                    _queryController.text = query;
+                    _queryFocusNode.unfocus();
+                    _onSubmit(query);
+                  })),
+          if (!_assistMode)
+            ListenableBuilder(
+                listenable: _podcasts,
+                builder: (_, __) => DiscoverTabs<DiscoverSection>(
+                        selected: _visit.section,
+                        onSelected: _visit.open,
+                        tabs: [
+                          const DiscoverTab(
+                              DiscoverSection.all, DiscoverCopy.all),
+                          const DiscoverTab(
+                              DiscoverSection.songs, DiscoverCopy.songs),
+                          const DiscoverTab(
+                              DiscoverSection.artists, DiscoverCopy.artists),
+                          const DiscoverTab(
+                              DiscoverSection.albums, DiscoverCopy.albums),
+                          const DiscoverTab(
+                              DiscoverSection.uploads, DiscoverCopy.uploads),
+                          if (_podcasts.configured)
+                            const DiscoverTab(DiscoverSection.podcasts,
+                                DiscoverCopy.podcasts),
+                        ])),
+          Expanded(
+              child: !_catalog.isCurrent
+                  ? const CatalogNotice('Sign in again')
+                  : _assistMode
+                      ? ListView(
+                          key: const ValueKey('discover_assist'),
+                          padding: const EdgeInsets.fromLTRB(12, 0, 12, 56),
+                          children: _buildCatalogBody(queue))
+                      : draft != _visit.words
+                          ? const SingleChildScrollView(
+                              physics: NeverScrollableScrollPhysics(),
+                              child: DiscoverSkeleton(
+                                  label: DiscoverCopy.searchingMusic, rows: 12))
+                          : AddStripHost(
+                              api: _catalog, child: _section(context, queue))),
+        ]));
+  }
+
+  final _moreMenu = MenuController();
+
+  Widget _section(BuildContext context, QueueProvider queue) {
+    final visit = _visit;
+    final words = visit.words;
+    if (visit.section == DiscoverSection.podcasts) {
+      return PodcastList(_podcasts);
+    }
+    if (words.isEmpty) return _blank();
+    if (visit.section == DiscoverSection.uploads) {
+      final search = visit.uploads;
+      if (search == null) {
+        return const SingleChildScrollView(
+            physics: NeverScrollableScrollPhysics(),
+            child: DiscoverSkeleton(
+                label: DiscoverCopy.searchingUploads, rows: 12));
+      }
+      return UploadsTab(
+          key: ObjectKey(search),
+          search: search,
+          stateOf: (candidate) => _uploadState(queue, candidate),
+          onAdd: _addUpload,
+          onOpen: (link) => unawaited(_openLink(link)));
+    }
+    if (words.runes.length > 160) {
+      return const CatalogNotice('Search with up to 160 characters');
+    }
+    final list = visit.list;
+    if (list == null) return const SizedBox.shrink();
+    return ListenableBuilder(
+        listenable: _podcasts,
+        builder: (_, __) => MusicResults(
+            key: ObjectKey(list),
+            list: list,
+            words: words,
+            emptyText: switch (visit.section) {
+              DiscoverSection.songs => DiscoverCopy.noSongs,
+              DiscoverSection.artists => DiscoverCopy.noArtists,
+              DiscoverSection.albums => DiscoverCopy.noAlbums,
+              _ => DiscoverCopy.noMatches,
+            },
+            onSearchUploads: () => visit.open(DiscoverSection.uploads),
+            onSearchPodcasts: _podcasts.configured
+                ? () => visit.open(DiscoverSection.podcasts)
+                : null));
+  }
+
+  /// Before any words: suggestions, then new releases where a catalog is
+  /// published.
+  Widget _blank() {
+    final catalog = _catalog;
+    bool current() =>
+        mounted &&
+        identical(catalog, _catalog) &&
+        catalog.isCurrent &&
+        !_assistMode &&
+        _queryController.text.trim().isEmpty;
+    final personal = PersonalPicksSection(
+        key: _personalVisit,
+        api: catalog,
+        current: current,
+        openOriginal: widget.externalUrlLauncher,
+        findSources: (song) {
+          if (!current()) return;
+          final text =
+              [song.artist, song.displayTitle].whereType<String>().join(' ');
+          _queryController.text = text;
+          _runSearch(query: text, uploads: true);
+        });
+    if (_noCatalog) {
+      return ListView(padding: EdgeInsets.zero, children: [personal]);
+    }
+    return CatalogBrowser(
+        key: ObjectKey(catalog),
+        catalog: catalog,
+        query: '',
+        current: current,
+        personal: personal,
+        openOriginal: widget.externalUrlLauncher,
+        onUnavailable: () {
+          if (mounted && !catalog.indexed) {
+            setState(() => _blankUnavailable = true);
+          }
+        });
+  }
+
+  UploadState _uploadState(QueueProvider queue, DiscoveryCandidate candidate) {
+    final key = _candidateKey(candidate);
+    if (_pendingCandidateKeys.contains(key)) return UploadState.adding;
+    final track = _queuedTrackFor(queue, candidate);
+    return switch (track?.queueStatus) {
+      // It is in the Library once it has a track, not when a job is accepted.
+      TrackQueueStatus.playable when _libraryTrackId(track) != null =>
+        UploadState.added,
+      TrackQueueStatus.failed => UploadState.failed,
+      null =>
+        _failedUploads.contains(key) ? UploadState.failed : UploadState.idle,
+      _ => UploadState.adding,
+    };
+  }
+
+  final _failedUploads = <String>{};
+  final _usedSelections = <String>{};
+
+  Future<void> _addUpload(FoundUpload upload) async {
+    final key = _candidateKey(upload.candidate);
+    final queue = context.read<QueueProvider>();
+    final search = _visit.uploads;
+    final catalog = _catalog;
+    if (search == null || _pendingCandidateKeys.contains(key)) return;
+    setState(() {
+      _pendingCandidateKeys.add(key);
+      _failedUploads.remove(key);
+    });
+    try {
+      if (_queuedTrackFor(queue, upload.candidate) case final failed?) {
+        await queue.retryTrack(failed);
+        return;
+      }
+      var selection = upload.selection;
+      var candidate = upload.candidate;
+      if (selection == null ||
+          !selection.isPresent ||
+          selection.isExpired ||
+          _usedSelections.contains(selection.sessionId)) {
+        final fresh = await search.renew(upload);
+        selection = fresh?.selection;
+        candidate = fresh?.candidate ?? candidate;
+      }
+      if (!mounted || !catalog.isCurrent) return;
+      if (selection == null || !selection.isPresent) {
+        throw StateError('No selection for this upload');
+      }
+      _usedSelections.add(selection.sessionId);
+      final decision = await catalog.client.createSourceSelection(
+          sessionId: selection.sessionId,
+          candidateId: candidate.candidateId,
+          action: SourceSelectionAction.selected);
+      await queue.addSourceDecision(decision.id);
+    } catch (_) {
+      _failedUploads.add(key);
+    } finally {
+      if (mounted) {
+        setState(() => _pendingCandidateKeys.remove(key));
+        _ensurePolling();
+      }
+    }
+  }
+
+  Future<void> _openLink(Uri link) async {
+    try {
+      await (widget.externalUrlLauncher?.call(link) ??
+          launchUrl(link, mode: LaunchMode.externalApplication));
+    } catch (_) {
+      // The listener stays where they were either way.
+    }
   }
 
   void _findRecordings() {

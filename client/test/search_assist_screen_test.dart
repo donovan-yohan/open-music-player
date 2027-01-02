@@ -15,7 +15,7 @@ import 'package:open_music_player/models/queue_state.dart';
 import 'package:open_music_player/providers/queue_provider.dart';
 import 'package:provider/provider.dart';
 
-import 'support/catalog_fixture.dart' show oldCatalogRoute;
+import 'support/catalog_fixture.dart' show askAi, oldCatalogRoute;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -70,7 +70,7 @@ void main() {
       find.byKey(const ValueKey('search_assist_input')),
       prompt,
     );
-    await tester.tap(find.byKey(const ValueKey('search_ai_button')));
+    await askAi(tester);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
   }
@@ -177,6 +177,15 @@ void main() {
         assistEnvelope: _directUrlEnvelope,
       );
 
+      // The first search shows this is an older server.
+      await tester.enterText(
+        find.byKey(const ValueKey('search_assist_input')),
+        'porter robinson',
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
       // Stay in normal search; even a URL submitted with Enter stays normal.
       await tester.enterText(
         find.byKey(const ValueKey('search_assist_input')),
@@ -190,7 +199,7 @@ void main() {
       expect(find.text('Pasted Track'), findsNothing);
 
       // The inline sparkle is the only assist entry point.
-      await tester.tap(find.byKey(const ValueKey('search_ai_button')));
+      await askAi(tester);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
       expect(find.text('Pasted Track'), findsOneWidget);
@@ -471,7 +480,7 @@ void main() {
         find.byKey(const ValueKey('search_assist_input')),
         'porter robinson',
       );
-      await tester.tap(find.byKey(const ValueKey('search_ai_button')));
+      await askAi(tester);
       await tester.pump();
 
       // Request is in flight: spinner shown.
@@ -674,7 +683,10 @@ class _DiscoveryAdapter implements HttpClientAdapter {
       }
       return _json(assistEnvelope, statusCode: assistStatus);
     }
-    if (options.path.startsWith('/catalog/')) return oldCatalogRoute();
+    if (options.path.startsWith('/catalog/') ||
+        options.path.startsWith('/discover/')) {
+      return oldCatalogRoute();
+    }
     if (options.method == 'GET' && options.path == '/discovery/search') {
       return _json({
         'query': options.queryParameters['q'] ?? '',

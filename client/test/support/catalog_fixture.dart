@@ -3,8 +3,8 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:flutter_test/flutter_test.dart' show WidgetTester, fail;
+import 'package:flutter/foundation.dart' show ValueKey, kIsWeb;
+import 'package:flutter_test/flutter_test.dart' show WidgetTester, fail, find;
 import 'package:open_music_player/core/api/api_client.dart';
 import 'package:open_music_player/core/storage/secure_storage.dart';
 import 'package:open_music_player/core/storage/token_storage_backend.dart';
@@ -146,6 +146,19 @@ Map<String, dynamic> playlistDetail(
           {'id': id, 'title': 'Track $id', 'durationMs': 35000}
       ]
     };
+
+/// Ask AI lives in Discover's More menu. A server without `/discover/music`
+/// keeps its own button once the first search has shown that.
+Future<void> askAi(WidgetTester tester) async {
+  final ask = find.byKey(const ValueKey('search_ai_button'));
+  if (ask.evaluate().isEmpty) {
+    await tester.tap(find.byKey(const ValueKey('discover_more')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+  }
+  await tester.tap(ask);
+}
+
 // On Chrome, interop stream completion can require a browser task even if
 // no frame is scheduled yet. Pump real and fake turns, boundedly.
 Future<void> settleCatalog(WidgetTester tester) async {
@@ -167,7 +180,11 @@ Future<void> settleCatalog(WidgetTester tester) async {
 }
 
 class CatalogWire implements HttpClientAdapter {
-  CatalogWire(this.respond, {this.podcasts});
+  CatalogWire(this.respond, {this.podcasts, this.discover});
+
+  /// Answers `/discover/…`. Without it the server is an older one that has no
+  /// such route, and the older Discover takes over.
+  final FutureOr<ResponseBody> Function(RequestOptions)? discover;
   FutureOr<ResponseBody> Function(RequestOptions)? podcasts;
   final podcastRequests = <RequestOptions>[];
   final FutureOr<ResponseBody> Function(RequestOptions) respond;
@@ -182,7 +199,11 @@ class CatalogWire implements HttpClientAdapter {
       podcastRequests.add(o);
       return podcasts?.call(o) ?? oldCatalogRoute();
     }
+    if (o.path.startsWith('/discover/') && discover == null) {
+      return oldCatalogRoute();
+    }
     requests.add(o);
+    if (o.path.startsWith('/discover/')) return discover!(o);
     final reply = await respond(o);
     if (podcasts != null &&
         (o.path == '/catalog/search' || o.path == '/catalog/releases')) {

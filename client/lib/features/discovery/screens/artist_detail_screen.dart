@@ -1,8 +1,9 @@
 import 'package:flutter/material.dart';
 import '../../../core/api/api_client.dart';
+import '../../../core/api/catalog_api.dart' show ReleaseGroupId;
 import '../../../core/models/models.dart';
 import '../../../core/services/services.dart';
-import 'album_detail_screen.dart';
+import '../discover_navigation.dart';
 
 class ArtistDetailScreen extends StatefulWidget {
   final String artistMbid;
@@ -55,15 +56,11 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
     });
   }
 
-  void _navigateToAlbum(String mbid) {
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (context) => AlbumDetailScreen(
-          albumMbid: mbid,
-          apiClient: widget.apiClient,
-        ),
-      ),
-    );
+  // This list holds release groups, which the album route does not accept.
+  void _navigateToRelease(String mbid) {
+    final group = ReleaseGroupId.tryParse(mbid);
+    if (group == null) return;
+    openRelease(context, widget.apiClient, ReleaseByGroup(group));
   }
 
   @override
@@ -220,7 +217,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
             final release = _artist!.releases[index];
             return _ReleaseCard(
               release: release,
-              onTap: () => _navigateToAlbum(release.id),
+              onTap: () => _navigateToRelease(release.id),
             );
           },
           childCount: _artist!.releases.length,
