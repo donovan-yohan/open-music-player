@@ -366,6 +366,11 @@ func (h *RecordingAddHandlers) song(ctx context.Context, id, edition uuid.UUID, 
 			recording, err = h.Music.GetRecordingIdentity(music, id)
 		}
 	}
+	if onEdition == nil && recording == nil && !errors.Is(err, musicbrainz.ErrNotFound) {
+		if song, err := h.stored(ctx, id, edition, indexed); err != nil || song.EditionMBID != "" {
+			return song, err
+		}
+	}
 	identity := onEdition
 	var release *musicbrainz.RecordingRelease
 	switch {
@@ -405,6 +410,48 @@ func (h *RecordingAddHandlers) song(ctx context.Context, id, edition uuid.UUID, 
 	if song.Title == "" {
 		return recordingSong{}, errMusicUnavailable
 	}
+	return song, nil
+}
+
+// stored finds the song's edition, disc and position in the metadata file when
+// MusicBrainz can't be asked. Without an edition it takes the one that the
+// listener's album opens with. A song that the file can't place comes back
+// without an edition.
+func (h *RecordingAddHandlers) stored(ctx context.Context, id, edition uuid.UUID, indexed catalog.Record) (recordingSong, error) {
+	file, named := &metadataindex.ReleaseReader{Index: h.Index}, edition != uuid.Nil
+	if group, err := uuid.Parse(indexed.AlbumMBID); err == nil && !named {
+		page, err := file.BrowseReleaseGroupEditions(ctx, group, musicbrainz.DiscoverBrowseMaxLimit, 0)
+		if err != nil {
+			return recordingSong{}, nil
+		}
+		if first, ok := musicbrainz.DefaultEdition(page.Results); ok {
+			edition = uuid.MustParse(first.ReleaseMBID)
+		}
+	}
+	list, err := file.GetEditionTracklist(ctx, edition)
+	if err != nil {
+		return recordingSong{}, nil
+	}
+	at := slices.IndexFunc(list.Tracks, func(t musicbrainz.DiscoverEditionTrack) bool { return t.RecordingMBID == id.String() })
+	switch {
+	case at < 0 && named:
+		return recordingSong{}, errEditionMismatch
+	case at < 0:
+		return recordingSong{}, nil
+	}
+	track := list.Tracks[at]
+	if indexed.Title == "" { // from an album page: all there is to go by is the printed track
+		indexed = catalog.Record{Identity: catalog.Identity{Kind: catalog.Song, MBID: id.String(), Title: track.Title, Artist: track.Artist}}
+		if track.Duration != nil {
+			indexed.DurationMS = *track.Duration
+		}
+		for _, artist := range track.ArtistCredits {
+			indexed.ArtistMBIDs, indexed.Credits = append(indexed.ArtistMBIDs, artist.MBID), append(indexed.Credits, artist.Name)
+		}
+	}
+	indexed.Album, indexed.AlbumMBID = list.Title, list.ReleaseGroupMBID
+	song := indexedSong(h.Music, indexed)
+	song.EditionMBID, song.Disc, song.Track = list.ReleaseMBID, track.DiscPosition, track.TrackPosition
 	return song, nil
 }
 
