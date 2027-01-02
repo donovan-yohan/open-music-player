@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:dio/dio.dart' show ResponseBody;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:open_music_player/core/api/catalog_api.dart' show EditionId;
 import 'package:open_music_player/features/discovery/screens/album_detail_screen.dart';
 import 'package:open_music_player/features/discovery/screens/artist_detail_screen.dart';
 
@@ -16,7 +17,8 @@ void main() {
           .push(MaterialPageRoute(
         builder: (_) => kind == 'artist'
             ? ArtistDetailScreen(artistMbid: artistId, apiClient: wire.api)
-            : AlbumDetailScreen(albumMbid: albumId, apiClient: wire.api),
+            : AlbumDetailScreen(
+                edition: EditionId(albumId), apiClient: wire.api),
       ));
       await tester.pump();
       await tester.pump(const Duration(seconds: 1));

@@ -14,6 +14,8 @@ class SongListItem extends StatelessWidget {
       required this.title,
       required this.leading,
       this.fullRowArtwork = false,
+      this.actionCells = false,
+      this.focusNode,
       this.subtitle,
       this.trailing,
       this.analysis,
@@ -24,6 +26,11 @@ class SongListItem extends StatelessWidget {
 
   /// Leading is a cover in a square the height of the row, not an inset control.
   final bool fullRowArtwork;
+
+  /// Trailing is a run of full-size action cells that reach the row's edge.
+  /// Text that wraps then adds height below the cover instead of being cut.
+  final bool actionCells;
+  final FocusNode? focusNode;
   final Widget? subtitle;
   final Widget? trailing;
   final TrackAnalysis? analysis;
@@ -65,16 +72,16 @@ class SongListItem extends StatelessWidget {
                   style: theme.textTheme.bodySmall!, child: subtitle!),
           ],
         )),
-        const SizedBox(width: 8),
+        if (!actionCells) const SizedBox(width: 8),
         ConstrainedBox(
           key: const ValueKey('track_tile_trailing'),
           // Reserve 72px of title plus its 8px separation. Let short
           // readable values use the remainder instead of shrinking.
           constraints: BoxConstraints(
-              maxWidth: enlarged
+              maxWidth: enlarged && !actionCells
                   ? constraints.maxWidth * 0.60
                   : (constraints.maxWidth - 80).clamp(0, double.infinity)),
-          child: enlarged
+          child: enlarged && !actionCells
               ? Wrap(
                   alignment: WrapAlignment.end,
                   crossAxisAlignment: WrapCrossAlignment.center,
@@ -112,8 +119,10 @@ class SongListItem extends StatelessWidget {
       // Keep the standard pitch; allow two scaled single-line labels and their
       // inset to grow the row. One extent sizes both the row and the cover.
       final extent = fullArtworkExtent(context);
-      content = SizedBox(
-        height: extent,
+      content = ConstrainedBox(
+        constraints: BoxConstraints(
+            minHeight: extent,
+            maxHeight: actionCells ? double.infinity : extent),
         child: Row(children: [
           SizedBox.square(
             dimension: extent,
@@ -125,8 +134,11 @@ class SongListItem extends StatelessWidget {
           ),
           Expanded(
             child: Padding(
-              padding: EdgeInsetsDirectional.fromSTEB(
-                  desktop ? 8 : 12, vertical, horizontal, vertical),
+              padding: actionCells
+                  ? EdgeInsetsDirectional.fromSTEB(
+                      8, vertical / 2, 0, vertical / 2)
+                  : EdgeInsetsDirectional.fromSTEB(
+                      desktop ? 8 : 12, vertical, horizontal, vertical),
               child: details,
             ),
           ),
@@ -152,12 +164,14 @@ class SongListItem extends StatelessWidget {
       return _DesktopSongSurface(
           onTap: onTap,
           onLongPress: onLongPress,
+          focusNode: focusNode,
           foregroundRule: fullRowArtwork,
           child: content);
     }
     return InkWell(
       onTap: onTap,
       onLongPress: onLongPress,
+      focusNode: focusNode,
       child: fullRowArtwork
           ? DecoratedBox(
               position: DecorationPosition.foreground,
@@ -178,9 +192,11 @@ class _DesktopSongSurface extends StatefulWidget {
   const _DesktopSongSurface(
       {required this.child,
       required this.foregroundRule,
+      this.focusNode,
       this.onTap,
       this.onLongPress});
   final Widget child;
+  final FocusNode? focusNode;
   final bool foregroundRule;
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
@@ -244,6 +260,7 @@ class _DesktopSongSurfaceState extends State<_DesktopSongSurface> {
       onHighlightChanged: (_) => _updateInteraction(),
       onTap: widget.onTap,
       onLongPress: widget.onLongPress,
+      focusNode: widget.focusNode,
       canRequestFocus: actionable,
       borderRadius: BorderRadius.zero,
       overlayColor: const WidgetStatePropertyAll(Colors.transparent),

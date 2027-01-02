@@ -62,6 +62,7 @@ class ApiClient {
       bool guardAuthRefresh = false,
       bool catalogRequest = false,
       bool boundedStream = false,
+      bool readRefusals = false,
       bool retryAuthentication = true}) async {
     assert(!guardAuthRefresh || stillCurrent != null);
     final wire = _WireLifetime();
@@ -89,16 +90,20 @@ class ApiClient {
               headers: boundedStream ? {'Accept-Encoding': 'identity'} : null,
               followRedirects: catalogRequest ? false : followRedirects,
               receiveDataWhenStatusError: catalogRequest ? false : null,
-              validateStatus: catalogRequest &&
-                      ((method == 'GET' &&
-                              (path == '/catalog/search' ||
-                                  path == '/catalog/releases')) ||
-                          (method == 'POST' &&
-                              path == '/radio/recommendations' &&
-                              data is Map &&
-                              data['sources'] == 'catalog'))
-                  ? (status) => status == 200 || status == 404
-                  : null,
+              // The caller reads why a request was refused. A 401 still goes
+              // to the interceptor, which alone may refresh the session.
+              validateStatus: readRefusals
+                  ? (status) => status != null && status != 401
+                  : catalogRequest &&
+                          ((method == 'GET' &&
+                                  (path == '/catalog/search' ||
+                                      path == '/catalog/releases')) ||
+                              (method == 'POST' &&
+                                  path == '/radio/recommendations' &&
+                                  data is Map &&
+                                  data['sources'] == 'catalog'))
+                      ? (status) => status == 200 || status == 404
+                      : null,
               extra: extra));
       if (wire.window case final window?) {
         final body = response.data as ResponseBody;

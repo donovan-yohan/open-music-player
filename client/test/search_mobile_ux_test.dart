@@ -68,6 +68,7 @@ void main() {
       'old servers keep Song as default with provider sources in response order',
       (tester) async {
     await pumpSearch(tester);
+    await search(tester);
     expect(
         find.byKey(const ValueKey('search_result_tab_song')), findsOneWidget);
     expect(
@@ -76,8 +77,6 @@ void main() {
           .height,
       greaterThanOrEqualTo(48),
     );
-
-    await search(tester);
 
     expect(
         find.byKey(const ValueKey('search_sources_primary')), findsOneWidget);
@@ -169,7 +168,8 @@ class _SearchAdapter implements HttpClientAdapter {
     Stream<Uint8List>? requestStream,
     Future<void>? cancelFuture,
   ) async {
-    if (options.path.startsWith('/catalog/')) {
+    if (options.path.startsWith('/catalog/') ||
+        options.path.startsWith('/discover/')) {
       return oldCatalogRoute();
     }
     if (options.method == 'POST' && options.path == '/source-selections') {

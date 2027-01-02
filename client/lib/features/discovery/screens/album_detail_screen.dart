@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../../core/api/api_client.dart';
+import '../../../core/api/catalog_api.dart' show EditionId;
 import '../../../core/audio/playback_context.dart';
 import '../../../core/audio/playback_state.dart';
 import '../../../core/audio/queue_ordering.dart';
@@ -58,13 +59,15 @@ List<Map<String, dynamic>> albumPlaybackQueue(
   return playCollectionOrder(queue, shuffled: shuffle, random: random);
 }
 
+/// The page of a server without `/discover/releases`. It opens one edition.
+/// A release group's ID is not accepted by its route.
 class AlbumDetailScreen extends StatefulWidget {
-  final String albumMbid;
+  final EditionId edition;
   final ApiClient apiClient;
 
   const AlbumDetailScreen({
     super.key,
-    required this.albumMbid,
+    required this.edition,
     required this.apiClient,
   });
 
@@ -98,7 +101,7 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
     AlbumDetail? album;
     String? error;
     try {
-      album = await _browseService.getAlbum(widget.albumMbid);
+      album = await _browseService.getAlbum(widget.edition.value);
     } on ApiException catch (e) {
       error = e.message;
     } catch (_) {

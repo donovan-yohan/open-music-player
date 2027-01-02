@@ -25,8 +25,7 @@ import '../../core/services/playlist_import_service.dart';
 import '../../core/services/playlist_service.dart';
 import '../../shared/models/models.dart';
 import '../../shared/widgets/widgets.dart';
-import '../discovery/screens/album_detail_screen.dart';
-import '../discovery/screens/artist_detail_screen.dart';
+import '../discovery/discover_navigation.dart';
 import '../playlists/add_to_playlist.dart';
 import '../playlists/playlist_creation_dialog.dart';
 import 'library_filter_logic.dart';
@@ -1512,32 +1511,21 @@ class _LibraryTrackListTileState extends State<LibraryTrackListTile> {
       );
       return;
     }
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => ArtistDetailScreen(
-          artistMbid: mbid,
-          apiClient: widget.detailApiClient,
-        ),
-      ),
-    );
+    openArtist(context, widget.detailApiClient, mbid,
+        header: ArtistHeader(name: track.artist));
   }
 
   void _goToAlbumDetails() {
-    final mbid = track.mbReleaseId;
-    if (mbid == null || mbid.isEmpty) {
+    // A saved song names the edition it came from, not the release.
+    final edition = EditionId.tryParse(track.mbReleaseId);
+    if (edition == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const AppSnackBar(content: Text('No album details for this track')),
       );
       return;
     }
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => AlbumDetailScreen(
-          albumMbid: mbid,
-          apiClient: widget.detailApiClient,
-        ),
-      ),
-    );
+    openRelease(context, widget.detailApiClient, ReleaseByEdition(edition),
+        header: ReleaseHeader(title: track.album, artist: track.artist));
   }
 
   Future<void> _removeFromLibrary() async {

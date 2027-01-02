@@ -16,6 +16,7 @@ import 'catalog_fetch.dart'
     show temporaryCatalogUrl;
 
 part 'catalog_models.dart';
+part 'discover_api.dart';
 part 'catalog_audio.dart';
 part 'podcast_api.dart';
 part 'taste_api.dart';
@@ -122,6 +123,8 @@ final class CatalogApi {
     CancelToken? cancel,
     bool write = false,
     bool download = false,
+    Duration? budget,
+    Set<int>? accepts,
     required Future<T> Function(Response<ResponseBody> response) read,
   }) async {
     final token = cancel ?? CancelToken();
@@ -150,9 +153,10 @@ final class CatalogApi {
     final prepares = path.startsWith('/catalog/recordings/') &&
         (path.endsWith('/stream') ||
             (path.endsWith('/save') && body?['sourceId'] != null));
-    final budget = prepares ? preparationBudget : const Duration(seconds: 30);
+    final limit =
+        budget ?? (prepares ? preparationBudget : const Duration(seconds: 30));
     final deadline =
-        Timer(download ? transferBudget : budget, () => token.cancel());
+        Timer(download ? transferBudget : limit, () => token.cancel());
     try {
       final response = await client.sessionRequest<ResponseBody>(scope, path,
           method: body == null ? 'GET' : 'POST',
@@ -162,7 +166,9 @@ final class CatalogApi {
           responseType: ResponseType.stream,
           catalogRequest: true,
           boundedStream: download,
+          readRefusals: accepts != null,
           receiveTimeout: switch (path) {
+            _ when budget != null => budget,
             // The server can spend 15 seconds on paced MusicBrainz requests.
             _picksPath || _matchPath => const Duration(seconds: 20),
             _ when prepares => const Duration(seconds: 70),
@@ -184,6 +190,9 @@ final class CatalogApi {
         _check(active());
         return chunk;
       });
+      if (accepts != null && !accepts.contains(response.statusCode)) {
+        throw await _refusal(response);
+      }
       if (response.statusCode == 404) {
         final absent = await _indexAbsent(response);
         _check(active());
@@ -201,7 +210,7 @@ final class CatalogApi {
         throw ApiException('Catalog request failed', 404,
             errorCode: absent ? 'CATALOG_NOT_PUBLISHED' : null);
       }
-      if (response.statusCode != 200) _invalid();
+      if (!(accepts ?? const {200}).contains(response.statusCode)) _invalid();
       final result = await read(response);
       _check(active());
       consumed = true;
@@ -215,6 +224,15 @@ final class CatalogApi {
       }
       if (error.response case final response?) {
         sources(response.headers, status);
+      }
+      if (accepts != null &&
+          status == 0 &&
+          const {
+            DioExceptionType.connectionError,
+            DioExceptionType.connectionTimeout,
+            DioExceptionType.unknown
+          }.contains(error.type)) {
+        throw DiscoverException(DiscoverProblem.unreachable, 0);
       }
       throw ApiException('Catalog request failed', status);
     } finally {
@@ -232,12 +250,16 @@ final class CatalogApi {
     bool Function()? current,
     CancelToken? cancel,
     bool write = false,
+    Duration? budget,
+    Set<int>? accepts,
   }) =>
       _request(path,
           query: query,
           body: body,
           current: current,
           cancel: cancel,
+          budget: budget,
+          accepts: accepts,
           write: write, read: (response) async {
         if (response.headers
                 .value('content-type')

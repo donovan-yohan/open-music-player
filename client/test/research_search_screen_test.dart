@@ -15,6 +15,7 @@ import 'package:open_music_player/models/mix_plan.dart';
 import 'package:open_music_player/models/queue_state.dart';
 import 'package:open_music_player/providers/queue_provider.dart';
 import 'package:provider/provider.dart';
+import 'support/catalog_fixture.dart' show askAi;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -291,7 +292,7 @@ Future<void> _submitResearch(WidgetTester tester, String prompt) async {
     find.byKey(const ValueKey('search_assist_input')),
     prompt,
   );
-  await tester.tap(find.byKey(const ValueKey('search_ai_button')));
+  await askAi(tester);
   await tester.pump();
   await tester.pump();
 }

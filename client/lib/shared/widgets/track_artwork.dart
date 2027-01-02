@@ -18,6 +18,8 @@ class TrackArtwork extends StatelessWidget {
     this.fit = BoxFit.cover,
     this.borderRadius = const BorderRadius.all(Radius.circular(4)),
     this.cacheKey,
+    this.onFailed,
+    this.fadeIn,
   });
 
   factory TrackArtwork.fromTrack(
@@ -49,6 +51,10 @@ class TrackArtwork extends StatelessWidget {
   final BorderRadius borderRadius;
   final String? cacheKey;
 
+  /// Lets a caller with a second cover try it. The tile shows either way.
+  final VoidCallback? onFailed;
+  final Duration? fadeIn;
+
   @override
   Widget build(BuildContext context) {
     if (width == null && height == null) {
@@ -69,6 +75,7 @@ class TrackArtwork extends StatelessWidget {
     final placeholder = _ArtworkPlaceholder(
       width: width,
       height: height,
+      borderRadius: borderRadius,
       cacheKey: cacheKey,
     );
     if (imageURL == null || imageURL.isEmpty || kind == TrackArtworkKind.none) {
@@ -92,6 +99,9 @@ class TrackArtwork extends StatelessWidget {
           fit: fit,
           memCacheWidth: _cacheDimension(width),
           memCacheHeight: _cacheDimension(height),
+          fadeInDuration: fadeIn ?? const Duration(milliseconds: 500),
+          errorListener: onFailed == null ? null : (_) => onFailed!(),
+          useOldImageOnUrlChange: onFailed != null,
           placeholder: (_, __) => placeholder,
           errorWidget: (_, __, ___) => placeholder,
         ),
@@ -111,11 +121,13 @@ class _ArtworkPlaceholder extends StatelessWidget {
   const _ArtworkPlaceholder({
     required this.width,
     required this.height,
+    required this.borderRadius,
     required this.cacheKey,
   });
 
   final double? width;
   final double? height;
+  final BorderRadius borderRadius;
   final String? cacheKey;
 
   @override
@@ -127,7 +139,7 @@ class _ArtworkPlaceholder extends StatelessWidget {
       height: height,
       decoration: BoxDecoration(
         color: colors.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(4),
+        borderRadius: borderRadius,
       ),
       child: Icon(Icons.music_note, color: colors.outline),
     );

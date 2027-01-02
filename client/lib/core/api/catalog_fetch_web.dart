@@ -56,7 +56,8 @@ Future<ResponseBody> fetchCatalog(
   }
   // Fetch resolves at response headers, not at socket connection. A recording
   // can still be preparing after the connection has already succeeded.
-  final headerTimeout = (options.path.startsWith('/catalog/recordings/')
+  final headerTimeout = (options.path.startsWith('/catalog/recordings/') ||
+              options.path.startsWith('/discover/')
           ? options.receiveTimeout
           : options.connectTimeout) ??
       const Duration(seconds: 10);

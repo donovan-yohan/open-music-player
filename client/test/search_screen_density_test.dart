@@ -122,7 +122,8 @@ class _SearchResultAdapter implements HttpClientAdapter {
     Stream<Uint8List>? requestStream,
     Future<void>? cancelFuture,
   ) async {
-    if (options.path.startsWith('/catalog/')) return oldCatalogRoute();
+    if (options.path.startsWith('/catalog/') ||
+        options.path.startsWith('/discover/')) return oldCatalogRoute();
     if (options.method == 'GET' && options.path == '/discovery/search') {
       return _jsonResponse({
         'query': options.queryParameters['q'] ?? 'porter robinson',
