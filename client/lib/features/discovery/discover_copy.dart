@@ -74,6 +74,7 @@ abstract final class DiscoverCopy {
   static String addedSpoken(String song) => 'In Library: $song';
   static String moreFor(String song, [String? artist, String? version]) =>
       'More for ${_list([song, artist, version])}';
+  static const noPicksYet = 'Save a song and picks for you show up here.';
   static const needsSource = 'Needs a source';
   static String needsSourceSpoken(String song) => '$needsSource: $song';
   static const couldNotAdd = 'Couldn’t add';
@@ -158,6 +159,14 @@ abstract final class DiscoverCopy {
   static const useSource = 'Use this source';
   static const addsToLibrary = 'Adds to Library';
   static const useSourceSpoken = '$useSource, adds to Library';
+  static const replacesCopy = 'Replaces your copy';
+  static String replaceSpoken(String song) =>
+      '$useSource, replaces your copy of $song';
+  static const alreadyYours = 'Already your copy';
+  static String replaced(String song) => 'Replaced $song';
+  static const couldNotReplace = 'Couldn’t replace';
+  static String couldNotReplaceSong(String song) =>
+      '$couldNotReplace $song. Your copy is still here.';
   static String providerFailed(UploadProvider p) =>
       'Couldn’t search ${provider(p)}';
   static const bothFailed = 'Couldn’t search YouTube or SoundCloud';

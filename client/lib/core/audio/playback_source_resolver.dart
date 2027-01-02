@@ -54,6 +54,24 @@ class PlaybackSourceResolver {
         _cacheManager = cacheManager,
         _accountIdProvider = accountIdProvider;
 
+  final _replaced = <int, Map<String, dynamic>>{};
+
+  /// The Library keeps [copy] where it kept track [from]. Lists read before
+  /// that still name the old one, whose audio is no longer theirs to play.
+  void replaceTrack(int from, Map<String, dynamic> copy) {
+    _replaced
+      ..remove(readTrackId(copy))
+      ..[from] = copy;
+  }
+
+  void forgetReplacedTracks() => _replaced.clear();
+  bool isReplaced(String id) => _replaced.containsKey(int.tryParse(id));
+
+  Map<String, dynamic> _current(Map<String, dynamic> track) {
+    final next = _replaced[readTrackId(track)];
+    return next == null ? track : _current(next);
+  }
+
   /// Resolves [tracks] (in order) into playable media items. Signed descriptors
   /// are requested only for tracks lacking a valid local artifact.
   /// Only startup restore supplies [savedPlaylistDownloadDurations]. Raw
@@ -87,7 +105,7 @@ class PlaybackSourceResolver {
           onSplitEntered: onSplitEntered);
 
   Future<({List<MediaItem> items, int startIndex})> _resolveQueue(
-    List<Map<String, dynamic>> tracks, {
+    List<Map<String, dynamic>> requested, {
     required int startIndex,
     required bool Function()? stillCurrent,
     void Function()? onSplitEntered,
@@ -102,7 +120,10 @@ class PlaybackSourceResolver {
         (stillCurrent?.call() ?? true) && (authoredScope?.isCurrent ?? true);
     const empty = (items: <MediaItem>[], startIndex: 0);
     final likedAccountId = await _accountIdProvider?.call();
-    if (!allowed() || tracks.isEmpty) return empty;
+    if (!allowed() || requested.isEmpty) return empty;
+    final tracks = _replaced.isEmpty
+        ? requested
+        : [for (final track in requested) _current(track)];
     final trackIds = tracks.map(readTrackId).toList();
 
     // Local-first: resolve on-device artifacts before any network call.

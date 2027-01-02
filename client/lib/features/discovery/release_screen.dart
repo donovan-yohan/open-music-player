@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/material.dart';
+import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/api/api_client.dart';
@@ -51,6 +52,12 @@ class _ReleaseScreenState extends State<ReleaseScreen> {
   @override
   void initState() {
     super.initState();
+    _adds.addListener(_measure);
+    _enter();
+  }
+
+  void _enter() {
+    _group = _wanted = _older = _page = null;
     switch (widget.release) {
       case ReleaseByGroup(:final id):
         _group = id;
@@ -60,8 +67,65 @@ class _ReleaseScreenState extends State<ReleaseScreen> {
     unawaited(_load());
   }
 
+  /// The router keeps one page for whichever release its address names.
+  @override
+  void didUpdateWidget(ReleaseScreen old) {
+    super.didUpdateWidget(old);
+    final same = switch ((old.release, widget.release)) {
+      (ReleaseByGroup(id: final was), ReleaseByGroup(:final id)) =>
+        id == was || id == _group,
+      (ReleaseByEdition(id: final was), ReleaseByEdition(:final id)) =>
+        id == was,
+      _ => false,
+    };
+    if (!same) _enter();
+  }
+
+  GoRouter? _router;
+
+  /// A merged release is the one it became, in its address too. That waits
+  /// for as long as another page is on top.
+  void _rename() {
+    _router?.routerDelegate.removeListener(_renameSoon);
+    _router = null;
+    final group = _page?.group;
+    if (!mounted || group == null) return;
+    if (widget.release case ReleaseByGroup(:final id) when id != group) {
+      if (renameRelease(context, id, group, widget.header)) return;
+      _router = GoRouter.of(context)..routerDelegate.addListener(_renameSoon);
+    }
+  }
+
+  void _renameSoon() =>
+      WidgetsBinding.instance.addPostFrameCallback((_) => _rename());
+
+  DiscoverAdds get _adds => DiscoverAdds.of(_api);
+
+  /// Saved songs are as long as their own files.
+  void _measure({bool again = false}) {
+    final page = _page;
+    if (page == null) return;
+    unawaited(_adds.measure(
+        page.tracks
+            .map((track) => _song(page, track))
+            .nonNulls
+            .map(_adds.trackOf)
+            .nonNulls,
+        album: page.title,
+        again: again));
+  }
+
+  int? _lengthOf(ReleasePage page, ReleaseTrack track) {
+    final song = _song(page, track);
+    return song == null
+        ? track.durationMs
+        : _adds.lengthOf(_adds.trackOf(song), track.durationMs);
+  }
+
   @override
   void dispose() {
+    _router?.routerDelegate.removeListener(_renameSoon);
+    _adds.removeListener(_measure);
     _request?.cancel();
     super.dispose();
   }
@@ -75,7 +139,10 @@ class _ReleaseScreenState extends State<ReleaseScreen> {
       _group = group;
       final page = await _ask((request) => _api.release(group,
           edition: _wanted, current: request.current, cancel: request.cancel));
+      _group = page.group;
       setState(() => _page = page);
+      _measure(again: true);
+      _rename();
     } on _Superseded {
       return;
     } catch (error) {
@@ -170,7 +237,9 @@ class _ReleaseScreenState extends State<ReleaseScreen> {
         playback,
         () => playback.playQueue([
               for (final song in saved)
-                song.payload(DiscoverAdds.of(_api).trackOf(song)!)
+                song.payload(_adds.trackOf(song)!,
+                    lengthMs:
+                        _adds.lengthOf(_adds.trackOf(song), song.durationMs))
             ],
                 context: PlaybackContext(
                     kind: PlaybackContextKind.album,
@@ -183,7 +252,7 @@ class _ReleaseScreenState extends State<ReleaseScreen> {
     if (_older case final edition?) {
       return AlbumDetailScreen(edition: edition, apiClient: widget.client);
     }
-    final adds = DiscoverAdds.of(_api);
+    final adds = _adds;
     return ListenableBuilder(
         listenable: adds, builder: (context, _) => _content(context, adds));
   }
@@ -264,7 +333,7 @@ class _ReleaseScreenState extends State<ReleaseScreen> {
     if (_shown) {
       final lengths = page!.tracks
           .where((track) => track.counted)
-          .map((track) => track.durationMs)
+          .map((track) => _lengthOf(page, track))
           .toList();
       // The server counts songs. Rows can also be data or hidden tracks.
       final songs = page.edition.trackCount ?? 0;
@@ -567,9 +636,8 @@ class _TrackRow extends StatelessWidget {
     final wide = discoverWide(context);
     final large = discoverLargeText(context);
     final number = track.number ?? '${track.position}';
-    final length = track.durationMs == null
-        ? null
-        : DiscoverCopy.length(track.durationMs!);
+    final ms = control == null ? track.durationMs : control.durationMs;
+    final length = ms == null ? null : DiscoverCopy.length(ms);
     final cannot = song == null;
     final status = cannot ? DiscoverCopy.cannotAdd : control?.status;
     final row = DiscoverTap(
@@ -590,15 +658,13 @@ class _TrackRow extends StatelessWidget {
                   child: Semantics(
                       label: cannot
                           ? DiscoverCopy.spoken([
-                              DiscoverCopy.trackSpoken(
-                                  number, track.title, track.durationMs),
+                              DiscoverCopy.trackSpoken(number, track.title, ms),
                               DiscoverCopy.cannotAddSpoken(track.title)
                             ])
                           : DiscoverCopy.spoken([
-                              DiscoverCopy.trackSpoken(
-                                  number, track.title, track.durationMs),
+                              DiscoverCopy.trackSpoken(number, track.title, ms),
                               artist,
-                              status
+                              control?.spokenStatus
                             ]),
                       excludeSemantics: true,
                       child: Padding(

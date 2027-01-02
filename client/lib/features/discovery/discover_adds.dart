@@ -10,12 +10,15 @@ enum AddPhase { adding, needsSource, failed, added }
 /// One song on its way into the Library. It keeps the song's own facts, so a
 /// download that fails later is still that song.
 class SongAdd {
-  SongAdd._(this.song, this.phase, {this.url});
+  SongAdd._(this.song, this.phase, {this.url, this.replaces});
   final DiscoverSong song;
   AddPhase phase;
 
   /// The upload the listener chose, if they chose one.
   final String? url;
+
+  /// The copy this one takes the place of. It stays until this one is saved.
+  int? replaces;
   int? trackId;
   String? _job;
   bool _imported = false;
@@ -24,6 +27,10 @@ class SongAdd {
   /// also while it is tried again.
   bool get inImports => (_imported || _job != null) && phase != AddPhase.added;
 }
+
+/// The server's answer to an Add. [already] means the chosen upload is the one
+/// the Library has. Neither means it was accepted.
+typedef AddAnswer = ({DiscoverException? refusal, bool already});
 
 /// What this account is adding, shared by every page that shows the song. The
 /// account's own copies come from the server; a song is only ever called added
@@ -37,8 +44,18 @@ class DiscoverAdds extends ChangeNotifier {
 
   final CatalogApi api;
   final _adds = <String, SongAdd>{};
+
+  /// Each song's copy as last heard, and where the copies went that gave way
+  /// to another. Pages read before that still name the old one.
+  final _tracks = <String, int>{};
+  final _replaced = <int, int>{};
   final _removed = <int>{};
-  Timer? _poll;
+  Timer? _poll, _askAgain;
+  bool _restored = false, _restoring = false;
+  int _restores = 0;
+
+  /// The newest download known for each song, to tell a new one from it.
+  final _lastJob = <String, String>{};
   int _quiet = 0;
   int _listeners = 0;
 
@@ -52,10 +69,60 @@ class DiscoverAdds extends ChangeNotifier {
 
   /// The copy this account plays, from the page's own answer or from an Add
   /// that finished since.
-  int? trackOf(DiscoverSong song) {
-    final known = song.trackId;
-    if (known != null && !_removed.contains(known)) return known;
-    return _adds[song.mbid]?.trackId;
+  int? trackOf(DiscoverSong song) =>
+      _live(song.trackId) ?? _live(_tracks[song.mbid]);
+
+  int? _live(int? trackId) {
+    var track = trackId;
+    while (_replaced[track] != null) {
+      track = _replaced[track];
+    }
+    return _removed.contains(track) ? null : track;
+  }
+
+  /// Each copy's own length. A file is often not as long as the catalog says.
+  final _lengths = <int, int>{};
+  final _measuring = <int>{};
+  final _measured = <int>{};
+
+  /// The length to show for a song of [catalogMs] that is saved as [track].
+  /// Null while its own is on the way, because the catalog's may be wrong.
+  int? lengthOf(int? track, int? catalogMs) => track == null
+      ? catalogMs
+      : _lengths[track] ?? (_measuring.contains(track) ? null : catalogMs);
+
+  /// Asks for the lengths of [tracks] that are not known yet, an [album]'s at
+  /// once as far as the Library files them under it. One that gave no answer is
+  /// asked for [again] only when the listener does something new.
+  Future<void> measure(Iterable<int> tracks,
+      {String? album, bool again = true}) async {
+    final unknown = tracks
+        .where((track) =>
+            !_lengths.containsKey(track) &&
+            !_measuring.contains(track) &&
+            (again || !_measured.contains(track)))
+        .toSet();
+    if (unknown.isEmpty || !api.isCurrent) return;
+    _measuring.addAll(unknown);
+    _measured.addAll(unknown);
+    bool current() => api.isCurrent;
+    try {
+      if (album != null && album.isNotEmpty && unknown.length > 1) {
+        _lengths.addAll(await api.savedLengths(album: album, current: current));
+      }
+      await Future.wait([
+        for (final track in unknown)
+          if (!_lengths.containsKey(track))
+            api
+                .savedLengths(trackId: track, current: current)
+                .then(_lengths.addAll)
+      ]);
+    } catch (_) {
+      // The catalog's length is the next best.
+    } finally {
+      _measuring.removeAll(unknown);
+      if (api.isCurrent) notifyListeners();
+    }
   }
 
   /// Songs whose download was accepted and is not done, newest first.
@@ -69,7 +136,97 @@ class DiscoverAdds extends ChangeNotifier {
   SongAdd? _news;
   Timer? _newsEnds;
 
+  /// A copy that could not be replaced. It is said until the listener has
+  /// dealt with it, because the song itself looks as it did before.
+  SongAdd? get unreplaced => _unreplaced;
+  SongAdd? _unreplaced;
+  void dismiss() {
+    _unreplaced = null;
+    notifyListeners();
+  }
+
+  /// Takes up what the server went on adding while the app was away. Ordinary
+  /// links have no song and stay as they are.
+  Future<void> _restore() async {
+    if (_restored || _restoring || !api.isCurrent) return;
+    _restoring = true;
+    try {
+      final jobs = await api.recordingDownloads(current: () => api.isCurrent);
+      _restored = true;
+      final found = <SongAdd>[];
+      for (final job in jobs.values.toList()
+        ..sort((a, b) => a.at.compareTo(b.at))) {
+        _lastJob.putIfAbsent(job.mbid, () => job.jobId);
+        if (job.complete ||
+            _adds.containsKey(job.mbid) ||
+            _tracks.containsKey(job.mbid)) {
+          continue;
+        }
+        found.add(_adds[job.mbid] = SongAdd._(DiscoverSong.download(api, job),
+            job.failed ? AddPhase.failed : AddPhase.adding,
+            url: job.url)
+          .._job = job.jobId
+          .._imported = true);
+      }
+      if (found.isEmpty) return;
+      notifyListeners();
+      // Known before a download can finish, so the player can move on with it.
+      await Future.wait(found.map(_findCopy));
+      if (!api.isCurrent) return;
+      notifyListeners();
+      _quiet = 0;
+      _schedule();
+    } catch (_) {
+      if (!_restored && _listeners > 0 && api.isCurrent && _restores < 4) {
+        _askAgain = Timer(Duration(seconds: 3 << _restores++), _restore);
+      }
+    } finally {
+      _restoring = false;
+    }
+  }
+
+  Future<void> _findCopy(SongAdd add) async {
+    final song = add.song;
+    try {
+      final track =
+          await api.copyOf(song.mbid, song.title, current: () => api.isCurrent);
+      if (track == null || !identical(_adds[song.mbid], add)) return;
+      _tracks.putIfAbsent(song.mbid, () => track);
+      if (add.url != null) {
+        add.replaces = track;
+      } else if (add.phase == AddPhase.failed) {
+        // It got there some other way.
+        _adds.remove(song.mbid);
+      }
+    } catch (_) {
+      // A page that lists the song will name its copy.
+    }
+  }
+
+  /// A reply that never came may still have been a yes. The server lists the
+  /// download then.
+  Future<bool> _wasAccepted(SongAdd add) async {
+    try {
+      final job = (await api.recordingDownloads(
+          current: () => api.isCurrent))[add.song.mbid];
+      if (job == null ||
+          job.jobId == _lastJob[add.song.mbid] ||
+          job.failed ||
+          job.complete && !_restored) {
+        return false;
+      }
+      add._job = _lastJob[add.song.mbid] = job.jobId;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   void _tell(SongAdd add) {
+    if (add.phase == AddPhase.failed && add.replaces != null) {
+      _unreplaced = add;
+      return;
+    }
     _news = add;
     _newsEnds?.cancel();
     _newsEnds = Timer(const Duration(seconds: 4), () {
@@ -81,23 +238,28 @@ class DiscoverAdds extends ChangeNotifier {
   /// The listener took a track out of the Library.
   void removed(int trackId) {
     _removed.add(trackId);
+    _tracks.removeWhere((_, track) => track == trackId);
     _adds.removeWhere((_, add) => add.trackId == trackId);
+    for (final add in _adds.values) {
+      if (add.replaces == trackId) add.replaces = null;
+    }
+    if (_unreplaced?.replaces == null) _unreplaced = null;
     notifyListeners();
   }
 
-  /// Adds [song] from [url], or from whatever the server matches. Null means
-  /// it was accepted. Nothing here repeats the request by itself.
+  /// Adds [song] from [url], or from whatever the server matches. Nothing here
+  /// repeats the request by itself.
   ///
-  /// Another upload may be picked while one is still downloading. The server
-  /// then ends the older download and calls it failed, so only the newest pick
-  /// is ever followed.
-  Future<DiscoverException?> add(DiscoverSong song, {String? url}) async {
+  /// A chosen upload is always sent: only the server knows whether it is the
+  /// one already there. It may be chosen while another one is downloading. The
+  /// server then ends the older download, so only the newest pick is followed.
+  Future<AddAnswer> add(DiscoverSong song, {String? url}) async {
+    const accepted = (refusal: null, already: false);
     final before = _adds[song.mbid];
     final older = before?.phase == AddPhase.adding ? before : null;
-    if (!api.isCurrent || older != null && (url == null || url == older.url)) {
-      return null;
-    }
-    final add = SongAdd._(song, AddPhase.adding, url: url)
+    if (!api.isCurrent || older != null && url == null) return accepted;
+    final add = SongAdd._(song, AddPhase.adding,
+        url: url, replaces: url == null ? null : trackOf(song))
       .._imported = before?.inImports ?? false;
     _follow(add);
     bool newest() => identical(_adds[song.mbid], add);
@@ -109,22 +271,30 @@ class DiscoverAdds extends ChangeNotifier {
           current: () => api.isCurrent);
       // Kept even when a newer pick is out: a refused one brings this back.
       add._job = receipt.jobId;
+      if (receipt.jobId case final job?) _lastJob[song.mbid] = job;
       if (receipt.trackId case final track?) {
         add
           ..trackId = track
           ..phase = AddPhase.added;
-        if (newest()) _finish(add, track);
+        if (newest()) {
+          _keep(add, track);
+          if (url == null) _tell(add);
+          notifyListeners();
+        }
+        return (refusal: null, already: url != null);
       }
-      if (!newest()) return null;
-      _quiet = 0;
-      _schedule();
-      notifyListeners();
-      return null;
+      _sent(add, older);
+      return accepted;
     } catch (error) {
-      if (!api.isCurrent) return null;
+      if (!api.isCurrent) return accepted;
       final refusal = error is DiscoverException
           ? error
           : DiscoverException(DiscoverProblem.unavailable, 0);
+      if (refusal.errorCode == null && await _wasAccepted(add)) {
+        _sent(add, older);
+        return accepted;
+      }
+      if (!api.isCurrent) return accepted;
       // A chosen upload that would not add leaves the song still in need of
       // one. The sheet says which upload it was.
       add.phase = url != null && before?.phase == AddPhase.needsSource ||
@@ -132,33 +302,87 @@ class DiscoverAdds extends ChangeNotifier {
                   .contains(refusal.problem)
           ? AddPhase.needsSource
           : AddPhase.failed;
-      if (!newest()) return null;
-      // Refused, so the earlier download goes on. A reply that never came may
-      // have been a yes, and then the earlier one is over.
-      if (older != null && refusal.errorCode != null) {
+      final answer = (refusal: refusal, already: false);
+      if (!newest()) return answer;
+      // Refused, so everything is as it was: an earlier download goes on, and
+      // a saved copy is still the copy. A reply that never came may have been
+      // a yes, and then the earlier one is over.
+      if (refusal.errorCode != null &&
+          (older != null || add.replaces != null)) {
         _quiet = 0;
-        _follow(older);
+        if (before == null) {
+          _adds.remove(song.mbid);
+        } else {
+          _follow(before);
+          if (before.phase == AddPhase.failed) _tell(before);
+        }
         _schedule();
-      } else {
-        notifyListeners();
+      } else if (add.replaces != null) {
+        _tell(add);
       }
-      return refusal;
+      notifyListeners();
+      return answer;
+    }
+  }
+
+  void _sent(SongAdd add, SongAdd? older) {
+    if (!identical(_adds[add.song.mbid], add)) return;
+    _quiet = 0;
+    _schedule();
+    notifyListeners();
+    if (older?._job case final job?) unawaited(_lookBack(add, job));
+  }
+
+  /// The download [add] took over from may have finished just before that, and
+  /// then there is a copy to play until [add] is there.
+  Future<void> _lookBack(SongAdd add, String job) async {
+    bool current() =>
+        api.isCurrent &&
+        identical(_adds[add.song.mbid], add) &&
+        add.phase == AddPhase.adding;
+    try {
+      final found = await api.addJob(job, current: current);
+      if (!current() || found.status != 'complete' || found.trackId == null) {
+        return;
+      }
+      _save(add.song, found.trackId!, add.replaces);
+      add.replaces = found.trackId;
+      notifyListeners();
+    } catch (_) {
+      // Not knowing costs only the older copy's Play.
     }
   }
 
   void _follow(SongAdd add) {
     if (_news?.song.mbid == add.song.mbid) _news = null;
+    if (_unreplaced?.song.mbid == add.song.mbid) _unreplaced = null;
     _adds
       ..remove(add.song.mbid)
       ..[add.song.mbid] = add;
     notifyListeners();
   }
 
-  void _finish(SongAdd add, int track) {
+  void _keep(SongAdd add, int track) {
     add
       ..trackId = track
       ..phase = AddPhase.added;
+    _save(add.song, track, add.replaces);
+  }
+
+  /// From now on [track] is the song's copy wherever [old] was.
+  void _save(DiscoverSong song, int track, int? old) {
+    final was = old ?? trackOf(song);
     _removed.remove(track);
+    // A shared upload chosen again can come back under its first ID.
+    _replaced.remove(track);
+    _tracks[song.mbid] = track;
+    if (was == track) return;
+    if (was != null) _replaced[was] = track;
+    api.savedCopies.value = (mbid: song.mbid, trackId: track, replaced: was);
+  }
+
+  void _finish(SongAdd add, int track) {
+    _keep(add, track);
     _tell(add);
   }
 
@@ -212,9 +436,13 @@ class DiscoverAdds extends ChangeNotifier {
     if (api.isCurrent) return;
     api.scope.changes.removeListener(_account);
     _poll?.cancel();
+    _askAgain?.cancel();
     _newsEnds?.cancel();
-    _news = null;
+    _news = _unreplaced = null;
+    _lastJob.clear();
     _adds.clear();
+    _tracks.clear();
+    _lengths.clear();
     notifyListeners();
   }
 
@@ -225,6 +453,7 @@ class DiscoverAdds extends ChangeNotifier {
     if (++_listeners == 1) {
       _quiet = 0;
       _schedule();
+      unawaited(_restore());
     }
   }
 
@@ -234,6 +463,7 @@ class DiscoverAdds extends ChangeNotifier {
     if (--_listeners > 0) return;
     _listeners = 0;
     _poll?.cancel();
+    _askAgain?.cancel();
     _newsEnds?.cancel();
     _news = null;
   }

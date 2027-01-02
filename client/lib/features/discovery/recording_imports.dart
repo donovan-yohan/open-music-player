@@ -28,7 +28,9 @@ class RecordingImports extends StatelessWidget {
   Widget _row(BuildContext context, DiscoverAdds adds, SongAdd add) {
     final song = add.song;
     final failed = add.phase == AddPhase.failed;
-    final status = failed ? DiscoverCopy.couldNotAdd : null;
+    final problem = add.replaces != null
+        ? DiscoverCopy.couldNotReplaceSong(song.title)
+        : DiscoverCopy.couldNotAddSong(song.title);
     return DiscoverRow(
         key: ValueKey(('recording_import', song.mbid)),
         cover: DiscoverCover(song.covers),
@@ -38,12 +40,16 @@ class RecordingImports extends StatelessWidget {
           song.artist,
           song.album,
           DiscoverCopy.spokenLength(song.durationMs),
-          if (failed) DiscoverCopy.couldNotAddSong(song.title)
+          if (failed) problem
         ]),
         lines: [
           DiscoverCopy.dots([song.artist, song.album])
         ],
-        status: status,
+        status: !failed
+            ? null
+            : add.replaces != null
+                ? problem
+                : DiscoverCopy.couldNotAdd,
         actions: failed
             ? [
                 DiscoverIconButton(

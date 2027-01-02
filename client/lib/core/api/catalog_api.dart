@@ -21,6 +21,10 @@ part 'catalog_audio.dart';
 part 'podcast_api.dart';
 part 'taste_api.dart';
 
+/// A song's copy in the Library and, when it took the place of another one,
+/// the track that is gone.
+typedef SavedCopy = ({String mbid, int trackId, int? replaced});
+
 /// One authenticated lifetime. Keep only the last disposition so already open
 /// lists and the listening bar can update without re-running a search.
 final class CatalogApi {
@@ -62,6 +66,9 @@ final class CatalogApi {
       error.errorCode == 'CATALOG_NOT_PUBLISHED';
 
   final changes = ValueNotifier<CatalogChange?>(null);
+
+  /// The copy a song added from Discover was last saved as.
+  final savedCopies = ValueNotifier<SavedCopy?>(null);
   ({Object owner, Future<PersonalPicks> result})? _picksRead;
   ({String revision, Future<void> settled})? _artistMatch;
   final _musicRoute = ValueNotifier<bool?>(null);

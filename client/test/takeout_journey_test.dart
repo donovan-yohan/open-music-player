@@ -376,8 +376,10 @@ void main() {
       expect(find.text('Find sources'), findsNWidgets(2));
       expect(find.byTooltip('Keep in Library'), findsNothing);
       expect(find.byTooltip('Start discovery radio'), findsNothing);
-      expect(f.wire.requests.map((o) => o.path),
-          unorderedEquals(['/catalog/releases', _picks]));
+      expect(
+          f.wire.requests.map((o) => o.path),
+          // The last one is what this account is adding itself.
+          unorderedEquals(['/catalog/releases', _picks, '/downloads']));
       await tap(tester, find.text('Find sources').last);
       final search =
           f.wire.requests.where((o) => o.path == '/discovery/search');

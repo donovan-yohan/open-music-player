@@ -21,6 +21,7 @@ import 'package:open_music_player/core/audio/playback_session.dart'
 import 'package:open_music_player/core/audio/playback_state.dart';
 import 'package:open_music_player/features/discovery/discover_navigation.dart';
 import 'package:open_music_player/features/discovery/discover_widgets.dart';
+import 'package:open_music_player/features/discovery/saved_copies_host.dart';
 import 'package:open_music_player/features/search/search_screen.dart';
 import 'package:open_music_player/providers/queue_provider.dart';
 import 'package:open_music_player/screens/queue_screen.dart';
@@ -290,10 +291,11 @@ ResponseBody job(String id, String status, {int? trackId}) => jsonReply({
 
 /// Discover inside a shell that keeps the player mounted, as the app has it.
 class DiscoverBench {
-  DiscoverBench(this.wire, this.playback);
+  DiscoverBench(this.wire, this.playback, this.location);
   final CatalogWire wire;
   final RecordedPlayback playback;
-  late final GoRouter router = GoRouter(initialLocation: '/search', routes: [
+  final String location;
+  late final GoRouter router = GoRouter(initialLocation: location, routes: [
     ShellRoute(builder: (_, __, child) => child, routes: [
       GoRoute(
           path: '/search',
@@ -307,9 +309,16 @@ class DiscoverBench {
           path: '/queue/imports',
           pageBuilder: (_, __) =>
               const NoTransitionPage(child: QueueScreen(showImportJobs: true))),
+      GoRoute(
+          path: '/elsewhere',
+          pageBuilder: (_, __) =>
+              const NoTransitionPage(child: Scaffold(body: SizedBox()))),
     ])
   ]);
   final opened = <Uri>[];
+
+  /// What the browser shows.
+  String get address => '${router.routerDelegate.currentConfiguration.uri}';
 
   /// The page on top, which the browser's address does not show.
   String get place {
@@ -335,6 +344,9 @@ class DiscoverBench {
 /// Says what would have played. Nothing here makes a sound.
 class RecordedPlayback extends Fake implements PlaybackState {
   final calls = <String>[];
+
+  /// In seconds, as each song was last handed over.
+  List<int> lengths = const [];
   final _changes = ChangeNotifier();
   @override
   final snapshot = PlaybackSnapshot.empty();
@@ -355,12 +367,24 @@ class RecordedPlayback extends Fake implements PlaybackState {
           String trackId, AuthSessionScope session) =>
       throw UnimplementedError();
   @override
-  Future<void> playTrack(Map<String, dynamic> track) async =>
-      calls.add('play ${track['id']} ${track['title']}');
+  Future<void> playTrack(Map<String, dynamic> track) async {
+    calls.add('play ${track['id']} ${track['title']}');
+    lengths = [track['duration'] as int];
+  }
+
   @override
   Future<void> playQueue(List<Map<String, dynamic>> tracks,
-          {int startIndex = 0, PlaybackContext? context}) async =>
-      calls.add('queue ${tracks.map((track) => track['id']).join(',')}');
+      {int startIndex = 0, PlaybackContext? context}) async {
+    calls.add('queue ${tracks.map((track) => track['id']).join(',')}');
+    lengths = [for (final track in tracks) track['duration'] as int];
+  }
+
+  @override
+  Future<void> replaceTrack(int from, Map<String, dynamic> copy) async {
+    calls.add('replace $from with ${copy['id']} ${copy['title']}');
+    lengths = [copy['duration'] as int];
+  }
+
   @override
   Future<void> playNext(Map<String, dynamic> track) async =>
       calls.add('next ${track['id']}');
@@ -386,6 +410,7 @@ Future<DiscoverBench> openDiscover(
     FutureOr<ResponseBody> Function(RequestOptions)? podcasts,
     RecordedPlayback? playback,
     double textScale = 1,
+    String location = '/search',
     Brightness brightness = Brightness.dark}) async {
   SharedPreferences.setMockInitialValues({});
   DiscoverCover.forgetMissing();
@@ -398,7 +423,7 @@ Future<DiscoverBench> openDiscover(
           ? jsonReply({'code': 'CATALOG_NOT_PUBLISHED'}, 404)
           : reply(request);
   final wire = CatalogWire(answer, podcasts: podcasts, discover: reply);
-  final bench = DiscoverBench(wire, playback ?? RecordedPlayback());
+  final bench = DiscoverBench(wire, playback ?? RecordedPlayback(), location);
   addTearDown(bench.router.dispose);
   await tester.pumpWidget(MultiProvider(
       providers: [
@@ -414,7 +439,8 @@ Future<DiscoverBench> openDiscover(
           builder: (context, child) => MediaQuery(
               data: MediaQuery.of(context)
                   .copyWith(textScaler: TextScaler.linear(textScale)),
-              child: child!),
+              child: SavedCopiesHost(
+                  client: wire.api, playback: bench.playback, child: child!)),
           routerConfig: bench.router)));
   await rest(tester);
   return bench;

@@ -88,9 +88,8 @@ class SongRow extends StatelessWidget {
   Widget build(BuildContext context) => SongControls(
       song: song,
       builder: (context, control) {
-        final length = song.durationMs == null
-            ? null
-            : DiscoverCopy.length(song.durationMs!);
+        final ms = control.durationMs ?? song.durationMs;
+        final length = ms == null ? null : DiscoverCopy.length(ms);
         return DiscoverRow(
             cover: DiscoverCover(song.covers),
             title: song.title,
@@ -98,9 +97,9 @@ class SongRow extends StatelessWidget {
               song.title,
               song.artist,
               song.album,
-              DiscoverCopy.spokenLength(song.durationMs),
+              DiscoverCopy.spokenLength(ms),
               song.version,
-              control.status
+              control.spokenStatus
             ]),
             lines: [
               DiscoverCopy.dots([if (!ofArtist) song.artist, song.album])

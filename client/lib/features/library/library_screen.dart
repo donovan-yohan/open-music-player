@@ -132,8 +132,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
     if (identical(catalog, _catalog)) return;
     final previous = _catalog;
     previous?.changes.removeListener(_onCatalogChange);
+    previous?.savedCopies.removeListener(_onSavedCopy);
     _catalog = catalog;
     catalog.changes.addListener(_onCatalogChange);
+    catalog.savedCopies.addListener(_onSavedCopy);
     if (previous == null) return;
     // Invalidate pending list and count reads before the next session opens.
     ++_loadRevision;
@@ -165,6 +167,15 @@ class _LibraryScreenState extends State<LibraryScreen> {
     }
   }
 
+  /// A song from Discover is in the Library now, or has another copy there.
+  void _onSavedCopy() {
+    if (_catalog?.isCurrent == true &&
+        !_downloadedOnly &&
+        context.read<ConnectivityService>().isOnline) {
+      unawaited(_loadTracks(afterSave: true));
+    }
+  }
+
   /// Restores the persisted sort selection (so it survives re-open) before the
   /// first fetch, then loads the initial page.
   Future<void> _restoreSortThenLoad() async {
@@ -178,6 +189,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   void dispose() {
     _apiClient.authSessionChanges.removeListener(_bindCatalog);
     _catalog?.changes.removeListener(_onCatalogChange);
+    _catalog?.savedCopies.removeListener(_onSavedCopy);
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     _searchController.dispose();

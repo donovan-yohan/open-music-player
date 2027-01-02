@@ -31,6 +31,18 @@ class DiscoverSong {
   factory DiscoverSong.pick(CatalogEntry entry) =>
       DiscoverSong._of(entry, ReleaseGroupId.tryParse(entry.albumMbid));
 
+  /// A song known only from its download.
+  factory DiscoverSong.download(CatalogApi api, RecordingDownload job) =>
+      DiscoverSong(
+          api: api,
+          mbid: job.mbid,
+          title: job.title,
+          artist: job.artist,
+          album: job.album,
+          edition: job.edition,
+          durationMs: job.durationMs,
+          covers: [if (job.coverUrl != null) job.coverUrl!]);
+
   factory DiscoverSong._of(CatalogEntry entry, ReleaseGroupId? coverGroup) =>
       DiscoverSong(
           api: entry.catalog,
@@ -60,12 +72,15 @@ class DiscoverSong {
   final CatalogEntry? entry;
   bool get catalogCopy => entry?.sourceId != null;
 
-  Map<String, dynamic> payload(int trackId) => buildPlaybackPayload(
-      id: trackId,
-      title: title,
-      artist: artist,
-      album: album,
-      duration: Duration(milliseconds: durationMs ?? 0),
-      artworkUrl: covers.firstOrNull,
-      artworkKind: covers.isEmpty ? null : 'release_cover');
+  /// What the player needs. It stops at the length it is given, so that must
+  /// be the copy's own wherever it is known.
+  Map<String, dynamic> payload(int trackId, {int? lengthMs}) =>
+      buildPlaybackPayload(
+          id: trackId,
+          title: title,
+          artist: artist,
+          album: album,
+          duration: Duration(milliseconds: lengthMs ?? durationMs ?? 0),
+          artworkUrl: covers.firstOrNull,
+          artworkKind: covers.isEmpty ? null : 'release_cover');
 }
