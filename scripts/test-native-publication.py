@@ -217,7 +217,7 @@ class NativePublicationTest(unittest.TestCase):
         self.assertIn("python3 -B scripts/test-native-publication.py",
                       "\n".join(step(native, "Check native publication tooling")))
 
-    def test_default_android_build_and_dogfood_route_to_compose(self):
+    def test_default_android_build_routes_to_compose(self):
         import subprocess
         with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as directory:
             root = Path(directory)
@@ -227,14 +227,11 @@ class NativePublicationTest(unittest.TestCase):
             output = root / "args.txt"
             env = dict(os.environ, PATH=str(root) + ":" + os.environ["PATH"],
                        RECORDED_ARGS=str(output), OMP_API_BASE_URL="https://fixture.invalid/api/v1")
-            for command in (["bash", str(ROOT / "scripts/build"), "client"],
-                            ["bash", str(ROOT / "scripts/dogfood-android"), "build"]):
-                with self.subTest(command=command):
-                    result = subprocess.run(command, env=env, capture_output=True, text=True)
-                    self.assertEqual(0, result.returncode, result.stderr)
-                    recorded = output.read_text().splitlines()
-                    self.assertEqual(str(ROOT / "scripts/android-product"), recorded[0])
-                    self.assertEqual("build", recorded[1])
+            result = subprocess.run(["bash", str(ROOT / "scripts/build"), "client"], env=env, capture_output=True, text=True)
+            self.assertEqual(0, result.returncode, result.stderr)
+            recorded = output.read_text().splitlines()
+            self.assertEqual(str(ROOT / "scripts/android-product"), recorded[0])
+            self.assertEqual("build", recorded[1])
             # Recovery stays explicit and forwards only caller-selected build inputs.
             flutter = root / "flutter"
             flutter.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "$RECORDED_ARGS"\n')
@@ -250,6 +247,15 @@ class NativePublicationTest(unittest.TestCase):
             self.assertIn("--dart-define=OMP_SOURCE_REF=synthetic-recovery", recorded)
             self.assertNotIn(str(ROOT / "scripts/android-product"), recorded)
 
+    def test_private_build_refuses_fixture_server_before_compilation(self):
+        import subprocess
+        env = dict(os.environ, OMP_API_BASE_URL="https://fixture.invalid/api/v1",
+                   OMP_SOURCE_REF="1" * 40, OMP_BUILD_ID="test")
+        result = subprocess.run([str(ROOT / "scripts/dogfood-android"), "build"],
+                                env=env, capture_output=True, text=True)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("OMP_API_BASE_URL", result.stderr)
+
     def test_dogfood_never_installs_without_explicit_native_target(self):
         import subprocess
         env = dict(os.environ, OMP_API_BASE_URL="https://fixture.invalid/api/v1")
@@ -259,71 +265,130 @@ class NativePublicationTest(unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertIn("ANDROID_SERIAL", result.stderr)
 
-    def test_native_install_preserves_incompatible_app_and_reads_back_compatible_bytes(self):
+    def test_dogfood_selects_release_not_debug(self):
         import subprocess
-        with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as directory:
-            root = Path(directory)
-            scripts = root / "scripts"
-            scripts.mkdir()
-            (scripts / "dogfood-android").write_bytes((ROOT / "scripts/dogfood-android").read_bytes())
-            apk = root / "android/app/build/outputs/apk/debug/app-debug.apk"
-            apk.parent.mkdir(parents=True)
-            apk.write_bytes(b"synthetic-candidate")
-            installed = root / "installed.apk"
-            bin = root / "bin"
-            bin.mkdir()
-            tools = root / "sdk/build-tools/37.0.0"
-            tools.mkdir(parents=True)
-            log = root / "adb-calls.jsonl"
-            fake_adb = '''#!/usr/bin/env python3
-import json, os, pathlib, shutil, sys
-args = sys.argv[1:]
-with open(os.environ["FAKE_ADB_LOG"], "a") as f: f.write(json.dumps(args)+"\\n")
-assert args[:2] == ["-s", "synthetic-only"]
-a = args[2:]
-installed = pathlib.Path(os.environ["FAKE_INSTALLED"])
-if a == ["devices", "-l"]: print("synthetic-only device")
-elif a == ["get-state"]: print("device")
-elif a == ["shell", "pm", "path", "com.soundq.android.dev"]: print("package:/data/fixture/base.apk")
-elif a[0] == "pull": shutil.copyfile(installed, a[2])
-elif a[:2] == ["install", "-r"]: shutil.copyfile(a[2], installed); print("Success")
-else: raise SystemExit("unexpected device operation")
-'''
-            (bin / "adb").write_text(fake_adb)
-            (tools / "aapt").write_text("#!/bin/sh\nprintf \"package: name='com.soundq.android.dev'\\n\"\n")
-            (tools / "apksigner").write_text('''#!/usr/bin/env python3
-import os, sys
-candidate = sys.argv[-1].endswith("app-debug.apk")
-cert = "a" * 64 if candidate or os.environ["FAKE_MATCH"] == "1" else "b" * 64
-prefix = "V2 Signer:" if candidate else "Signer #1"
-print(prefix + " certificate SHA-256 digest: " + cert)
-''')
-            for path in (bin / "adb", tools / "aapt", tools / "apksigner"):
-                path.chmod(0o755)
-            env = dict(os.environ, PATH=str(bin) + ":" + os.environ["PATH"],
-                       ANDROID_HOME=str(root / "sdk"), TMPDIR=str(root),
-                       ANDROID_SERIAL="synthetic-only", OMP_ALLOW_ANDROID_INSTALL="1",
-                       OMP_DOGFOOD_EVIDENCE_DIR=str(root / "receipts"),
-                       FAKE_INSTALLED=str(installed), FAKE_ADB_LOG=str(log))
-            for match in ("0", "1"):
-                installed.write_bytes(b"synthetic-existing-data-owner")
-                log.unlink(missing_ok=True)
-                result = subprocess.run(["bash", str(scripts / "dogfood-android"), "install"],
-                                        env=dict(env, FAKE_MATCH=match), capture_output=True, text=True)
-                calls = [json.loads(line)[2:] for line in log.read_text().splitlines()]
-                self.assertFalse(any("uninstall" in call or "clear" in call for call in calls))
-                installs = [call for call in calls if call[0] == "install"]
-                if match == "0":
-                    self.assertNotEqual(0, result.returncode)
-                    self.assertIn("Signer mismatch", result.stderr)
-                    self.assertEqual([], installs)
-                    self.assertEqual(b"synthetic-existing-data-owner", installed.read_bytes())
-                else:
-                    self.assertEqual(0, result.returncode, result.stderr)
-                    self.assertEqual([["install", "-r", str(apk)]], installs)
-                    self.assertEqual(apk.read_bytes(), installed.read_bytes())
-                    self.assertEqual(2, sum(call[0] == "pull" for call in calls))
-                    self.assertIn("APK SHA256", (root / "receipts/evidence.md").read_text())
+        with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as temp:
+            root = Path(temp)
+            script = root / 'python3'
+            script.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            script.chmod(0o755)
+            env = dict(os.environ, PATH=str(root) + ':' + os.environ['PATH'])
+            actual = subprocess.check_output([ROOT / 'scripts/dogfood-android', 'build'], env=env, text=True)
+            self.assertEqual(['-B', str(ROOT / 'android/scripts/release.py'), 'build'], actual.splitlines())
+
+    def test_private_install_requires_exact_signer_or_authorized_rotation_and_version(self):
+        # Drive the real installation decision without granting access to any device.
+        from xml.etree import ElementTree
+        release = runpy.run_path(str(ROOT / 'android/scripts/release.py'))
+        install = release['install']
+        with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as temp:
+            root = Path(temp)
+            package = 'com.soundq.android.dev'
+            new = root / 'signed.apk'
+            new.write_bytes(b'approved release')
+            digest = release['sha'](new)
+            env = dict(TMPDIR=temp, ANDROID_SERIAL='synthetic-only', OMP_ANDROID_USER='0',
+                       OMP_ALLOW_ANDROID_INSTALL='1', OMP_DOGFOOD_EVIDENCE_DIR=str(root / 'receipts'))
+            for scenario, cert, code, expected in [
+                ('incompatible', 'other', 1, 'Signer mismatch'),
+                ('same code, different bytes', 'stable', 1000000, 'Bump'),
+                ('downgrade', 'stable', 1000001, 'Bump'),
+                ('retired signer on a later version', 'old', 100, 'Signer mismatch'),
+                ('opaque', 'old', 1, 'not readable'),
+                ('other user', 'old', 1, 'current user'),
+                ('locked', 'old', 1, 'Unlock'),
+                ('package changed', 'old', 1, 'Package changed'),
+                ('wrong digest', 'old', 1, 'SHA256 mismatch'),
+                ('readback mismatch', 'old', 1, 'Installed bytes differ'),
+                ('same bytes', 'stable', 1000000, None),
+                ('rotation', 'old', 1, None),
+                ('upgrade', 'stable', 999999, None),
+                ('fresh', None, 0, None),
+                ('fresh not approved', None, 0, 'first install'),
+                ('competing app', None, 0, 'already exists'),
+                ('another profile', 'stable', 1, 'other profiles'),
+            ]:
+                with self.subTest(scenario=scenario):
+                    env['OMP_ALLOW_ANDROID_FRESH'] = '0' if scenario == 'fresh not approved' else '1'
+                    before = new.read_bytes() if scenario == 'same bytes' else b'previous'
+                    device_bytes = [before]
+                    calls = []
+                    installs = []
+                    def device(*args, **kwargs):
+                        calls.append(args)
+                        if args == ('get-state',): return 'device'
+                        if args == ('shell', 'am', 'get-current-user'):
+                            return '10' if scenario == 'other user' else '0'
+                        if args == ('shell', 'dumpsys', 'window', 'policy'):
+                            return 'showing=true' if scenario == 'locked' else 'showing=false'
+                        if args == ('shell', 'pm', 'path', '--user', '0', package):
+                            if not installs and (scenario == 'opaque' or cert is None): return ''
+                            if scenario == 'package changed' and calls.count(args) > 1: return 'package:/changed/base.apk'
+                            return 'package:/fixture/base.apk'
+                        if args == ('devices', '-l'):
+                            return 'List of devices attached\nsynthetic-only device model:Example'
+                        if args == ('shell', 'dumpsys', 'package', package):
+                            if scenario == 'opaque': return 'pkg=null'
+                            if cert is None and not installs: return 'Unable to find package: ' + package
+                            if scenario == 'another profile': return 'User 0: installed=true\nUser 10: installed=true'
+                            return 'User 0: installed=true hidden=false'
+                        if args == ('shell', 'pm', 'list', 'packages', '-u', '--user', '0'):
+                            return 'package:com.soundq.nativepreview' if scenario == 'competing app' else 'package:other.app'
+                        if args[:2] == ('pull', '/fixture/base.apk'):
+                            Path(args[2]).write_bytes(device_bytes[0])
+                            return ''
+                        if args[:4] == ('install', '-r', '--user', '0'):
+                            self.assertEqual(5, len(args))
+                            installs.append(Path(args[4]).read_bytes())
+                            if scenario != 'readback mismatch': device_bytes[0] = installs[-1]
+                            return 'Success'
+                        self.fail(f'unexpected device operation {args}')
+                    xml = ElementTree.Element('manifest', {release['ANDROID'] + 'versionCode': str(code)})
+                    with patch('builtins.print'), patch.dict(os.environ, env, clear=True), patch.dict(install.__globals__,
+                            device=device, certificate=lambda _: cert, manifest=lambda _: xml,
+                            verify=lambda _: (1000000, 'stable', 'old')):
+                        if expected:
+                            with self.assertRaisesRegex(SystemExit, expected):
+                                install(new, '0' * 64 if scenario == 'wrong digest' else digest)
+                        else:
+                            install(new, digest)
+                            self.assertIn('APK SHA256: ' + digest, (root / 'receipts/evidence.md').read_text())
+                            self.assertEqual(new.read_bytes(), device_bytes[0])
+                    if scenario in ('fresh', 'upgrade', 'rotation', 'readback mismatch'):
+                        self.assertEqual([new.read_bytes()], installs)
+                    else:
+                        self.assertFalse(installs)
+                        self.assertEqual(before, device_bytes[0])
+                    if scenario == 'wrong digest': self.assertFalse(calls)
+
+    def test_verified_signer_formats_and_pinned_lineage(self):
+        release = runpy.run_path(str(ROOT / 'android/scripts/release.py'))
+        cert, previous = release['certificate'], release['preview_signer']
+        old, new = 'a' * 64, 'b' * 64
+        env = dict(ANDROID_HOME='test-sdk', OMP_RELEASE_CERT_SHA256=new, OMP_RELEASE_LINEAGE='approved')
+        lineage = (f'Signer #1 in lineage certificate SHA-256 digest: {old}\n'
+                   'Has installed data capability: true\nHas rollback capability      : false\n'
+                   f'Signer #2 in lineage certificate SHA-256 digest: {new}\n')
+        with patch.dict(os.environ, env, clear=True):
+            for heading in ('Signer #1', 'V2 Signer:', 'V3.0 Signer:'):
+                report = ('Number of signers: 1\nVerified using v3 scheme (APK Signature Scheme v3): true\n'
+                          f'{heading} certificate SHA-256 digest: {new}\n')
+                with patch.dict(cert.__globals__, output=lambda *_: report):
+                    self.assertEqual(new, cert('apk', release=True))
+                for bad in (report.replace(new, old), report.replace(new, new + '0'),
+                            report.replace('true', 'false'), report + 'Signer #1 certificate DN: CN=Android Debug\n'):
+                    with patch.dict(cert.__globals__, output=lambda *_: bad), self.assertRaises(SystemExit):
+                        cert('apk', release=True)
+            for value in (lineage, lineage.replace('true', 'false'), lineage.replace('false', 'true'),
+                          lineage.replace(new, old)):
+                with patch.dict(previous.__globals__, output=lambda *_: value):
+                    if value == lineage:
+                        self.assertEqual(old, previous('apk', new))
+                    else:
+                        with self.assertRaises(SystemExit): previous('apk', new)
+            with patch.dict(previous.__globals__, output=lambda *args: lineage if args[3] == 'approved' else ''), \
+                    self.assertRaisesRegex(SystemExit, 'approved signing history'):
+                previous('apk', new)
 
     def test_runner_context_is_not_used_in_job_environment(self):
         import re

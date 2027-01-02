@@ -30,7 +30,7 @@ Required environment variables:
 
 The test/check entry point compiles the actual JNI mixer bridge, generates synthetic codec fixtures, verifies decoded sample output, and then runs the Gradle tests. A direct Gradle invocation without those inputs is not equivalent: native-dependent tests require the host library and fixtures. `check` also assembles the application and instrumentation APKs and runs Android lint. These commands never install, start, clear, or uninstall an application.
 
-Default application ID: `com.soundq.android.dev`. A controlled fixture build can set `-POMP_APPLICATION_ID_SUFFIX=.fixture` to use a fresh package without replacing another installed candidate. The Kotlin namespace and runner classes remain `com.soundq.android`.
+Permanent application ID: `com.soundq.android.dev` (including releases). A controlled debug fixture build can set `-POMP_APPLICATION_ID_SUFFIX=.fixture` to use a fresh package without replacing another installed candidate. The Kotlin namespace and runner classes remain `com.soundq.android`.
 
 ## Clean setup and CI artifacts
 
@@ -93,11 +93,11 @@ See `docs/PUBLICATION.md` for distributed assets, licenses and provenance scope.
 ## Android-only transition and recovery
 
 `scripts/build client` and the default build now select native Android; PR and
-nightly Android artifacts are native. `scripts/dogfood-android build` uses this
-product. Its install/all paths require an explicitly authorized target and
-compatible signer, never uninstall or clear data, and verify installed bytes.
-A fresh private Gradle debug certificate is not necessarily compatible with an
-already-installed preview. Preserve the installed app/data on refusal.
+nightly Android artifacts are native. For a [private release](../docs/ANDROID_PR_ARTIFACTS.md#release-a-private-android-build),
+bump `android/version.txt` and use `scripts/dogfood-android build` with the
+operator’s pinned release key. This builds **SoundQ**, not the CI debug APK.
+`install` and `all` require a separately authorized device, a compatible signer
+and a higher code for changed bytes. Never uninstall or clear data on refusal.
 
 Flutter web/desktop/shared source and required `Client (Flutter)` checks remain.
 For explicit legacy Android recovery, use

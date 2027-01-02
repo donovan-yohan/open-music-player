@@ -733,13 +733,19 @@ def check_agentic_cycle_contracts() -> None:
     dogfood = ROOT / "scripts/dogfood-android"
     if not dogfood.exists():
         return
-    dogfood_text = dogfood.read_text(errors="replace")
+    release = ROOT / "android/scripts/release.py"
+    if not release.is_file() or 'android/scripts/release.py' not in dogfood.read_text():
+        fail("scripts/dogfood-android: missing native release entry point")
+        return
+    dogfood_text = dogfood.read_text() + release.read_text()
     for phrase in [
         "OMP_API_BASE_URL",
         "OMP_SOURCE_REF",
         "OMP_BUILD_ID",
+        "OMP_RELEASE_CERT_SHA256",
+        "OMP_RELEASE_SHA256",
         "APK SHA256",
-        'adb -s "$ANDROID_SERIAL" devices -l',
+        "['adb', '-s', setting('ANDROID_SERIAL')",
         "ADB_SERVER_SOCKET",
     ]:
         if phrase not in dogfood_text:

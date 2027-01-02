@@ -3,6 +3,15 @@ plugins {
     alias(libs.plugins.compose.compiler)
     alias(libs.plugins.kotlin.serialization)
 }
+
+// One stable SemVer per distributed APK. Each component owns its decimal places.
+val soundQVersion = providers.fileContents(rootProject.layout.projectDirectory.file("version.txt")).asText.get().trim()
+require(Regex("[1-9][0-9]{0,3}(?:\\.(?:0|[1-9][0-9]{0,2})){2}").matches(soundQVersion)) {
+    "android/version.txt must contain MAJOR.MINOR.PATCH (1..2099, 0..999, 0..999)"
+}
+val (major, minor, patch) = soundQVersion.split('.').map(String::toInt)
+require(major <= 2099) { "Android version code would exceed the distribution limit" }
+
 android {
     // Test sources take most of a lint run. Pull requests skip them and main checks them.
     lint { ignoreTestSources = providers.gradleProperty("OMP_LINT_APP_ONLY").isPresent }
@@ -17,10 +26,8 @@ android {
         providers.environmentVariable("SOUNDQ_LISTENING_OUTPUT").orNull?.let {path -> it.systemProperty("soundq.listening.output",path)}
     } }
     defaultConfig {
-        // A separate fixture package preserves every already-installed candidate.
-        val packageSuffix = providers.gradleProperty("OMP_APPLICATION_ID_SUFFIX").getOrElse("")
-        require(Regex("(?:\\.[a-z][a-z0-9]*)*").matches(packageSuffix))
-        applicationId = "com.soundq.android.dev$packageSuffix"
+        // Already installed: the historical .dev is part of the permanent package name.
+        applicationId = "com.soundq.android.dev"
         minSdk = 26
         // OMP_ABIS builds native code for one emulator instead of every supported device.
         ndk { abiFilters += providers.gradleProperty("OMP_ABIS").getOrElse("arm64-v8a,x86_64").split(',') }
@@ -29,8 +36,9 @@ android {
             targets += listOf("soundq_mix_android", "soundq_callback_android")
         } }
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.3.0-native-callback-preview"
+        versionCode = major * 1_000_000 + minor * 1_000 + patch
+        versionName = soundQVersion
+        manifestPlaceholders["appLabel"] = "SoundQ"
         val apiBase = providers.gradleProperty("OMP_API_BASE_URL").orElse(providers.environmentVariable("OMP_API_BASE_URL")).orNull
             ?: throw GradleException("Set OMP_API_BASE_URL explicitly for this build")
         require(!apiBase.any { it == '"' || it == '\\' || it.isWhitespace() || it.code < 32 })
@@ -43,8 +51,30 @@ android {
         testInstrumentationRunner = providers.gradleProperty("OMP_TEST_RUNNER")
             .orElse("com.soundq.android.ProductFixtureRunner").get()
     }
+    buildTypes {
+        debug {
+            versionNameSuffix = "-debug"
+            manifestPlaceholders["appLabel"] = "SoundQ Debug"
+            // Only explicitly isolated test builds can create a second package.
+            providers.gradleProperty("OMP_APPLICATION_ID_SUFFIX").orNull?.takeIf { it.isNotEmpty() }?.let {
+                require(Regex("(?:\\.[a-z][a-z0-9]*)+").matches(it))
+                applicationIdSuffix = it
+            }
+        }
+        release { isDebuggable = false }
+    }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+}
+androidComponents {
+    onVariants(selector().withBuildType("debug")) { variant ->
+        variant.outputs.forEach { it.versionCode.set(1) }
+    }
+    // A lineage-only release requires Android 9's v3 signature. Never sign for
+    // older platforms with a retired preview key. New, unrotated installs keep API 26.
+    beforeVariants(selector().withBuildType("release")) { variant ->
+        if (providers.gradleProperty("OMP_ROTATED_SIGNER").isPresent) variant.minSdk = 28
+    }
 }
 kotlin { compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17 } }
 dependencyLocking { lockAllConfigurations() }

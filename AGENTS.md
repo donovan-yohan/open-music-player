@@ -76,8 +76,8 @@ See `docs/context-map.md` for the fuller map and harness table.
   `python3 scripts/android-product check` for all three. Explicit SDK/JDK,
   private Gradle home, temporary root and API/build identity are required.
   `python3 scripts/android-product preflight` verifies setup without compilation.
-  CI runs tests and lint side by side in `Native Clients`. `Android Package` builds
-  debug/test APKs when native code or the build changes; main's `nightly-apk` runs it all.
+  CI runs tests and lint side by side in `Native Clients`. `Android Package` checks
+  an unsigned release and uploads only debug/test APKs for packaging changes; main's `nightly-apk` runs it all.
   This does not alter signed3-image production qualification or authorize install.
 - Build checks: `scripts/build client` selects native Android. Flutter Android is
   deprecated; explicit recovery uses `scripts/build client-flutter-android-legacy`.
@@ -105,7 +105,10 @@ Android uses `android/`, not deprecated Flutter Android. Follow
 `android/README.md` for explicit toolchain, canonical temporary directory,
 private Gradle home and API/source/build markers. Use
 `python3 scripts/android-product check` for the native product gate.
-`scripts/dogfood-android build` builds native only. Installing requires separate
+`scripts/dogfood-android build` signs the native release outside Gradle. Bump
+`android/version.txt` for new release bytes; retain the installed package and
+approved signing identity. See `docs/ANDROID_PR_ARTIFACTS.md` for signing inputs.
+Installing requires separate
 exact-artifact/target authority, explicit `ANDROID_SERIAL`,
 `OMP_ALLOW_ANDROID_INSTALL=1` and compatible signer proof. Never uninstall,
 clear data, downgrade or rename a package to work around refusal.
