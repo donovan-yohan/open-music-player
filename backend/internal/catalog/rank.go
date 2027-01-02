@@ -101,6 +101,7 @@ type Hit struct {
 	// Credit is the artist's other name, if the listener typed that one:
 	// "아이유" finds songs that are credited only to IU.
 	Credit string
+	Guess  bool // found by a name like the one typed, so never a strong match
 }
 
 type relevance struct {
@@ -303,7 +304,7 @@ func (h Hit) Starts(key string) bool { return h.rank(key).field >= 5 }
 
 // Fits reports whether the words begin, or appear together in, the title, or
 // name the title and the credit, or the artist.
-func (h Hit) Fits(key string) bool { return h.rank(key).field >= 2 }
+func (h Hit) Fits(key string) bool { return !h.Guess && h.rank(key).field >= 2 }
 
 func (h Hit) id() [2]string { return [2]string{h.Entry.Kind, h.Entry.MBID} }
 
@@ -451,6 +452,7 @@ const (
 // first row. Strong means the typed words begin, or appear together in, its
 // title, or name the title and the credit, or its artist. Words scattered
 // over the title, credit and version note, and corrected typos, are weak.
+// Guesses come after everything that was found by the words themselves.
 func Leading(ranked []Hit, kind, key string) ([]Hit, string) {
 	if key == "" && len(ranked) > 0 {
 		return ranked, Strong // a list by identity, not a guess from words
@@ -470,7 +472,7 @@ func Leading(ranked []Hit, kind, key string) ([]Hit, string) {
 	var rows, repeats []Hit
 	seen := make(map[string]bool)
 	for i, h := range ranked {
-		if i == own+1 {
+		if i == own+1 || i > 0 && h.Guess && !ranked[i-1].Guess {
 			rows, repeats = append(rows, repeats...), nil
 		}
 		if kind != "" && kind != "all" && h.Entry.Kind != kind {

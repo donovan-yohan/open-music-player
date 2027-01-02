@@ -211,7 +211,8 @@ func (s *Selections) music(ctx context.Context, kind, key string) ([]catalog.Hit
 	if len(hits) > 0 && hits[0].Fits(asked) {
 		return hits, nil
 	}
-	// A correction that led to a known artist stands.
+	// A correction that led to a known artist stands. A guess has to be better
+	// known than any other correction, and never comes before a real match.
 	than := 0
 	if real == 0 {
 		for _, h := range hits {
@@ -232,7 +233,17 @@ func (s *Selections) music(ctx context.Context, kind, key string) ([]catalog.Hit
 			return hits, nil
 		}
 	}
-	return hits, nil
+	if real > 0 && key != asked {
+		return hits, nil
+	}
+	guessed, err := s.guess(ctx, asked, len(kinds) > 1, than)
+	if err != nil {
+		return nil, err
+	}
+	if real > 0 {
+		return join(hits, guessed), nil
+	}
+	return join(guessed, hits), nil
 }
 
 // join puts the rows that only the second list has after the first.

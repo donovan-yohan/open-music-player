@@ -321,6 +321,23 @@ func TestRankByTheNameTyped(t *testing.T) {
 	}
 }
 
+// A guess is never as good as what was typed, even if the words happen to fit.
+func TestLeadingGradesAGuess(t *testing.T) {
+	guess := func(h Hit) Hit {
+		h.Guess = true
+		return h
+	}
+	real, repeat := named(Song, "real", "Day of Good", "Act", 2, "act"), named(Song, "repeat", "Day of Good", "Act", 1, "act")
+	act, song := guess(named(Artist, "iu", "Good Day", "", 90)), guess(named(Song, "song", "Good Day", "IU", 20, "iu"))
+	if rows, match := Leading([]Hit{act, song}, "", "good day"); match != Weak || len(rows) != 2 {
+		t.Errorf("a guess is %s", match)
+	}
+	rows, match := Leading([]Hit{real, repeat, act, song}, "", "good day")
+	if want := []string{"real", "repeat", "iu", "song"}; match != Weak || !slices.Equal(order(rows), want) {
+		t.Errorf("%s %v; want weak %v", match, order(rows), want)
+	}
+}
+
 // Unmerged copies of one song go last. They're still separate recordings.
 func TestLeadingListsRepeatsLast(t *testing.T) {
 	a, copyA := named(Song, "a", "Creek", "Act", 9, "act"), named(Song, "copy", "CREEK", "Act", 1, "act")

@@ -145,6 +145,57 @@ func TestMusicByAnotherNameAndTitle(t *testing.T) {
 	}
 }
 
+// A search that finds no artist may be one letter away from a well-known one.
+func TestMusicGuessesAMisspeltArtist(t *testing.T) {
+	marlow, tides, hikaru, twin, twain := id("artist", 1), id("artist", 2), id("artist", 3), id("artist", 4), id("artist", 5)
+	_, idx := snapshot(t, []catalog.Record{
+		row("artist", 1, "Billie Marlow", "", 56), row("artist", 2, "The Tides", "", 6), called(row("artist", 3, "灯ひかる", "", 40), "Akari Hikaru"),
+		row("artist", 4, "Twain Oak", "", 9), row("artist", 5, "Twine Oak", "", 9), row("artist", 6, "Billie", "", 900), row("artist", 7, "Ode", "", 30), row("artist", 8, "Tidus", "", 90),
+		row("song", 1, "Bad Habit", "Billie Marlow", 40, marlow), row("album", 1, "Gull", "Billie Marlow", 30, marlow), row("song", 2, "Kelp", "Billie Marlow", 20, marlow),
+		row("song", 3, "Harbour", "The Tides", 90, tides), row("song", 4, "First Light", "灯ひかる", 21, hikaru), row("song", 5, "Undertow", "Tidus", 2, id("artist", 8)),
+		row("song", 6, "Rope", "Twain Oak", 30, twin), row("song", 7, "Mast", "Twine Oak", 29, twain), row("song", 8, "Ode", "Ode", 30, id("artist", 7)),
+		row("song", 9, "Wake (Marlw remix)", "Somebody & Billie", 2, id("artist", 9)), row("album", 9, "Bilie Marlo", "Somebody", 1, id("artist", 9)),
+		row("song", 10, "Kelp", "Billie", 500, id("artist", 6)),
+		row("artist", 12, "Seagull", "", 20), row("song", 13, "Sail", "Seagull", 4, id("artist", 12)),
+		row("artist", 10, "Gullwing", "", 70), row("artist", 11, "Gullwing", "", 5), row("song", 11, "Oar", "Gullwing", 4, id("artist", 10)), row("song", 12, "Mist", "Gullwing", 60, id("artist", 11)),
+	})
+	for _, tc := range []struct {
+		kind, text, match string
+		want              []string
+	}{
+		{"all", "billie marlo", "strong", nil}, // unfinished, not misspelt
+		{"all", "billie marloww", "weak", []string{id("artist", 1), id("song", 1), id("album", 1), id("song", 2)}},               // one letter too many
+		{"all", "bilie marlow", "weak", []string{id("artist", 1), id("song", 1), id("album", 1), id("song", 2), id("album", 9)}}, // too few
+		{"all", "billie narlow", "weak", []string{id("artist", 1), id("song", 1), id("album", 1), id("song", 2)}},                // another one
+		{"all", "billie malrow", "weak", []string{id("artist", 1), id("song", 1), id("album", 1), id("song", 2)}},                // swapped
+		{"song", "bilie marlow", "weak", []string{id("song", 1), id("song", 2)}},
+		{"artist", "bilie marlow", "weak", []string{id("artist", 1)}},
+		{"all", "billie marlw", "weak", []string{id("song", 9), id("artist", 1), id("song", 1), id("album", 1), id("song", 2)}}, // after what was typed
+		{"all", "tidds", "weak", []string{id("artist", 2), id("song", 3)}},                                                      // known for its songs, not its credits
+		{"all", "the tidds", "weak", []string{id("artist", 2), id("song", 3)}},
+		{"all", "akari hikru", "weak", []string{id("artist", 3), id("song", 4)}}, // in a name nobody is credited with
+		{"all", "gulwing", "weak", []string{id("artist", 11), id("song", 12)}},   // the better known of two
+		{"all", "seagyll", "none", nil},                                   // a small act, and the word is a word
+		{"all", "seagyll sail", "weak", []string{id("song", 13)}},         // but a title of theirs settles it
+		{"all", "twin oak", "none", nil},                                  // either of two
+		{"all", "billlie marloww", "none", nil},                           // two slips
+		{"all", "odee", "weak", []string{id("artist", 7), id("song", 8)}}, // found as a title, as before
+		{"all", "odx", "none", nil},                                       // too short to guess
+		{"all", "billie marloww kelp", "weak", []string{id("song", 2)}},   // and a title
+		{"all", "kelp billie marloww", "weak", []string{id("song", 2)}},
+		{"all", "first light akari hikru", "weak", []string{id("song", 4)}},
+		{"album", "billie marloww gull", "weak", []string{id("album", 1)}},
+		{"all", "billie marloww rope", "none", nil},               // not their title
+		{"all", "billlie kelp", "weak", []string{id("song", 10)}}, // a single name
+		{"artist", "billie marloww kelp", "none", nil},
+	} {
+		got, match := first(t, idx, tc.kind, tc.text)
+		if match != tc.match || tc.want != nil && !slices.Equal(got, tc.want) || (match == "none") != (len(got) == 0) {
+			t.Errorf("%s %q: %s %v; want %s %v", tc.kind, tc.text, match, got, tc.match, tc.want)
+		}
+	}
+}
+
 // One artist's work is found by the credited ID, whatever the name says.
 func TestMusicByArtist(t *testing.T) {
 	_, idx := snapshot(t, musicRows())
