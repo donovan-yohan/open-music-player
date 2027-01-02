@@ -160,6 +160,8 @@ internal object DiscoverCopy {
     fun stripAddedSpoken(song: String) = "Added to Library: $song"
     fun stripReplaced(song: String) = "Replaced $song"
     fun retry(song: String) = "Retry $song"
+    const val IMPORTS_FAILED = "Couldn’t load recent imports"
+    const val IMPORTS_RETRY = "Retry recent imports"
 
     private fun day(date: LocalDate, month: TextStyle) =
         "${date.dayOfMonth} ${date.month.getDisplayName(month, Locale.UK).let { if (month == TextStyle.SHORT) it.take(3) else it }} ${date.year}"

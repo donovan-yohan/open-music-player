@@ -3,12 +3,20 @@ package com.soundq.android.data.discovery
 import com.soundq.android.data.*
 import com.soundq.android.data.catalog.*
 import com.soundq.android.data.imports.ImportBatchProgress
+import com.soundq.android.data.imports.ImportJob
 import com.soundq.android.data.imports.ImportJobId
+import com.soundq.android.data.imports.ImportedRecording
 import com.soundq.android.data.imports.ImportSource
 import com.soundq.android.data.imports.ImportStatus
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import java.util.concurrent.atomic.AtomicBoolean
+
+/** The server keeps every job it ever had, in no order. The last one for a song is the one that counts. */
+internal fun List<ImportJob>.newestBySong() = filter { it.song != null }.groupBy { it.song!!.mbid }.map { (_, jobs) -> jobs.maxBy { it.created } }
+
+internal fun ImportedRecording.covers(): List<CaaArtworkRef> =
+    listOfNotNull(cover?.let(CaaArtworkRef::of) ?: edition?.let { id -> runCatching { CaaArtworkRef.Edition(ReleaseMbid(id)) }.getOrNull() })
 
 /** The song as the listener saw it. Shown while it is added or given a source, and never sent to the server. */
 internal class SongFacts(val recording: RecordingMbid, val title: String, val artist: String, val album: String = "",
@@ -34,6 +42,8 @@ internal data class SongAdd(val song: SongFacts, val phase: AddPhase = AddPhase.
     val replaced: Set<ImportJobId> = emptySet(),
     /** This song's downloads that had already ended, well or badly, when it was asked for again. */
     val earlier: Set<ImportJobId> = emptySet(),
+    /** It had failed before this app started, so nothing watches it any more. */
+    internal val past: Boolean = false,
     /** The add still running while a newer choice waits for the server's answer. */
     internal val before: SongAdd? = null, internal val order: Long = 0) {
     val busy get() = phase == AddPhase.Sending || phase == AddPhase.Working
@@ -77,6 +87,7 @@ internal class MusicAdds(private val api: SoundQApi, private val io: CoroutineSc
     private val matched = mutableMapOf<RecordingMbid, ImportSource>()
     private val sending = mutableMapOf<RecordingMbid, Deferred<AddOutcome>>()
     private var checking = false
+    private var resumed: AccountScope? = null
     /** Library news that arrived while a check was open. Any amount of it is one more look. */
     private var owed: AccountScope? = null
     /** The song and upload last sent to the player as a preview. The player itself says whether it still sounds. */
@@ -85,7 +96,7 @@ internal class MusicAdds(private val api: SoundQApi, private val io: CoroutineSc
     val changes get() = api.presence.changes
     init { api.presence.onGone = ::forget }
 
-    @Synchronized fun retire() { api.presence.retire(); owner = null; mutable.value = emptyMap(); batches.clear(); matched.clear(); sending.clear(); owed = null; sounding.value = null }
+    @Synchronized fun retire() { api.presence.retire(); owner = null; mutable.value = emptyMap(); batches.clear(); matched.clear(); sending.clear(); owed = null; resumed = null; sounding.value = null }
     @Synchronized fun retireObsolete() { if (owner?.let(api.session::previewOwnerCurrent) == false) retire() }
     @Synchronized private fun enter(scope: AccountScope): Boolean {
         retireObsolete()
@@ -234,6 +245,45 @@ internal class MusicAdds(private val api: SoundQApi, private val io: CoroutineSc
         }
     }
 
+    /**
+     * Adds from before this app started, once for each sign-in. The server finishes what it accepted without us, and its
+     * list is the only record of it.
+     */
+    fun resume(scope: AccountScope) {
+        synchronized(this) { if (!enter(scope) || resumed != null) return; resumed = scope }
+        runCatching { api.recentImports(scope) { owns(scope) } }.onSuccess { take(scope, it) }
+            .onFailure { synchronized(this) { if (resumed === scope) resumed = null } }
+    }
+    /** What the server's list says about songs this app is not already following. Anything newer here is left alone. */
+    fun take(scope: AccountScope, jobs: List<ImportJob>) {
+        if (synchronized(this) { !enter(scope) }) return
+        jobs.newestBySong().sortedBy { it.created }.forEach { job ->
+            // An earlier one that was saved is the copy this one is to replace.
+            val copy = jobs.filter { it.song?.mbid == job.song?.mbid && it.id != job.id && it.status == ImportStatus.Complete }.maxByOrNull { it.created }?.track
+            adopt(scope, job, checkNotNull(job.song), copy)
+        }
+    }
+    private fun adopt(scope: AccountScope, job: ImportJob, song: ImportedRecording, copy: TrackId?) {
+        val recording = RecordingMbid(song.mbid)
+        val order = synchronized(this) {
+            if (!owns(scope)) return
+            val prior = mutable.value[recording]
+            val known = prior != null && (prior.busy || prior.phase == AddPhase.Saved || prior.chain.any { it.job == job.id } || job.id in prior.replaced + prior.earlier)
+            // A finished one is news only when it is the answer that was lost.
+            if (known || job.status == ImportStatus.Complete && (job.track == null || prior?.phase != AddPhase.Failed || prior.job != null || job.track == prior.copy)) return
+            val facts = prior?.song ?: SongFacts(recording, song.title, song.artist, song.album, lengthMs = song.durationMs,
+                covers = song.covers(),
+                edition = song.edition?.let { id -> runCatching { ReleaseMbid(id) }.getOrNull() })
+            val ended = job.status == ImportStatus.Failed
+            (++orders).also { order ->
+                mutable.value += recording to SongAdd(facts, if (ended) AddPhase.Failed else AddPhase.Working, pick = prior?.pick ?: song.picked?.let(Upload::again),
+                    job = job.id, sent = song.picked, copy = prior?.copy ?: copy, earlier = prior?.earlier.orEmpty() + listOfNotNull(prior?.job), past = ended, order = order)
+            }
+        }
+        if (job.status == ImportStatus.Complete) finish(scope, recording, order, checkNotNull(job.track))
+        else if (job.status != ImportStatus.Failed) follow(scope, job.id)?.let { settle(scope, recording, order, job.id, it) }
+    }
+
     private fun kept(scope: AccountScope) = mutable.value.takeIf { owns(scope) }.orEmpty().filterValues { it.phase == AddPhase.Saved && it.track != null }
     /** These left the Library. Their songs can be added again, with any source. Nothing is read here. */
     @Synchronized private fun forget(scope: AccountScope, tracks: Set<TrackId>) { mutable.value -= kept(scope).filterValues { it.track in tracks }.keys }
@@ -257,7 +307,7 @@ internal class MusicAdds(private val api: SoundQApi, private val io: CoroutineSc
 
     /** The songs behind a batch, newest last, when Discover started all of it. */
     @Synchronized fun batch(progress: ImportBatchProgress): List<SongAdd>? {
-        val mine = mutable.value.values.mapNotNull { add -> add.chain.firstOrNull { it.job != null } }
+        val mine = mutable.value.values.mapNotNull { add -> add.chain.firstOrNull { it.job != null && !it.past } }
             .filter { batches.getOrPut(it.job!!.value) { progress.identity } == progress.identity }.sortedBy { it.order }
         val jobs = mine.sumOf { add -> 1 + (add.earlier - setOfNotNull(add.job)).count { batches[it.value] == progress.identity } }
         return mine.takeIf { it.isNotEmpty() && jobs == progress.active + progress.complete + progress.failed + progress.unknown }

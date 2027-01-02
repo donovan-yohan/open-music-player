@@ -11,7 +11,9 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.input.*
 import androidx.compose.ui.unit.dp
+import com.soundq.android.data.discovery.newestBySong
 import com.soundq.android.data.imports.*
+import com.soundq.android.product.discovery.DiscoverCopy
 import com.soundq.designsystem.*
 
 // Snapshot of the mounted caller, not the mutable framework click node.
@@ -21,6 +23,7 @@ internal val ImportSubmitBindingKey=SemanticsPropertyKey<ImportSubmitBinding>("I
 /** Product composition only. All imports go to the server Library, not device storage. */
 @Composable internal fun ImportsScreen(state:ImportsState,onEdit:(String)->Unit,onSubmit:()->Unit,onCheck:()->Unit,onRecent:()->Unit,onSelect:(ImportJob)->Unit,onAnother:()->Unit,onOpenLibrary:()->Unit,onClose:()->Unit,onAccount:()->Unit,onRecoverSource:(com.soundq.android.data.discovery.SourceImportReceipt)->Unit={},onRetrySource:(com.soundq.android.data.discovery.SourceImportReceipt)->Unit={},onRecoverDurable:(com.soundq.android.data.acquisition.IntakeReceipt)->Unit={},onRetryDurable:(com.soundq.android.data.acquisition.IntakeReceipt)->Unit={},onOpenPlaylist:((ImportPlaylistConfirmation)->Unit)?=null,
     songs:List<com.soundq.android.data.discovery.SongAdd> = emptyList(),songRow:@Composable (com.soundq.android.data.discovery.SongAdd)->Unit={},
+    namedRow:@Composable (ImportJob,()->Unit)->Unit={job,select->SoundQRow(job.song?.title.orEmpty(),importStatus(job.status),false,select)},
     currentDraft:()->String={state.draft.text}) {
     val focus=LocalFocusManager.current
     var editor by com.soundq.android.product.rememberDraftEditor(null,state.draft.text,currentDraft)
@@ -79,11 +82,15 @@ internal val ImportSubmitBindingKey=SemanticsPropertyKey<ImportSubmitBinding>("I
             Text("Recent imports",Modifier.weight(1f),style=SoundQ.typography.title)
             SoundQIconButton(SoundQIcon.Retry,"Refresh recent imports",onRecent,enabled=!state.pending&&!state.loading,outlined=false)
         }}
+        if(state.recentFailed)item("recent-failed") {SoundQNoticeRow(DiscoverCopy.IMPORTS_FAILED,Modifier,DiscoverCopy.RETRY,DiscoverCopy.IMPORTS_RETRY,onRecent)}
         // Songs added from Discover keep their own name here, whatever upload they came from.
         items(songs,key={"song:${it.song.recording.value}"}) {songRow(it)}
         val named=songs.flatMapTo(mutableSetOf()) {add->add.chain.flatMap {listOfNotNull(it.job)+it.replaced+it.earlier}}
-        items(state.recent.filter {it.id !in named},key={it.id.value}) {job ->
-            SoundQRow(if(job.provider=="youtube")"YouTube import" else "SoundCloud import","${importStatus(job.status)} · ${job.progress}%",state.selected===job,{onSelect(job)})
+        // One row for each song: its last job, unless the song is already above.
+        val last=state.recent.newestBySong().mapTo(mutableSetOf()) {it.id}
+        val above=songs.mapTo(mutableSetOf()) {it.song.recording.value}
+        items(state.recent.filter {job->job.id !in named&&(job.song==null||job.id in last&&job.song.mbid !in above)},key={it.id.value}) {job ->
+            if(job.song!=null)namedRow(job) {onSelect(job)} else SoundQRow(if(job.provider=="youtube")"YouTube import" else "SoundCloud import","${importStatus(job.status)} · ${job.progress}%",state.selected===job,{onSelect(job)})
         }
     }
     details?.let {captured->SoundQSheet("Import details",{details=null}) {SelectionContainer {Text(captured,style=SoundQ.typography.mono)}}}

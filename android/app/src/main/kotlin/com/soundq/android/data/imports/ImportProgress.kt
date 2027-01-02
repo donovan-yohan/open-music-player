@@ -36,6 +36,8 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
     private var owner:AccountScope?=null
     private var lease:Lease?=null
     private var visit:Pair<Visibility,Lease>?=null
+    /** The app came to the front, signed in. Adds from before a restart are looked for then. */
+    @Volatile internal var arrived:(AccountScope)->Unit={}
     private val facts=linkedMapOf<java.util.UUID,Fact>()
     private val uncertain=mutableSetOf<Long>()
     // Dismissing the strip hides a batch. Its rows still need each unsettled job's outcome.
@@ -227,6 +229,7 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
     /** No idle timer. Events wake journal reconciliation; only active facts/dwell own a deadline. */
     private suspend fun observeLease(events:Flow<Unit>)=coroutineScope {
         val captured=open() ?: return@coroutineScope
+        arrived(captured.scope)
         val wake=Channel<Unit>(Channel.CONFLATED)
         val signals=launch {merge(events,expected.map {},news.map {}).collect {wake.trySend(Unit)}}
         try {

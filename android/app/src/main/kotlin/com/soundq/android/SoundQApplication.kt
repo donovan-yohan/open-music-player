@@ -104,6 +104,7 @@ class AppGraph internal constructor(context: Context, val endpoint: ApiEndpoint,
     }
     init { io.launch { session.scopeRevision.collect { catalogEdits.retireObsolete(); musicAdds.retireObsolete() } } }
     init { io.launch { musicAdds.observe(imports.jobs) } }
+    init { imports.songs = musicAdds::take; imports.progressObservation.arrived = { scope -> io.launch { musicAdds.resume(scope) } } }
     internal val phoneAudio=com.soundq.android.data.device.PhoneAudioRepository(this, openPhoneAudioStore)
     internal val podcasts=com.soundq.android.data.podcast.PodcastDownloads(this)
     private val phoneImportOriginals=PhoneImportOriginals(phoneAudio,session::version)

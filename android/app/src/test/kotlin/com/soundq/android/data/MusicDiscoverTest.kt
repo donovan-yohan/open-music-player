@@ -423,6 +423,67 @@ class MusicDiscoverTest {
         } finally { io.cancel() }
     }
 
+    /** After a restart the server's list is all there is. It is in no order, and a song may be in it more than once. */
+    @Test fun aRestartFindsTheAddsThatWereRunningOrHadFailed() = HttpsFixture().use { f ->
+        fun job(n: Int) = JOB_ID.dropLast(1) + n
+        fun row(n: Int, song: Int?, status: String, minute: Int, track: Int? = null, chosen: String = "listener", extra: String = "") = """{"job_id":"${job(n)}","status":"$status","progress":5,"track_id":$track,
+            "url":"https://www.youtube.com/watch?v=fixture000$n","source_type":"youtube","created_at":"2026-12-29T12:0$minute:00Z","error":"private words"${song?.let { """,
+            "recording":{"mbid":"${id(it)}","title":"Song $it","chosen":"$chosen"$extra}""" }.orEmpty()}}"""
+        val cover = "https://coverartarchive.org/release/$EDITION_ID/front-250"
+        var rows = listOf(row(1, 1, "failed", 2, extra = ""","artist":"Beacon","album":"Hill","editionMbid":"$EDITION_ID","coverArtUrl":"$cover","durationMs":141285"""),
+            row(2, 1, "failed", 1), row(3, 2, "downloading", 3, chosen = "automatic"), row(4, 3, "complete", 5, track = 73), row(5, 3, "failed", 4), row(6, null, "failed", 6),
+            row(7, 4, "downloading", 7).replace(id(4), "not-an-id"),
+            row(9, 5, "complete", 1, track = 75), row(0, 5, "failed", 8))
+        val seen = f.serve { request -> if (request.path.endsWith("/add")) accepted(job(8)) else json("""{"jobs":[${rows.joinToString(",")}]}""") }
+        val api = f.catalogApi(); val scope = api.session.capture()!!
+        val io = CoroutineScope(SupervisorJob() + Dispatchers.IO); val jobs = MutableStateFlow<Map<String, ImportStatus?>>(emptyMap())
+        try {
+            val adds = adds(api, jobs, io)
+            fun song(n: Int) = adds.find(scope, RecordingMbid(id(n)))
+            adds.resume(scope); adds.resume(scope)
+            assertEquals("Once for each sign-in", listOf("/downloads"), seen.map { it.path })
+            val failed = song(1)!!
+            assertEquals(AddPhase.Failed, failed.phase); assertEquals("The newest one", job(1), failed.job!!.value)
+            assertEquals(listOf("Song 1", "Beacon", "Hill", 141_285L, EDITION_ID), failed.song.let { listOf(it.title, it.artist, it.album, it.lengthMs, it.edition?.value) })
+            assertEquals(listOf(cover), failed.song.covers.map { it.entryUrl })
+            assertEquals(AddPhase.Working, song(2)!!.phase); assertTrue("It is followed again", job(3) in jobs.value)
+            assertNull("It was saved after it had failed once", song(3)); assertNull("Nothing to go on", song(4))
+            // It was to take the place of a copy, and that copy is still there.
+            assertEquals(AddPhase.Failed to TrackId(75), song(5)!!.let { it.phase to it.copy })
+            assertEquals(setOf(job(1), job(3), job(0)), adds.started(scope, adds.state.value).map { it.job!!.value }.toSet())
+            assertEquals("An old failure is not part of what runs now", listOf("Song 2"), adds.batch(ImportBatchProgress(1, 1, 0, 0, 0))!!.map { it.song.title })
+
+            // Retry asks for the upload the listener had picked.
+            assertEquals(AddOutcome.Accepted, runBlocking { adds.add(scope, failed.song, failed.pick).await() })
+            assertEquals(mapOf("url" to "https://www.youtube.com/watch?v=fixture0001", "editionMbid" to EDITION_ID), seen.last().fields.mapValues { it.value.jsonPrimitive.content })
+            assertEquals(job(8), song(1)!!.job!!.value)
+            assertNull("Its own match is made again", song(2)!!.pick)
+            // The list still has the old failure, and it changes nothing that is newer here.
+            adds.take(scope, api.recentImports(scope)); assertEquals(AddPhase.Working, song(1)!!.phase); assertEquals(job(8), song(1)!!.job!!.value)
+        } finally { io.cancel() }
+    }
+
+    /** The server finishes an add whose answer was lost. Its list is where it turns up. */
+    @Test fun anAddWhoseAnswerWasLostIsFoundInTheList() = HttpsFixture().use { f ->
+        var list = "[]"
+        f.serve { request -> when {
+            request.path.endsWith("/add") -> MockResponse.Builder().code(503).build()
+            request.path == "/downloads" -> json("""{"jobs":$list}""")
+            else -> json("""{"tracks":[],"total":0,"limit":100,"offset":0}""")
+        } }
+        val api = f.catalogApi(); val scope = api.session.capture()!!
+        val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val adds = adds(api, MutableStateFlow(emptyMap()), io)
+            fun now() = adds.find(scope, facts.recording)!!
+            assertEquals(AddOutcome.Failed, runBlocking { adds.add(scope, facts, chosen(1)).await() })
+            list = """[{"job_id":"$JOB_ID","status":"downloading","progress":5,"track_id":null,"source_type":"youtube","created_at":"2026-12-29T12:00:00Z","recording":{"mbid":"${id(1)}","title":"Pop Off","chosen":"listener"}}]"""
+            adds.take(scope, api.recentImports(scope))
+            assertEquals(AddPhase.Working, now().phase); assertEquals(JOB_ID, now().job!!.value)
+            assertEquals("What the listener saw stays", "Hill", now().song.album); assertNotNull(now().pick)
+        } finally { io.cancel() }
+    }
+
     @Test fun anUncertainAddIsSentOnceAndAnotherAccountSeesNoneOfIt() = HttpsFixture().use { f ->
         val arrived = CountDownLatch(1); val release = CountDownLatch(1)
         val seen = f.serve { request ->

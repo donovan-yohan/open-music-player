@@ -9,8 +9,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.soundq.android.data.Track
 import com.soundq.android.data.discovery.AddPhase
+import com.soundq.android.data.discovery.covers
 import com.soundq.android.data.discovery.SongAdd
+import com.soundq.android.data.imports.ImportJob
 import com.soundq.android.product.ProductViewModel
+import com.soundq.android.product.imports.importStatus
 import com.soundq.designsystem.*
 
 /** Songs Discover is adding, on the Imports page. A failed one keeps its own name and both ways forward. */
@@ -33,6 +36,13 @@ internal class ImportedSongs(private val model: ProductViewModel, private val ho
                     Modifier.semantics { contentDescription = DiscoverCopy.chooseFor(add.song.title) }, SoundQButtonVariant.Secondary)
             }
         }
+    }
+    /** A song from an earlier session that needs nothing more. [select] shows its import above, like any other. */
+    @Composable fun Named(job: ImportJob, select: () -> Unit) {
+        val song = job.song ?: return
+        val covers = remember(job) { song.covers() }
+        SoundQMediaRow(song.title, joined(song.artist, song.album), false, select, null, artwork = { host?.Cover(covers) },
+            supporting = importStatus(job.status), stacked = true)
     }
     @Composable fun Sheets() { host?.let { MusicSongSheets(model, it, null, null, addToPlaylist) } }
 }

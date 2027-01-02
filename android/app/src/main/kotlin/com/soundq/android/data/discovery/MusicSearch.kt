@@ -69,6 +69,10 @@ internal class Upload(val source: ImportSource, val provider: SourceProvider, va
     val durationMs: Long?, val thumbnailUrl: String?, val preview: ImportSource, val lengthDeltaMs: Long?,
     val versionWord: String?, val differs: Boolean, val automatic: Boolean) {
     override fun toString() = "Upload([redacted])"
+    companion object {
+        /** An upload the listener picked before a restart. Its address is all that is left of it. */
+        fun again(source: ImportSource) = Upload(source, SourceProvider.entries.single { it.wire == source.provider }, "", "", null, null, source, null, null, false, false)
+    }
 }
 internal class UploadPage(val query: String, val failed: Set<SourceProvider>, val uploads: List<Upload>)
 

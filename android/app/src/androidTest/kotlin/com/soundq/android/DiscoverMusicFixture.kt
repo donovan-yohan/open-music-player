@@ -61,6 +61,8 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
     @Volatile var previewMissing: Set<String> = emptySet()
     @Volatile var finishImports = true
     @Volatile var failImports = false
+    /** Uploads whose download fails. */
+    @Volatile var broken: Set<String> = emptySet()
     /** Uploads this account already saved as another song, with that song's title. */
     @Volatile var used: Map<String, String> = emptyMap()
     /** Recording to Library track. A chosen upload counts, because it is this account's. */
@@ -104,7 +106,7 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
         val reads = Regex("/catalog/recordings/([0-9a-f-]{36})/(uploads|add)").matchEntire(path)
         val mine = path == "/me/discovery/picks" && picks || path == "/discover/music" || path.startsWith("/discover/releases/") || reads != null || path == "/discovery/preview" ||
             path == "/discovery/search" || path == "/source-selections" || path == "/queue/items" && request.method == "POST" || path == "/discovery/podcasts" || path.startsWith("/downloads/") && path.removePrefix("/downloads/").let { jobs.containsKey(it) || it == UPLOAD_JOB } || path == "/library" ||
-            request.method == "DELETE" && path.startsWith("/library/tracks/") || path == "/playback/urls"
+            request.method == "DELETE" && path.startsWith("/library/tracks/") || path == "/playback/urls" || path == "/downloads" && request.method == "GET"
         if (!mine) return fallback.dispatch(request)
         val body = request.body?.takeIf { it.size > 0 }?.let { JSONObject(it.utf8()) }
         sent += Sent(request.method, path, query, body)
@@ -123,6 +125,7 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
             path == "/discovery/search" -> providers(query)
             path == "/source-selections" -> select(checkNotNull(body))
             path == "/queue/items" -> json("""{"queue":{"items":[]},"downloadJobId":"$UPLOAD_JOB","idempotent":false}""", 202)
+            path == "/downloads" -> json(JSONObject().put("jobs", (jobs.keys.filter { it !in replaced }.map(::state) + link).json()))
             path == "/playback/urls" -> if (checkNotNull(body).getJSONArray("trackIds").getLong(0) in superseded) refusal("TRACK_NOT_FOUND", 404) else fallback.dispatch(request)
             path == "/discovery/podcasts" -> json("""{"results":[],"partial":false}""")
             request.method == "DELETE" -> { removeTrack(path.substringAfterLast('/').toLong()); MockResponse.Builder().code(204).build() }
@@ -228,21 +231,32 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
             .put("selectedCandidateId", body.getString("candidateId")).put("action", "selected").put("selectedCandidate", candidate(provider, index.toInt(), row)), 201)
     }
 
+    /** An ordinary link, which names no song. */
+    private val link get() = JSONObject("""{"job_id":"123e4567-e89b-12d3-a456-426614174051","status":"failed","progress":5,"track_id":null,"source_type":"youtube","created_at":"2026-12-28T12:00:00Z"}""")
     private fun job(id: String): MockResponse {
         if (id == UPLOAD_JOB) return json("""{"job_id":"$id","status":"downloading","progress":40,"track_id":null,"source_type":"youtube","created_at":"2026-12-29T12:00:00Z"}""")
+        return json(state(id))
+    }
+    private fun state(id: String): JSONObject {
         val job = jobs.getValue(id)
-        if (id in replaced) return json(JSONObject().put("job_id", id).put("status", "failed").put("progress", 40).put("track_id", JSONObject.NULL)
-            .put("source_type", "youtube").put("created_at", "2026-12-29T12:00:00Z"))
-        val done = finishImports && !failImports
+        if (id in replaced) return JSONObject().put("job_id", id).put("status", "failed").put("progress", 40).put("track_id", JSONObject.NULL)
+            .put("source_type", "youtube").put("created_at", "2026-12-29T12:00:00Z")
+        val failed = failImports || job.body.optString("url") in broken
+        val done = job.track != null || finishImports && !failed
         if (done) synchronized(this) { if (job.track == null) {
             val old = saved[job.recording]
             val track = generateSequence(90L) { it + 1 }.first { next -> next != old && next !in superseded && library.none { it.getLong("id") == next } }
             old?.let { superseded += it; library.removeAll { row -> row.getLong("id") == it } }
             keep(job, track); saved[job.recording] = track; uploadOf[job.recording] = job.body.optString("url"); job.track = track
         } }
-        val status = if (failImports) "failed" else if (done) "complete" else "downloading"
-        return json(JSONObject().put("job_id", id).put("status", status).put("progress", if (done) 100 else 40)
-            .put("track_id", if (done) job.track else JSONObject.NULL).put("source_type", "youtube").put("created_at", "2026-12-29T12:00:00Z"))
+        val status = if (done) "complete" else if (failed) "failed" else "downloading"
+        val song = listOf("kiiikiii", "love", "sabbath", "nirvana", "weak").flatMap { rows(it).objects() }.first { it.optString("mbid") == job.recording }
+        return JSONObject().put("job_id", id).put("status", status).put("progress", if (done) 100 else 40)
+            .put("track_id", if (done) job.track else JSONObject.NULL).put("source_type", "youtube").put("created_at", "2026-12-29T12:00:00Z")
+            .put("url", job.body.optString("url").ifEmpty { automatic ?: uploads().getJSONObject(0).getString("url") })
+            .put("recording", JSONObject().put("mbid", job.recording).put("title", song.getString("title")).put("artist", song.getString("artist")).put("album", song.getString("album"))
+                .put("editionMbid", job.body.optString("editionMbid").ifEmpty { null }).put("durationMs", song.getLong("durationMs")).put("chosen", if (job.body.has("url")) "listener" else "automatic")
+                .also { facts -> facts.optString("editionMbid").ifEmpty { null }?.let { facts.put("coverArtUrl", "https://coverartarchive.org/release/$it/front-250") } })
     }
 
     /** Like the server: the song's own facts and its real audio length. The upload's words never reach the Library. */

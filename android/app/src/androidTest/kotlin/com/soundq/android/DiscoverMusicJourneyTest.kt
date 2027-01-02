@@ -802,6 +802,52 @@ class DiscoverMusicJourneyTest {
         until("one song, the new one") { app.graph.library.state.value.rows.map { it.id.value } == listOf(server.saved.getValue(POP_OFF)) }
     }
 
+    /** Nothing in memory, as after a restart. The server's list is what brings the adds back. */
+    @Test fun addsFromBeforeARestartKeepTheirNamesAndBothWaysForward() {
+        val picked = server.uploads().getJSONObject(1).getString("url")
+        server.broken = setOf(picked)
+        server.finishImports = false
+        server.automatic = server.uploads().getJSONObject(0).getString("url")
+        openWhyKiiiKiii()
+        tap(named("Add to Library: SWEET SOUR, KiiiKiii"))
+        waitFor(hasContentDescription("Adding to Library: SWEET SOUR"))
+        chooseAgain()
+        tap(upload(server.uploads().getJSONObject(1)))
+        compose.onNodeWithContentDescription("Use this source, adds to Library").performClick()
+        until("the download failed", 20_000) { app.graph.musicAdds.state.value.values.any { it.phase.name == "Failed" } }
+        val vm = model
+        compose.runOnIdle { vm.logout() }
+        until("nothing is remembered") { app.graph.session.capture() == null && app.graph.musicAdds.state.value.isEmpty() }
+        val before = server.sent("/downloads").size
+        tab("Library")
+        compose.signInThroughSettings("discover-music@example.test", "fixture-only-password") { app.graph.session.capture() != null }
+
+        // What still runs says so before anything is opened. What had failed waits in Imports.
+        waitFor(strip("Adding SWEET SOUR"), 20)
+        assertEquals("One question for each start", before + 1, server.sent("/downloads").size)
+        tap(named("Open Imports"))
+        waitFor(named("Retry Pop Off Pop Off")); assertTrue(shown(named("Choose source for Pop Off Pop Off")))
+        assertTrue(shown(hasText("Pop Off Pop Off")) && shown(hasText("KiiiKiii · WhyKiiiKiii")) && shown(hasText("Couldn’t add", substring = true)))
+        assertTrue(shown(hasText("SWEET SOUR")))
+        until("the song shows its cover", 20_000) { painted("media-artwork", covers.tint(WHY_EDITION)) > .3f }
+        assertEquals("Only an ordinary link is named after its provider", 1, compose.onAllNodesWithText("YouTube import").fetchSemanticsNodes().size)
+        capture("imports-after-restart")
+        tap(named("Choose source for Pop Off Pop Off"))
+        waitFor(sheet)
+        compose.onNodeWithContentDescription("Close").performClick()
+        until("the sheet closes") { !shown(sheet) }
+
+        server.broken = emptySet()
+        val sent = server.adds().size
+        tap(named("Retry Pop Off Pop Off"))
+        until("the same add is sent again") { server.adds().size == sent + 1 }
+        assertEquals(picked, server.adds().last().body!!.getString("url")); assertEquals(WHY_EDITION, server.adds().last().body!!.getString("editionMbid"))
+        server.finishImports = true
+        waitFor(hasContentDescription("In Library: Pop Off Pop Off"), 20)
+        waitFor(hasContentDescription("In Library: SWEET SOUR"), 20)
+        capture("imports-after-retry")
+    }
+
     /** A matched upload without audio is marked, and a different one plays without another tap on the song. */
     @Test fun anUploadThatWillNotPlayIsMarkedAndAnAccountChangeClearsEverything() {
         val broken = server.uploads().getJSONObject(0).getString("url")
