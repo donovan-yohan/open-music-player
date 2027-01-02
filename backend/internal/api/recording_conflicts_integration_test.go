@@ -271,6 +271,14 @@ func TestACutReleaseListKeepsTheAlbum(t *testing.T) {
 	wantFields(t, f.song(f.account), map[string]any{
 		"title": "Pop Off Pop Off", "album": "WhyKiiiKiii", "cover_art_url": albumCover, "release_group_mbid": whyKiiiKiii, "release_mbid": nil, "track_number": nil,
 	})
+
+	// A metadata file with the album knows where the song is on it.
+	job = f.request(f.other, map[string]any{"url": link, "indexRef": f.storeAlbum(uuid.NewString())}, http.StatusCreated)
+	if len(job.Missing) != 0 {
+		t.Errorf("with the album stored, missing = %v", job.Missing)
+	}
+	f.wait(f.other, job.JobID)
+	wantFields(t, f.song(f.other), savedPopOff)
 }
 
 // A worker writes its final failure to the queue first. If the row misses it, the

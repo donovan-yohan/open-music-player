@@ -87,6 +87,10 @@ func TestStoredReleases(t *testing.T) {
 	if page = browse(4, 20, 290); len(page.Results) != 10 || page.HasMore || page.NextOffset != nil || page.Results[9].ReleaseMBID != ct.EditionID(699) {
 		t.Fatalf("last editions: %+v", page)
 	}
+	// Every edition carries the length of the whole group's usual one.
+	if page.Results[0].Group.UsualLength != 1 {
+		t.Fatalf("usual length: %+v", page.Results[0].Group)
+	}
 	list, err := idx.GetEditionTracklist(t.Context(), uuid.MustParse(ct.EditionID(3)))
 	if err != nil || list.DiscCount != 100 || list.TrackCount != 200 || list.Tracks[199].DiscPosition != 100 || list.Tracks[199].RecordingMBID != ct.RecordingID(100) || list.Group.ReleaseType != "Album" {
 		t.Fatalf("box set: %+v, %v", list, err)

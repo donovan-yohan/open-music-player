@@ -39,6 +39,10 @@ func (g *StoredGroup) Editions() ([]DiscoverEdition, error) {
 			return nil, err
 		}
 	}
+	usual := usualLength(editions)
+	for i := range editions {
+		editions[i].Group.UsualLength = usual
+	}
 	return editions, nil
 }
 

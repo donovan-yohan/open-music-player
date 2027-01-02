@@ -45,6 +45,9 @@ type DiscoverEdition struct {
 type DiscoverEditionGroup struct {
 	Title, Artist, ReleaseType, FirstReleaseDate string
 	ArtistCredits                                []ArtistCredit
+	// UsualLength is usualLength of every edition, when all are at hand. A
+	// page may show only the first few of them.
+	UsualLength int
 }
 
 type DiscoverEditionTracklist struct {

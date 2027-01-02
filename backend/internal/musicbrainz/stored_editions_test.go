@@ -71,6 +71,9 @@ func TestStoredEditionsMatchLiveOnes(t *testing.T) {
 				t.Fatal(err)
 			}
 			stored, err := group.Editions()
+			for i := range stored { // a live page can't know it
+				stored[i].Group.UsualLength = 0
+			}
 			if err != nil || !reflect.DeepEqual(stored, live.Results) {
 				t.Fatalf("%s: %v\n%+v\nlive\n%+v", g["id"], err, stored, live.Results)
 			}

@@ -762,47 +762,55 @@ func TestAddRecordingWhileMusicBrainzIsBusy(t *testing.T) {
 	}
 }
 
+// storeAlbum mounts a metadata file that has the album, with a second edition
+// that lacks the song, and returns the song's reference in it.
+func (f *addFixture) storeAlbum(other string) string {
+	f.t.Helper()
+	const act = `[{"name":"KiiiKiii","artist":{"id":"bdbc7927-6ff5-4a64-a2dd-9756323008e1","name":"KiiiKiii"}}]`
+	path := filepath.Join(f.t.TempDir(), "index.sqlite")
+	identity := func(kind, mbid, title string) catalog.Record {
+		return catalog.Record{Identity: catalog.Identity{Kind: kind, MBID: mbid, Title: title, Artist: "KiiiKiii", ArtistMBIDs: []string{"bdbc7927-6ff5-4a64-a2dd-9756323008e1"}}, Credits: []string{"KiiiKiii"}}
+	}
+	song := identity(catalog.Song, popOff, "Pop Off Pop Off")
+	song.Album, song.AlbumMBID, song.DurationMS = "WhyKiiiKiii", whyKiiiKiii, 141285
+	tracks := ""
+	for i, recording := range []string{uuid.NewString(), uuid.NewString(), popOff} {
+		tracks += fmt.Sprintf(`,{"position":%d,"number":"%d","title":"%s","length":141285,"recording":{"id":"%s"}}`, i+1, i+1, []string{"A", "B", "Pop Off Pop Off"}[i], recording)
+	}
+	media := `"media":[{"position":1,"format":"Digital Media","track-count":`
+	lists := catalogtest.Tracklists(1,
+		`{"group":{"id":"`+whyKiiiKiii+`","title":"WhyKiiiKiii","primary-type":"EP","artist-credit":`+act+`,"releases":[{"id":"`+digitalIssue+`","title":"WhyKiiiKiii","date":"2026-08-10","country":"XW","status":"Official",`+media+`3}]},`+
+			`{"id":"`+other+`","title":"WhyKiiiKiii","date":"2026-08-11","status":"Official",`+media+`1}]}]}}`,
+		`{"release":{"id":"`+digitalIssue+`","release-group":"`+whyKiiiKiii+`","media":[{"tracks":[`+tracks[1:]+`]}]}}`,
+		`{"release":{"id":"`+other+`","release-group":"`+whyKiiiKiii+`","media":[{"tracks":[{"position":1,"number":"1","title":"C","recording":{"id":"`+uuid.NewString()+`"}}]}]}}`)
+	if _, err := metadataindex.BuildWithTracklists(f.t.Context(), path, bytes.NewReader(catalogtest.Feed(0, 1, song, identity(catalog.Album, whyKiiiKiii, "WhyKiiiKiii"))), bytes.NewReader(lists)); err != nil {
+		f.t.Fatal(err)
+	}
+	index, err := metadataindex.Open(f.t.Context(), path)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { _ = index.Close() })
+	f.add.Index = index
+	page, err := index.SourceSearch(f.t.Context(), catalog.Song, "Pop Off Pop Off", 5, 0)
+	if err != nil || len(page.Results) != 1 {
+		f.t.Fatal(page, err)
+	}
+	return page.Results[0].IndexRef
+}
+
 // The file has the album, so a song keeps its place on it through an outage.
 func TestAddRecordingFromTheStoredAlbum(t *testing.T) {
-	const act = `[{"name":"KiiiKiii","artist":{"id":"bdbc7927-6ff5-4a64-a2dd-9756323008e1","name":"KiiiKiii"}}]`
 	other := uuid.NewString()
 	for _, from := range []string{"album page", "search"} {
 		t.Run(from, func(t *testing.T) {
 			f := newAddFixture(t)
 			link := f.upload("PickedByMe1", 147, nil)
 			f.busy.Store(true)
-			path := filepath.Join(t.TempDir(), "index.sqlite")
-			identity := func(kind, mbid, title string) catalog.Record {
-				return catalog.Record{Identity: catalog.Identity{Kind: kind, MBID: mbid, Title: title, Artist: "KiiiKiii", ArtistMBIDs: []string{"bdbc7927-6ff5-4a64-a2dd-9756323008e1"}}, Credits: []string{"KiiiKiii"}}
-			}
-			song := identity(catalog.Song, popOff, "Pop Off Pop Off")
-			song.Album, song.AlbumMBID, song.DurationMS = "WhyKiiiKiii", whyKiiiKiii, 141285
-			tracks := ""
-			for i, recording := range []string{uuid.NewString(), uuid.NewString(), popOff} {
-				tracks += fmt.Sprintf(`,{"position":%d,"number":"%d","title":"%s","length":141285,"recording":{"id":"%s"}}`, i+1, i+1, []string{"A", "B", "Pop Off Pop Off"}[i], recording)
-			}
-			media := `"media":[{"position":1,"format":"Digital Media","track-count":`
-			lists := catalogtest.Tracklists(1,
-				`{"group":{"id":"`+whyKiiiKiii+`","title":"WhyKiiiKiii","primary-type":"EP","artist-credit":`+act+`,"releases":[{"id":"`+digitalIssue+`","title":"WhyKiiiKiii","date":"2026-08-10","country":"XW","status":"Official",`+media+`3}]},`+
-					`{"id":"`+other+`","title":"WhyKiiiKiii","date":"2026-08-11","status":"Official",`+media+`1}]}]}}`,
-				`{"release":{"id":"`+digitalIssue+`","release-group":"`+whyKiiiKiii+`","media":[{"tracks":[`+tracks[1:]+`]}]}}`,
-				`{"release":{"id":"`+other+`","release-group":"`+whyKiiiKiii+`","media":[{"tracks":[{"position":1,"number":"1","title":"C","recording":{"id":"`+uuid.NewString()+`"}}]}]}}`)
-			if _, err := metadataindex.BuildWithTracklists(t.Context(), path, bytes.NewReader(catalogtest.Feed(0, 1, song, identity(catalog.Album, whyKiiiKiii, "WhyKiiiKiii"))), bytes.NewReader(lists)); err != nil {
-				t.Fatal(err)
-			}
-			index, err := metadataindex.Open(t.Context(), path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = index.Close() })
-			f.add.Index = index
+			ref := f.storeAlbum(other)
 			body := map[string]any{"url": link, "editionMbid": digitalIssue}
 			if from == "search" {
-				page, err := index.SourceSearch(t.Context(), catalog.Song, "Pop Off Pop Off", 5, 0)
-				if err != nil || len(page.Results) != 1 {
-					t.Fatal(page, err)
-				}
-				body = map[string]any{"url": link, "indexRef": page.Results[0].IndexRef}
+				body = map[string]any{"url": link, "indexRef": ref}
 			}
 			f.refuse(map[string]any{"url": link, "editionMbid": other}, http.StatusBadRequest, "EDITION_MISMATCH")
 			f.run()

@@ -404,6 +404,14 @@ func (h *RecordingAddHandlers) song(ctx context.Context, id, edition uuid.UUID, 
 		song.EditionMBID, song.Disc, song.Track = release.ReleaseMBID, release.Disc, release.Track
 		song.CoverArtURL = h.Music.CoverURL(*release)
 	}
+	// MusicBrainz lists at most 25 releases of a song and not how long each is.
+	// The file knows which one the album opens with.
+	if edition == uuid.Nil {
+		if opened, err := h.stored(ctx, id, edition, indexed); err == nil && opened.EditionMBID != "" && opened.EditionMBID != song.EditionMBID {
+			song.Album, song.ReleaseGroupMBID, song.CoverArtURL = opened.Album, opened.ReleaseGroupMBID, opened.CoverArtURL
+			song.EditionMBID, song.Disc, song.Track = opened.EditionMBID, opened.Disc, opened.Track
+		}
+	}
 	if recording != nil && recording.URL != nil {
 		song.link = *recording.URL
 	}

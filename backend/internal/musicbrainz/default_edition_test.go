@@ -9,6 +9,10 @@ func TestDefaultEdition(t *testing.T) {
 	edition := func(id, status, date, country string, formats ...string) DiscoverEdition {
 		return DiscoverEdition{ReleaseMBID: id, Status: status, Date: date, Country: country, Formats: formats, DiscCount: 1}
 	}
+	songs := func(e DiscoverEdition, n int, note string) DiscoverEdition {
+		e.ListedTracks, e.Disambiguation = &n, note
+		return e
+	}
 	empty := edition("empty", "Official", "2020-01-01", "XW", "Digital Media")
 	empty.DiscCount = 0
 	for _, tt := range []struct {
@@ -33,6 +37,28 @@ func TestDefaultEdition(t *testing.T) {
 			edition("newer", "Promotion", "2001-02", "US", "CD"),
 			edition("older", "", "1999", "GB", "12\" Vinyl"),
 		}, "older"},
+		{"the album before a box with the original's date", []DiscoverEdition{
+			songs(edition("box", "Official", "1969-09-26", "XW", "Digital Media"), 40, "super deluxe"),
+			songs(edition("original", "Official", "1969-09-26", "GB", "12\" Vinyl"), 17, ""),
+			songs(edition("reissue", "Official", "1987-10-19", "JP", "CD"), 17, ""),
+		}, "original"},
+		{"an original known only by its year", []DiscoverEdition{
+			songs(edition("box", "Official", "1969-09-26", "XW", "Digital Media"), 40, ""),
+			songs(edition("original", "Official", "1969", "GB", "12\" Vinyl"), 17, ""),
+		}, "original"},
+		{"not the version that lost two songs abroad", []DiscoverEdition{
+			songs(edition("original", "Official", "1965-12-03", "GB", "12\" Vinyl"), 14, ""),
+			songs(edition("abroad", "Official", "1965-12-06", "US", "12\" Vinyl"), 12, ""),
+			songs(edition("abroad too", "Official", "1965-12-06", "CA", "12\" Vinyl"), 12, ""),
+		}, "original"},
+		{"not a later cut-down issue", []DiscoverEdition{
+			songs(edition("original", "Official", "2001-05-01", "GB", "CD"), 14, ""),
+			songs(edition("budget", "Official", "2005-05-01", "GB", "CD"), 10, ""),
+		}, "original"},
+		{"uncensored", []DiscoverEdition{
+			songs(edition("a-clean", "Official", "2016-04-23", "XW", "Digital Media"), 12, "clean"),
+			songs(edition("explicit", "Official", "2016-04-23", "US", "Digital Media"), 12, "explicit"),
+		}, "explicit"},
 		{"no media is not an edition to open", []DiscoverEdition{empty, edition("real", "Official", "2021-01-01", "US", "CD")}, "real"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
