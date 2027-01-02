@@ -15,6 +15,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.SimpleBasePlayer
 import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
 import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -39,6 +40,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowToast
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit.SECONDS
@@ -95,6 +97,22 @@ class PlayAlongPanelTest {
         } finally { compose.mainClock.autoAdvance = true }
         line.assertIsDisplayed()
         assertEquals(2, f.laneReads.get())
+    }
+
+    @Test fun failedLyricSeekIsAToastAndLeavesTheLanesWhereTheyAre() = withPanel { f ->
+        ShadowToast.reset()
+        val lanes = listOf("player-clock-progress", "player-clock-time", "play-along-lyrics", "play-along-chords")
+        fun places() = lanes.map { compose.onNodeWithTag(it, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot }
+        val before = places()
+        compose.onNodeWithTag("play-along-lyric-0").performClick()
+        waitForPlayer("seek entered MediaSession") { f.seekReads.size == 1 }
+        assertEquals(before, places())
+        assertEquals(0, ShadowToast.shownToastCount())
+        compose.runOnIdle { f.firstSeek.set(SessionResult(SessionError.ERROR_INVALID_STATE)) }
+        waitForPlayer("failed seek is said") { ShadowToast.shownToastCount() == 1 }
+        assertEquals("Couldn't seek", ShadowToast.getTextOfLatestToast())
+        assertEquals(before, places())
+        compose.onNodeWithTag("player-clock-progress").assertIsEnabled()
     }
 
     @Test fun playingSuccessorWithoutLanesCanPauseOnlyWithLiveRouteAndCapability() = withPanel { f ->

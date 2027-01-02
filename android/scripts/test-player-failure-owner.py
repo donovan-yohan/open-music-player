@@ -260,7 +260,7 @@ feedback = (b / 'product/PlayerFailureFeedback.kt').read_text().replace('PlayerF
 emit('Feedback.kt', feedback)
 emit('Toast.kt', '''package com.soundq.android.failureownerprobe
 internal class ProbeContext
-internal class ProbeToast(val message:String) {fun show(){shown+=message};fun cancel(){cancelled++};companion object {const val LENGTH_LONG=1;val shown=mutableListOf<String>();var cancelled=0;fun reset(){shown.clear();cancelled=0};fun makeText(c:ProbeContext,m:String,d:Int)=ProbeToast(m)}}
+internal class ProbeToast(val message:String) {fun show(){shown+=message};fun cancel(){cancelled++};companion object {const val LENGTH_SHORT=0;const val LENGTH_LONG=1;val shown=mutableListOf<String>();var cancelled=0;fun reset(){shown.clear();cancelled=0};fun makeText(c:ProbeContext,m:String,d:Int)=ProbeToast(m)}}
 ''')
 if a.standalone:
     emit('OutOfScope.kt', '''package com.soundq.android.playback
