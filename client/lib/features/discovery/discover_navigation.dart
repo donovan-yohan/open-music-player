@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 import '../../core/api/api_client.dart';
 import '../../core/api/catalog_api.dart';
 import 'artist_screen.dart';
+import 'discover_visit.dart';
 import 'release_screen.dart';
 
 /// What a row already knows about the page it opens, so the header is there
@@ -58,6 +59,7 @@ final class ReleaseByEdition extends ReleaseRef {
   final EditionId id;
 }
 
+const _search = '/search';
 const _artists = '/search/artist';
 const _releases = '/search/release';
 const _editions = '/search/edition';
@@ -109,6 +111,50 @@ Future<void> openRelease(
         header.toMap(),
         () => ReleaseScreen(client: client, release: release, header: header));
 
+final _opened = Expando<bool>();
+
+/// The search in the address the app was opened with, once. From then on the
+/// page knows better: an older step of the browser's history must not bring a
+/// search back, least of all another account's.
+({String words, DiscoverSection section})? searchToRestore(
+    BuildContext context) {
+  final router = GoRouter.maybeOf(context);
+  if (router == null || _opened[router] == true) return null;
+  _opened[router] = true;
+  final asked = router.routerDelegate.currentConfiguration.uri.queryParameters;
+  final words = asked['q']?.trim() ?? '';
+  return words.isEmpty
+      ? null
+      : (
+          words: words,
+          section: DiscoverSection.values.asNameMap()[asked['tab']] ??
+              DiscoverSection.all
+        );
+}
+
+/// Keeps the search in the address, so a refresh finds it again. It changes the
+/// current step of the history and never adds one.
+void keepSearchInAddress(BuildContext context, DiscoverVisit visit) {
+  final router = GoRouter.maybeOf(context);
+  if (router == null) return;
+  final shown = router.routerDelegate.currentConfiguration;
+  final top = shown.last;
+  if (top is ImperativeRouteMatch || top.matchedLocation != _search) return;
+  final address = Uri(
+          path: _search,
+          queryParameters: visit.older || visit.words.isEmpty
+              ? null
+              : {
+                  'q': visit.words,
+                  if (visit.section != DiscoverSection.all)
+                    'tab': visit.section.name
+                })
+      .toString();
+  if (shown.uri.toString() != address) {
+    Router.neglect(context, () => router.go(address));
+  }
+}
+
 /// Gives the page of release [from] the address of the one it was merged into,
 /// in the same step of the history. Does nothing, and says so, while another
 /// page is on top.
@@ -116,12 +162,12 @@ bool renameRelease(BuildContext context, ReleaseGroupId from, ReleaseGroupId to,
     ReleaseHeader header) {
   final router = GoRouter.maybeOf(context);
   if (router == null) return true;
-  final top = router.routerDelegate.currentConfiguration.last.matchedLocation;
-  if (top != '$_releases/${from.value}') return false;
+  final top = router.routerDelegate.currentConfiguration.last;
+  if (top.matchedLocation != '$_releases/${from.value}') return false;
   final address = '$_releases/${to.value}';
   Router.neglect(
       context,
-      () => router.canPop()
+      () => top is ImperativeRouteMatch
           ? router.replace(address, extra: header.toMap())
           : router.go(address, extra: header.toMap()));
   return true;
@@ -131,7 +177,7 @@ bool renameRelease(BuildContext context, ReleaseGroupId from, ReleaseGroupId to,
 void leaveDiscoverPage(BuildContext context) {
   final router = GoRouter.maybeOf(context);
   if (router != null && !router.canPop()) {
-    router.go('/search');
+    router.go(_search);
   } else {
     Navigator.of(context).maybePop();
   }
@@ -141,9 +187,7 @@ void leaveDiscoverPage(BuildContext context) {
 /// in the browser's history.
 List<GoRoute> discoverRoutes() {
   String? known(BuildContext _, GoRouterState state) =>
-      CatalogApi.validRecordingId(state.pathParameters['id']!)
-          ? null
-          : '/search';
+      CatalogApi.validRecordingId(state.pathParameters['id']!) ? null : _search;
   GoRoute page(
           String path,
           Widget Function(ApiClient client, String id, GoRouterState state)

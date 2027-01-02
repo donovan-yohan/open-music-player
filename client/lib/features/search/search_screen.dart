@@ -15,6 +15,7 @@ import '../discovery/add_strip.dart';
 import '../discovery/catalog_browser.dart';
 import '../discovery/discover_copy.dart';
 import '../discovery/discover_rows.dart';
+import '../discovery/discover_navigation.dart';
 import '../discovery/discover_visit.dart';
 import '../discovery/discover_widgets.dart';
 import '../discovery/song_controls.dart';
@@ -112,7 +113,23 @@ class _SearchScreenState extends State<SearchScreen> {
 
   /// Takes up this account's visit where it was left.
   void _enter() {
-    _visit = DiscoverVisit.of(_catalog)..addListener(_visited);
+    _visit = DiscoverVisit.of(_catalog);
+    if (searchToRestore(context) case final search? when _visit.words.isEmpty) {
+      _visit
+        ..open(search.section)
+        ..search(search.words, submitted: true);
+      // The page without words would have asked this, and the answer says
+      // whether there are podcasts.
+      _podcastsUnknown = true;
+      unawaited(_catalog
+          .browse(releases: true)
+          .then<void>((_) {}, onError: (_) {})
+          .whenComplete(() {
+        _podcastsUnknown = false;
+        _podcastsGone();
+      }));
+    }
+    _visit.addListener(_visited);
     _wasOlder = _visit.older;
     if (_wasOlder) {
       _podcasts.search('');
@@ -122,14 +139,26 @@ class _SearchScreenState extends State<SearchScreen> {
     }
     _podcasts.addListener(_podcastsGone);
     _openPodcasts();
+    _keepAddress();
   }
 
-  bool _wasOlder = false;
+  void _keepAddress() => WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) keepSearchInAddress(context, _visit);
+      });
+
+  @override
+  void didUpdateWidget(SearchScreen old) {
+    super.didUpdateWidget(old);
+    _keepAddress();
+  }
+
+  bool _wasOlder = false, _podcastsUnknown = false;
 
   /// A server can turn podcasts off. Its tab goes, so the page must not stay
   /// on it.
   void _podcastsGone() {
     if (!mounted ||
+        _podcastsUnknown ||
         _podcasts.configured ||
         _visit.older ||
         _visit.section != DiscoverSection.podcasts) {
@@ -156,6 +185,7 @@ class _SearchScreenState extends State<SearchScreen> {
       _openPodcasts();
     }
     setState(() {});
+    _keepAddress();
   }
 
   late ResearchJobService _researchService;

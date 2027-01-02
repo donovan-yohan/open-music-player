@@ -291,10 +291,11 @@ ResponseBody job(String id, String status, {int? trackId}) => jsonReply({
 
 /// Discover inside a shell that keeps the player mounted, as the app has it.
 class DiscoverBench {
-  DiscoverBench(this.wire, this.playback);
+  DiscoverBench(this.wire, this.playback, this.location);
   final CatalogWire wire;
   final RecordedPlayback playback;
-  late final GoRouter router = GoRouter(initialLocation: '/search', routes: [
+  final String location;
+  late final GoRouter router = GoRouter(initialLocation: location, routes: [
     ShellRoute(builder: (_, __, child) => child, routes: [
       GoRoute(
           path: '/search',
@@ -308,9 +309,16 @@ class DiscoverBench {
           path: '/queue/imports',
           pageBuilder: (_, __) =>
               const NoTransitionPage(child: QueueScreen(showImportJobs: true))),
+      GoRoute(
+          path: '/elsewhere',
+          pageBuilder: (_, __) =>
+              const NoTransitionPage(child: Scaffold(body: SizedBox()))),
     ])
   ]);
   final opened = <Uri>[];
+
+  /// What the browser shows.
+  String get address => '${router.routerDelegate.currentConfiguration.uri}';
 
   /// The page on top, which the browser's address does not show.
   String get place {
@@ -402,6 +410,7 @@ Future<DiscoverBench> openDiscover(
     FutureOr<ResponseBody> Function(RequestOptions)? podcasts,
     RecordedPlayback? playback,
     double textScale = 1,
+    String location = '/search',
     Brightness brightness = Brightness.dark}) async {
   SharedPreferences.setMockInitialValues({});
   DiscoverCover.forgetMissing();
@@ -414,7 +423,7 @@ Future<DiscoverBench> openDiscover(
           ? jsonReply({'code': 'CATALOG_NOT_PUBLISHED'}, 404)
           : reply(request);
   final wire = CatalogWire(answer, podcasts: podcasts, discover: reply);
-  final bench = DiscoverBench(wire, playback ?? RecordedPlayback());
+  final bench = DiscoverBench(wire, playback ?? RecordedPlayback(), location);
   addTearDown(bench.router.dispose);
   await tester.pumpWidget(MultiProvider(
       providers: [

@@ -41,7 +41,7 @@ Future<void> showChooseSource(BuildContext context, DiscoverSong song) {
         if (song.api.isCurrent) return ChooseSource(song: song);
         // Another account must not see or finish this choice.
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (context.mounted) Navigator.of(context).pop();
+          if (context.mounted) closeSheet(context);
         });
         return const SizedBox.shrink();
       });

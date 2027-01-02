@@ -149,7 +149,7 @@ class _ListeningHistoryScreenState extends State<ListeningHistoryScreen> {
           children: [
             Icon(Icons.history, size: 48),
             SizedBox(height: 12),
-            Text('No listening history yet'),
+            Text('Nothing played yet'),
           ],
         ),
       );

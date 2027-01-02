@@ -797,6 +797,20 @@ void main() {
     });
 
     testWidgets(
+        'opening Discover again keeps the sheet that is open on it '
+        '${size.width}', (tester) async {
+      final bench = await openDiscover(tester, Server().call, size: size);
+      await searchMusic(tester, 'pop off');
+      await tapAdd(tester);
+      // The sidebar stays in reach beside the panel.
+      bench.router.go('/search');
+      await rest(tester);
+      expect(bench.address, '/search?q=pop+off');
+      expect(sheet, findsOneWidget);
+      await closeDiscover(tester);
+    });
+
+    testWidgets(
         'leaving the page by its address closes the sheet '
         '${size.width}', (tester) async {
       final bench = await openDiscover(tester, Server().call, size: size);

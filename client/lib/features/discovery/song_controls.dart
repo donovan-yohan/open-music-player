@@ -584,22 +584,31 @@ class ClosesWithPage extends StatefulWidget {
   State<ClosesWithPage> createState() => _ClosesWithPageState();
 }
 
+/// Takes the sheet or panel [context] is in off the screen, and nothing else if
+/// it is gone already.
+void closeSheet(BuildContext context) {
+  final route = ModalRoute.of(context);
+  if (route?.isActive == true) Navigator.of(context).removeRoute(route!);
+}
+
 class _ClosesWithPageState extends State<ClosesWithPage> {
   Object? _opened;
   @override
   void initState() {
     super.initState();
-    _opened = widget.router?.routerDelegate.currentConfiguration;
+    _opened = _page;
     widget.router?.routerDelegate.addListener(_moved);
   }
 
+  /// A search keeps its words in the address, so the address can change while
+  /// the page stays.
+  Object? get _page {
+    final top = widget.router?.routerDelegate.currentConfiguration.lastOrNull;
+    return (top?.pageKey, top?.matchedLocation);
+  }
+
   void _moved() {
-    if (!mounted ||
-        widget.router?.routerDelegate.currentConfiguration == _opened) {
-      return;
-    }
-    final route = ModalRoute.of(context);
-    if (route?.isActive == true) Navigator.of(context).removeRoute(route!);
+    if (mounted && _page != _opened) closeSheet(context);
   }
 
   @override
