@@ -378,8 +378,9 @@ func (db *DB) Migrate() error {
 	);
 	-- The catalog song this listener added the track as. It lives here and not on
 	-- tracks because one upload is one shared row: a pick there would rename and
-	-- re-identify it for every other account. Ownership, radio and source checks
-	-- must keep reading tracks.mb_verified, never this column.
+	-- re-identify it for every other account. Only this account's own answers may
+	-- read it (its Library, CatalogRepository.Owned). Anything that serves another
+	-- account or proves a source reads tracks.mb_verified.
 	ALTER TABLE track_metadata_overrides ADD COLUMN IF NOT EXISTS recording JSONB;
 
 	-- Track commit precedes Library attachment and job completion. Direct

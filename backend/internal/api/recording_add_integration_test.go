@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,6 +27,7 @@ import (
 	"github.com/openmusicplayer/backend/internal/db"
 	"github.com/openmusicplayer/backend/internal/discovery"
 	"github.com/openmusicplayer/backend/internal/download"
+	"github.com/openmusicplayer/backend/internal/logger"
 	"github.com/openmusicplayer/backend/internal/matcher"
 	"github.com/openmusicplayer/backend/internal/metadataindex"
 	"github.com/openmusicplayer/backend/internal/musicbrainz"
@@ -77,6 +79,18 @@ type addFixture struct {
 	busy    atomic.Bool // MusicBrainz answers 503
 	add     *RecordingAddHandlers
 	workers *download.Service
+	logs    *lockedBuffer
+}
+
+type lockedBuffer struct {
+	sync.Mutex
+	bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.Lock()
+	defer b.Unlock()
+	return b.Buffer.Write(p)
 }
 
 type addTransport func(*http.Request) (*http.Response, error)
@@ -91,7 +105,9 @@ func newAddFixture(t *testing.T) *addFixture {
 	} else if err != nil || u.Hostname() != "127.0.0.1" && u.Hostname() != "localhost" || u.Path != "/15" {
 		t.Fatal("explicit loopback fixture Redis database 15 required")
 	}
-	f := &addFixture{catalogFixture: newCatalogFixture(t, CatalogOptions{}), dir: t.TempDir(), store: &householdStore{data: map[string][]byte{}}, redis: redisURL}
+	f := &addFixture{catalogFixture: newCatalogFixture(t, CatalogOptions{}), dir: t.TempDir(), store: &householdStore{data: map[string][]byte{}}, redis: redisURL, logs: &lockedBuffer{}}
+	log.SetOutput(f.logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	if err := os.WriteFile(filepath.Join(f.dir, "yt-dlp"), []byte(addFake), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -116,6 +132,7 @@ func newAddFixture(t *testing.T) *addFixture {
 	tracks, library := db.NewTrackRepository(f.db), db.NewLibraryRepository(f.db)
 	service := auth.NewService(nil, nil, string(f.key))
 	f.router = NewRouterWithConfig(&RouterConfig{
+		Logger:       logger.New(&logger.Config{Level: logger.LevelDebug, Output: f.logs}),
 		AuthHandlers: auth.NewHandlers(service), AuthService: service, Catalog: NewCatalogHandlers(CatalogOptions{Repository: f.repo, Objects: f.objects}),
 		LibraryHandlers: NewLibraryHandlers(tracks, library), MatcherHandlers: matcher.NewHandler(nil, tracks),
 		TrackOverrideHandlers: NewTrackMetadataOverrideHandlers(db.NewTrackMetadataOverrideRepository(f.db), library),
@@ -718,6 +735,10 @@ func TestRecordingUploads(t *testing.T) {
 	}
 	f.mark("youtube.down")
 	f.mark("music.down")
+	get("?q=private+words", http.StatusOK)
+	if logs := f.logs.String(); !strings.Contains(logs, "/uploads") || strings.Contains(logs, "private") || strings.Contains(logs, "another wording") {
+		t.Errorf("the listener's words were logged, or nothing was: %.600s", logs)
+	}
 	if down := get("", http.StatusOK); fmt.Sprint(down.Providers) != "[{youtube failed} {soundcloud failed}]" || down.Uploads == nil || len(down.Uploads) != 0 {
 		t.Fatalf("outage = %+v", down)
 	}

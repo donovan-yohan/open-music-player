@@ -35,6 +35,34 @@ Use the existing authenticated API under `/api/v1`. Keep normal Discover, upload
 * The response is `{"recordingMbid":"…","searchId":"…","partial":false,"listings":[{"format":"flac","sizeBytes":23177123,"durationMs":183000,"sampleRateHz":44100,"bitDepth":16}]}`. Require both echoed IDs to match the request. At most 24 distinct listings. Formats: `flac`, `mp3`, `opus`, `ogg`, `wav`, `m4a`, `aac`, `alac`, `aiff`. Size is required (1–1099511627776 bytes). Optional positive integers: duration in ms up to 86400000, bitrate in kbps up to 20000, sample rate in Hz up to 768000, bit depth up to 64. These details are **reported by peers**, not verified. Listings have no play, save, open, download, reject or import action. They are never a `Source`.
 * A completed empty result is different from a partial response or a provider outage. Keep other sources usable while the peer search runs or fails. Drop results on a different account, selection, visit or closed sheet. A stale selection (`409`) needs a fresh local read, not another automatic outbound search. An unavailable provider (`503`) does not mean no matches.
 
+## Add a song from an upload
+
+A listener who knows the song but has no copy can let SoundQ pick an upload or choose one. Both routes are under `/api/v1`, need a signed-in account and work without a published catalog.
+
+`GET /catalog/recordings/{mbid}/uploads?q=&provider=&indexRef=` searches YouTube and SoundCloud and compares each upload with the song.
+
+* `q` defaults to the first credited artist and the title. It can also be one YouTube or SoundCloud link, which returns just that upload. Another link is `400 UNSUPPORTED_LINK`. The server never logs `q`.
+* `fit` is `likely` when automatic matching accepts the upload, `possible` when it names the song or the artist and its length is plausible, and `other` for the rest. Poor matches stay in the list, last.
+* `lengthDeltaMs` is the upload minus the song. `versionWord` is a word such as *live* or *sped up* that only the upload's title has. `differs` is true if the length is off by more than ten seconds or a tenth of the song, or if only one of the two names a version. `automatic` marks the upload the server would pick itself.
+* `providers` says `ok` or `failed` for each. One failure does not hide the other. If both fail, the answer is still `200` with no uploads.
+
+`POST /catalog/recordings/{mbid}/add` takes `{"url":"…","editionMbid":"…","indexRef":"…"}`, all optional.
+
+* Without `url` the server matches. No match is `409 NO_SOURCE_FOUND`; no provider answering is `503 SOURCES_UNAVAILABLE`. With `url` it uses that upload even if the length or title differs. The link rules are those of `POST /downloads`.
+* Success is `201` with a `jobId` for the usual download routes. Asking again returns the same job. If the account already has the song, the answer is `200` with its `trackId`. To change the upload, remove the song and add it again.
+* The title, artist, album, cover, disc and track number come from MusicBrainz, never from the client or the upload. `editionMbid` must hold the recording, or the answer is `400 EDITION_MISMATCH`. Without it the server takes the edition the album opens with.
+* When MusicBrainz is busy, `indexRef` identifies the song from the [metadata index](metadata-index.md). The index has no editions or track numbers, so those stay empty and `missing` names them. With neither, the answer is `503 MUSIC_UNAVAILABLE`.
+
+The facts are saved with the download job, so a retry or a restart keeps them. What the upload called itself stays in `metadata_provenance.raw_provider`.
+
+### Whose choice it is
+
+One upload is one stored track, shared by every account that saves it. A listener's pick is saved for that account only, in `track_metadata_overrides.recording`. Their Library shows the song's name, cover and number, and the song counts as theirs. The shared track keeps the upload's own title and stays unverified. Another account that saves the same upload sees the upload, and the pick gives nobody else a verified copy, a radio identity or a source.
+
+Only the server's own match can verify a track, and only when the transferred audio is within three seconds of the recording. It names a new track. It never renames one that already exists.
+
+`GET /library` adds `recording_mbid`, `release_group_mbid`, `release_mbid`, `disc_number` and `track_number` for a song added this way. `mb_recording_id` and `mb_verified` still describe the shared track. Resetting an edited title returns to the song's title, not the upload's.
+
 ## Private services
 
 Start with the [published catalog](catalog.md) or a [sealed metadata snapshot](metadata-index.md). The two optional integrations are off by default. They need neither a schema migration nor a rebuilt index. The server resolves the MBID, kind and snapshot generation again before using a selection. A publication supersedes the snapshot. A broken publication never authorizes fallback. Route a Sources read and its peer search to the same API process: the selection ID changes across restarts.
