@@ -1,11 +1,14 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -144,6 +147,13 @@ func TestUploadsDoNotWaitForMusicBrainz(t *testing.T) {
 	f.upload("TopicUpload", 141.3, map[string]any{"title": "Pop Off Pop Off", "artist": "KiiiKiii", "uploader": "KiiiKiii - Topic"})
 	f.surface("youtube", "TopicUpload")
 	ref := f.index("POP OFF POP OFF") // tells an indexed title from MusicBrainz's
+	// The search ends after MusicBrainz has answered.
+	f.mark("youtube.held")
+	f.add.Music = musicbrainz.NewClientWithTransport(nil, addTransport(func(r *http.Request) (*http.Response, error) {
+		defer os.Remove(filepath.Join(f.dir, "youtube.held"))
+		body, err := os.ReadFile(filepath.Join("..", "musicbrainz", "testdata", "recording-pop-off-pop-off.json"))
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(body)), Request: r}, err
+	}))
 	if got := f.uploads("?indexRef=" + ref); got.Recording.Title != "Pop Off Pop Off" || listed(got) != "TopicUpload likely automatic" {
 		t.Errorf("with MusicBrainz = %+v", got)
 	}

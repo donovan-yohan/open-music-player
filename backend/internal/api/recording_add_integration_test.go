@@ -59,6 +59,7 @@ for arg do
 done
 if [ -n "$flat" ]; then
   case "$last" in ytsearch*) surface=youtube;; scsearch*) surface=soundcloud;; *) surface=music;; esac
+  if [ -f "$root/$surface.held" ]; then while [ -f "$root/$surface.held" ]; do sleep 0.05; done; sleep 0.3; fi
   if [ -f "$root/$surface.down" ]; then exit 1; fi
   if [ -f "$root/$surface.bot" ]; then echo "ERROR: [youtube] x: Sign in to confirm you’re not a bot. Use --cookies" >&2; exit 1; fi
   if [ -f "$root/$surface.jsonl" ]; then cat "$root/$surface.jsonl"; fi
