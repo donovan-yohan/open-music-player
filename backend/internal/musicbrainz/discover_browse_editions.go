@@ -54,7 +54,7 @@ type DiscoverEditionTracklist struct {
 }
 
 type DiscoverEditionTrack struct {
-	TrackMBID              string         `json:"trackMbid"` // placement identity; never the recording's ID
+	TrackMBID              string         `json:"trackMbid"` // placement identity; never the recording's ID. A snapshot leaves it out
 	RecordingMBID          string         `json:"recordingMbid,omitempty"`
 	DiscPosition           int            `json:"discPosition"`
 	TrackPosition          int            `json:"trackPosition"`
@@ -87,6 +87,10 @@ type discoverReleaseProviderRow struct {
 		Front bool `json:"front"`
 	} `json:"cover-art-archive"`
 	Media []discoverMedium `json:"media"`
+
+	// A snapshot is known to be whole. A reply may have been cut short, so only
+	// a reply is held to size limits and to discs numbered without a gap.
+	stored bool
 }
 
 type discoverMedium struct {
@@ -208,7 +212,7 @@ func (c *Client) fetchDiscoverTracklist(ctx context.Context, reqURL string) ([]b
 }
 
 func (c *Client) discoverEditionRow(row discoverReleaseProviderRow) (DiscoverEdition, error) {
-	if !validDiscoverID(row.ID) || !validDiscoverID(row.ReleaseGroup.ID) || strings.TrimSpace(row.Title) == "" || row.Media == nil || len(row.Media) > discoverTracklistMaxMedia {
+	if !validDiscoverID(row.ID) || !validDiscoverID(row.ReleaseGroup.ID) || strings.TrimSpace(row.Title) == "" || row.Media == nil || !row.stored && len(row.Media) > discoverTracklistMaxMedia {
 		return DiscoverEdition{}, errInvalidDiscoverResponse
 	}
 	formats := make([]string, 0, len(row.Media))
@@ -252,7 +256,7 @@ func (c *Client) discoverTracklist(row discoverReleaseProviderRow) (*DiscoverEdi
 		// MusicBrainz's track-offset describes where loaded tracks start, not
 		// whether their positions are contiguous (and a pregap forces offset 0).
 		audio := medium.Tracks.rows
-		if medium.Position < 1 || medium.Position > len(row.Media) || mediaPositions[medium.Position] || medium.TrackOffset != 0 ||
+		if medium.Position < 1 || !row.stored && medium.Position > len(row.Media) || mediaPositions[medium.Position] || medium.TrackOffset != 0 ||
 			medium.TrackCount == nil || *medium.TrackCount != len(audio) || (medium.Tracks.present && audio == nil) {
 			return nil, errInvalidDiscoverResponse
 		}
@@ -263,14 +267,14 @@ func (c *Client) discoverTracklist(row discoverReleaseProviderRow) (*DiscoverEdi
 		if medium.Pregap != nil {
 			rowCount++
 		}
-		if rowCount > discoverTracklistMaxTracks-len(out.Tracks) {
+		if !row.stored && rowCount > discoverTracklistMaxTracks-len(out.Tracks) {
 			return nil, errInvalidDiscoverResponse
 		}
 		trackPositions := make(map[int]bool, rowCount)
 		appendTrack := func(track discoverProviderTrack, kind string) error {
 			if track.Position == nil || (*track.Position < 1 && !(kind == "pregap" && *track.Position == 0)) ||
 				(kind == "pregap" && *track.Position != 0) || *track.Position > positiveTrackCount || trackPositions[*track.Position] ||
-				!validDiscoverID(track.ID) || trackIDs[track.ID] ||
+				!row.stored && (!validDiscoverID(track.ID) || trackIDs[track.ID]) ||
 				(!validDiscoverID(track.Recording.ID) && !(kind == "data" && track.Recording.ID == "")) ||
 				(track.Length != nil && *track.Length < 0) {
 				return errInvalidDiscoverResponse

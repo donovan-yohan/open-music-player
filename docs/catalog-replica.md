@@ -47,6 +47,10 @@ GRANT SELECT ON musicbrainz.replication_control, musicbrainz.artist,
   musicbrainz.track, musicbrainz.recording, musicbrainz.recording_alias,
   musicbrainz.l_recording_url, musicbrainz.url, musicbrainz.link,
   musicbrainz.link_type, musicbrainz.link_attribute TO catalog_reader;
+-- Only for catalog-export -tracklists:
+GRANT SELECT ON musicbrainz.area, musicbrainz.country_area, musicbrainz.iso_3166_1,
+  musicbrainz.medium_format, musicbrainz.release_status, musicbrainz.release_group_primary_type,
+  musicbrainz.release_gid_redirect, musicbrainz.release_group_gid_redirect TO catalog_reader;
 GRANT USAGE ON SCHEMA soundq_mb TO catalog_reader;
 GRANT SELECT ON soundq_mb.coverage, soundq_mb.packet, soundq_mb.touched TO catalog_reader;
 ```

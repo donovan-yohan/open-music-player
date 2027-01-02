@@ -17,6 +17,11 @@ func (idx *Index) Music(ctx context.Context, s catalog.Search) (catalog.Page, er
 	if err != nil || s.AlbumMBID != "" || s.Releases || s.ArtistMBID != "" && s.Kind != catalog.Song && s.Kind != catalog.Album {
 		return catalog.Page{}, catalog.ErrInvalid
 	}
+	done, err := idx.turn(ctx)
+	if err != nil {
+		return catalog.Page{}, err
+	}
+	defer done()
 	key := query.Key
 	selected := idx.Selections()
 	var hits []catalog.Hit
@@ -52,7 +57,7 @@ func (idx *Index) Music(ctx context.Context, s catalog.Search) (catalog.Page, er
 const artistList = 2000
 
 func (s *Selections) byArtist(ctx context.Context, kind, artist string, limit int) ([]catalog.Hit, error) {
-	rows, err := s.index.db.QueryContext(ctx, `SELECT `+fields+` FROM entity e WHERE e.id IN
+	rows, err := s.index.db.QueryContext(ctx, `SELECT `+s.index.columns+` FROM entity e WHERE e.id IN
  (SELECT rowid FROM terms WHERE terms MATCH ? ORDER BY rowid LIMIT ?)
  ORDER BY e.weight DESC,e.released DESC,e.title,e.mbid LIMIT ?`, `"`+artistToken(prefix(kind), artist)+`"`, artistList, limit)
 	if err != nil {
@@ -136,7 +141,8 @@ func (s *Selections) music(ctx context.Context, kind, key string) ([]catalog.Hit
 				// Few enough names to look inside them: "beatl".
 				lanes = append(lanes, lane{match(p, folded, true), 64})
 			}
-			if k != catalog.Artist && rest != "" {
+			// If the last word repeats another, the first read had these too.
+			if k != catalog.Artist && rest != "" && !slices.Contains(strings.Fields(rest), last) {
 				lanes = append(lanes, lane{match(p, rest, false), shortlist})
 			}
 		}

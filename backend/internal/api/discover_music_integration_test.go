@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -214,7 +215,8 @@ func TestDiscoverMusicAsksMusicBrainzOnlyForMisses(t *testing.T) {
 	}
 	asked("song", "artist", "album")
 
-	// Busy from the start: local rows stay, a local miss stays a miss.
+	// Busy to the end: local rows stay, a local miss stays a miss.
+	f.router.catalog.liveBudget = 20 * time.Millisecond
 	live.fail["song"] = musicbrainz.ErrCatalogBusy
 	page = f.music(f.account, "q=copper+sky&live=1", 200)
 	if !page.Partial || page.Source != "index" || !page.LiveAvailable || !slices.Equal(musicIDs(page), []string{local.MBID}) {

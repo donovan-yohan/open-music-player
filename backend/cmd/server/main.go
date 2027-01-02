@@ -751,7 +751,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 			defer metadata.Close()
 			info := metadata.Info()
 			log.Info(ctx, "Metadata fallback enabled", map[string]interface{}{
-				"sequence": info.Sequence, "asOf": info.AsOf, "rows": info.Count,
+				"sequence": info.Sequence, "asOf": info.AsOf, "rows": info.Count, "editions": info.Editions,
 			})
 		}
 	}
@@ -1200,10 +1200,12 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		SimilarArtistAlgorithm: listenbrainz.PinnedAlgorithm,
 		Lookup:                 lookupRecording,
 		LiveMusic:              mbClient.SearchMusic,
-		Releases:               mbClient,
-		Pool:                   radioPool,
-		AnalyzeKeptSong:        jobProcessor.AnalyzeKeptSong,
-		Offers:                 releaseOffers,
+		Releases: &metadataindex.ReleaseReader{Index: metadata, Live: mbClient, Unreadable: func(err error) {
+			log.Warn(ctx, "Stored release page unreadable; asking MusicBrainz", map[string]interface{}{"reason": err.Error()})
+		}},
+		Pool:            radioPool,
+		AnalyzeKeptSong: jobProcessor.AnalyzeKeptSong,
+		Offers:          releaseOffers,
 	}
 	if peers, accounts, err := catalogPeers(os.Getenv); err != nil {
 		log.Warn(ctx, "Soulseek search disabled", map[string]interface{}{"reason": err.Error()})

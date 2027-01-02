@@ -1,17 +1,25 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 
+	"github.com/openmusicplayer/backend/internal/catalog"
+	ct "github.com/openmusicplayer/backend/internal/catalog/catalogtest"
+	"github.com/openmusicplayer/backend/internal/metadataindex"
 	"github.com/openmusicplayer/backend/internal/musicbrainz"
 )
 
@@ -20,6 +28,7 @@ type fakeReleases struct {
 	total      int
 	tracklists map[string]*musicbrainz.DiscoverEditionTracklist
 	err        error
+	listed     []string
 	opened     []string
 	refusals   int // busy replies before each answer
 	refused    int
@@ -34,13 +43,14 @@ func (r *fakeReleases) busy() bool {
 	return false
 }
 
-func (r *fakeReleases) BrowseReleaseGroupEditions(_ context.Context, _ uuid.UUID, limit, offset int) (*musicbrainz.DiscoverBrowsePage[musicbrainz.DiscoverEdition], error) {
+func (r *fakeReleases) BrowseReleaseGroupEditions(_ context.Context, group uuid.UUID, limit, offset int) (*musicbrainz.DiscoverBrowsePage[musicbrainz.DiscoverEdition], error) {
 	if limit != musicbrainz.DiscoverBrowseMaxLimit || offset != 0 {
 		return nil, musicbrainz.ErrInvalidDiscoverBrowse
 	}
 	if r.busy() {
 		return nil, musicbrainz.ErrCatalogBusy
 	}
+	r.listed = append(r.listed, group.String())
 	return &musicbrainz.DiscoverBrowsePage[musicbrainz.DiscoverEdition]{Results: r.editions, Total: max(r.total, len(r.editions))}, r.err
 }
 
@@ -150,6 +160,125 @@ func TestDiscoverReleasePage(t *testing.T) {
 	if w := f.send(f.account, "discover/releases/not-an-id", nil); w.Code != 400 {
 		t.Fatalf("bad ID: %d", w.Code)
 	}
+}
+
+// With a mounted file, a release page needs MusicBrainz only for what came out
+// after it, or for a damaged row.
+func TestDiscoverReleaseFromTheMountedFile(t *testing.T) {
+	song := ct.RecordingID(1)
+	disc := func(tracks ...any) any { return ct.Disc(1, "CD", tracks...) }
+	original := ct.Edition(1, "2026-08-10", "XW", ct.Disc(1, "Digital Media", ct.Track(1, 1, nil), ct.Track(2, 2, nil)), ct.Disc(2, "CD", ct.Track(1, 1, ct.Object{"id": ct.RecordingID(99), "number": "B1"})))
+	groups := []ct.Object{
+		ct.ReleaseGroup(1, "EP", ct.Edition(2, "2026-09-22", "KR", disc(ct.Track(1, 2, nil))), original),
+		ct.ReleaseGroup(2, "Single", ct.Edition(3, "2026-01-01", "US", disc(ct.Track(1, 3, nil)))), ct.ReleaseGroup(3, "Album", ct.Edition(4, "2026-01-01", "US")),
+	}
+	var albums []catalog.Record
+	var rows []string
+	for _, g := range groups {
+		albums = append(albums, catalog.Record{Identity: catalog.Identity{Kind: catalog.Album, MBID: g["id"].(string), Title: "Harbour", Artist: "Act"}})
+		rows = append(rows, ct.Exported(g)...)
+	}
+	rows = append(rows, `{"merged":["`+ct.GroupID(90)+`","`+ct.GroupID(1)+`"]}`, `{"merged":["`+ct.EditionID(90)+`","`+ct.EditionID(2)+`"]}`)
+	path := filepath.Join(t.TempDir(), "music.sqlite")
+	if _, err := metadataindex.BuildWithTracklists(t.Context(), path, bytes.NewReader(ct.Feed(0, 8, albums...)), bytes.NewReader(ct.Tracklists(8, rows...))); err != nil {
+		t.Fatal(err)
+	}
+	index, err := metadataindex.Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+
+	newer := func(edition, group int) *musicbrainz.DiscoverEditionTracklist {
+		return &musicbrainz.DiscoverEditionTracklist{DiscoverEdition: musicbrainz.DiscoverEdition{ReleaseMBID: ct.EditionID(edition), ReleaseGroupMBID: ct.GroupID(group), Title: "Newer", DiscCount: 1, Status: "Official", Date: "2026-12-30"}}
+	}
+	live := &fakeReleases{tracklists: map[string]*musicbrainz.DiscoverEditionTracklist{
+		ct.EditionID(70): newer(70, 1), ct.EditionID(71): newer(71, 2), ct.EditionID(80): newer(80, 8),
+	}, editions: []musicbrainz.DiscoverEdition{newer(80, 8).DiscoverEdition}}
+	f := newCatalogFixture(t, CatalogOptions{MetadataIndex: index, Releases: &metadataindex.ReleaseReader{Index: index, Live: live}})
+	get := func(group int, edition string, status int) (page releasePage) {
+		t.Helper()
+		if edition != "" {
+			edition = "?edition=" + edition
+		}
+		w := f.send(f.account, "discover/releases/"+ct.GroupID(group)+edition, nil)
+		if w.Code != status || status == 200 && json.Unmarshal(w.Body.Bytes(), &page) != nil {
+			t.Fatalf("group %d%s: HTTP %d, want %d: %s", group, edition, w.Code, status, w.Body)
+		}
+		return page
+	}
+
+	act := ct.Credited("Act")[0].(ct.Object)["artist"].(ct.Object)["id"].(string)
+	line := func(disc, position, n int, number string) string {
+		return fmt.Sprintf(`{"disc":%d,"position":%d,"number":"%s","kind":"track","title":"Song %d","artist":"Act","recordingMbid":"%s","durationMs":%d}`, disc, position, number, n, ct.RecordingID(n), 1000*n)
+	}
+	about := `{"releaseMbid":"` + ct.EditionID(1) + `","date":"2026-08-10","country":"XW","formats":["Digital Media","CD"],"disambiguation":"","discCount":2,"trackCount":3`
+	want := `{"releaseGroupMbid":"` + ct.GroupID(1) + `","title":"Harbour","artist":"Act","artistCredits":[{"mbid":"` + act + `","name":"Act"}],"releaseType":"EP","releaseDate":"2025-12-01",` +
+		`"edition":` + about + `,"coverArtUrl":"https://coverartarchive.org/release/` + ct.EditionID(1) + `/front-250"},"editions":[` + about + `},` +
+		`{"releaseMbid":"` + ct.EditionID(2) + `","date":"2026-09-22","country":"KR","formats":["CD"],"disambiguation":"","discCount":1,"trackCount":1}],"editionsTruncated":false,` +
+		`"tracks":[` + line(1, 1, 1, "1") + `,` + line(1, 2, 2, "2") + `,` + line(2, 1, 1, "B1") + `]}`
+	if w := f.send(f.account, "discover/releases/"+ct.GroupID(1), nil); w.Code != 200 || strings.TrimSpace(w.Body.String()) != want {
+		t.Fatalf("HTTP %d\n%s\nwant\n%s", w.Code, w.Body, want)
+	}
+	if page := get(1, ct.EditionID(2), 200); page.Edition.ReleaseMBID != ct.EditionID(2) || len(page.Tracks) != 1 || len(page.Editions) != 2 {
+		t.Fatalf("another edition: %+v", page)
+	}
+	// MusicBrainz merged these into the group and the edition above.
+	if page := get(90, "", 200); page.ReleaseGroupMBID != ct.GroupID(1) || page.Tracks[0].RecordingMBID != song {
+		t.Fatalf("a retired group: %+v", page)
+	}
+	if page := get(1, ct.EditionID(90), 200); page.Edition.ReleaseMBID != ct.EditionID(2) {
+		t.Fatalf("a retired edition: %+v", page.Edition)
+	}
+	get(1, ct.EditionID(3), 404) // in the file, under another group
+	get(3, "", 404)              // no edition has a disc
+	if page := f.music(f.account, "q=harbour&kind=album", 200); len(page.Results) != 3 || page.Results[0].ReleaseType == "" {
+		t.Fatalf("search rows without their type: %+v", page.Results)
+	}
+	if len(live.listed)+len(live.opened) != 0 {
+		t.Fatalf("asked MusicBrainz for %v and %v", live.listed, live.opened)
+	}
+
+	asked := func(listed, opened string) {
+		t.Helper()
+		if strings.Join(live.listed, " ") != listed || strings.Join(live.opened, " ") != opened {
+			t.Fatalf("asked MusicBrainz for %v and %v, want %q and %q", live.listed, live.opened, listed, opened)
+		}
+		live.listed, live.opened = nil, nil
+	}
+	if page := get(1, ct.EditionID(70), 200); page.Edition.ReleaseMBID != ct.EditionID(70) || len(page.Editions) != 2 {
+		t.Fatalf("an edition newer than the file: %+v", page)
+	}
+	asked("", ct.EditionID(70))
+	get(1, ct.EditionID(71), 404)
+	asked("", ct.EditionID(71))
+	if page := get(8, "", 200); page.Edition.ReleaseMBID != ct.EditionID(80) {
+		t.Fatalf("a group newer than the file: %+v", page)
+	}
+	asked(ct.GroupID(8), ct.EditionID(80))
+
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`UPDATE tracklist SET row=x'00'`); err != nil {
+		t.Fatal(err)
+	}
+	damaged, err := metadataindex.Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer damaged.Close()
+	f.router.catalog.Releases = &metadataindex.ReleaseReader{Index: damaged, Live: live}
+	get(1, "", 503) // MusicBrainz can't read it either: an outage, not an empty album
+	asked("", ct.EditionID(1))
+	live.tracklists[ct.EditionID(1)] = newer(1, 1)
+	get(1, "", 200)
+	asked("", ct.EditionID(1))
 }
 
 // One cold page is exactly two provider requests, and the second follows the first.

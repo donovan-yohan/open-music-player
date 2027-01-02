@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -23,11 +24,12 @@ func main() { os.Exit(run()) }
 
 func run() int {
 	snapshot := flag.Bool("snapshot", false, "export the full catalog")
+	tracklists := flag.Bool("tracklists", false, "export every edition with its ordered tracks, for catalog-admin build-index")
 	base := flag.String("from", "", "last published sequence (export all newer packets)")
 	path := flag.String("out", "-", "atomically replace this file on success, or - for stdout")
 	timeout := flag.Duration("timeout", 12*time.Hour, "positive deadline for the replica read")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Usage: catalog-export (-snapshot | -from SEQUENCE) [-out FILE] [-timeout DURATION]\nSet SOUNDQ_MB_REPLICA_URL to a read-only PostgreSQL URL.")
+		fmt.Fprintln(os.Stderr, "Usage: catalog-export (-snapshot | -from SEQUENCE | -tracklists) [-out FILE] [-timeout DURATION]\nSet SOUNDQ_MB_REPLICA_URL to a read-only PostgreSQL URL.")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -36,7 +38,13 @@ func run() int {
 	if *base != "" {
 		from, err = strconv.ParseInt(*base, 10, 32)
 	}
-	if flag.NArg() != 0 || *snapshot == (*base != "") || err != nil || (!*snapshot && from <= 0) || *timeout <= 0 || *path == "" {
+	modes := 0
+	for _, chosen := range []bool{*snapshot, *tracklists, *base != ""} {
+		if chosen {
+			modes++
+		}
+	}
+	if flag.NArg() != 0 || modes != 1 || err != nil || (*base != "" && from <= 0) || *timeout <= 0 || *path == "" {
 		flag.Usage()
 		return 2
 	}
@@ -55,7 +63,11 @@ func run() int {
 		return 1
 	}
 	defer db.Close()
-	stats, err := export(ctx, db, *path, from)
+	read := func(w io.Writer) (mbexport.Stats, error) { return mbexport.Export(ctx, db, w, from) }
+	if *tracklists {
+		read = func(w io.Writer) (mbexport.Stats, error) { return mbexport.ExportTracklists(ctx, db, w) }
+	}
+	stats, err := export(ctx, *path, read)
 	if err == nil {
 		fmt.Fprintf(os.Stderr, "sequence=%d rows=%d limited=%d\n", stats.Sequence, stats.Count, stats.Limited)
 		return 0
@@ -81,16 +93,16 @@ func run() int {
 	return 1
 }
 
-func export(ctx context.Context, db *sql.DB, path string, from int64) (mbexport.Stats, error) {
+func export(ctx context.Context, path string, read func(io.Writer) (mbexport.Stats, error)) (mbexport.Stats, error) {
 	if path == "-" {
-		return mbexport.Export(ctx, db, os.Stdout, from)
+		return read(os.Stdout)
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".catalog-export-*")
 	if err != nil {
 		return mbexport.Stats{}, err
 	}
 	defer os.Remove(f.Name())
-	stats, err := mbexport.Export(ctx, db, f, from)
+	stats, err := read(f)
 	if err == nil {
 		err = f.Sync()
 	}
