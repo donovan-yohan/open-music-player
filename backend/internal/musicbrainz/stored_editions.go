@@ -30,7 +30,7 @@ func ReadStoredGroup(group []byte) (*StoredGroup, error) {
 	return &StoredGroup{editions: stored.Releases}, nil
 }
 
-// Editions lists every edition in MusicBrainz's own order.
+// Editions lists every edition in the order MusicBrainz pages through them.
 func (g *StoredGroup) Editions() ([]DiscoverEdition, error) {
 	editions := make([]DiscoverEdition, len(g.editions))
 	for i, row := range g.editions {

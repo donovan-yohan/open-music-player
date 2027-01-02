@@ -336,7 +336,7 @@ func readEditions(ctx context.Context, tx *sql.Tx, countries map[int64]country, 
 	return groups, nil
 }
 
-// finish puts the editions in the order MusicBrainz lists them and names each
+// finish puts the editions in the order MusicBrainz pages through them and names each
 // credit that differs from the one above it.
 func (g *groupRow) finish(credits map[int64][]creditName) error {
 	missing := func(kind, id string) error {

@@ -66,9 +66,9 @@ func TestStoredReleases(t *testing.T) {
 	}
 	_, idx := withTracklists(t, []ct.Object{
 		ct.ReleaseGroup(1, "EP", ct.Edition(1, "2026-02-13", "XW", ct.Disc(1, "CD", ct.Track(1, 1, nil)))), ct.ReleaseGroup(3, "Album", boxSet), crowded,
-		ct.ReleaseGroup(5, "Single", ct.Edition(5, "2026-01-01", "")), ct.ReleaseGroup(6, "Other"),
+		ct.ReleaseGroup(5, "Single", ct.Edition(8, "2026-01-01", ""), ct.Edition(7, "2026-01-02", ""), ct.Edition(5, "2026-01-03", "")), ct.ReleaseGroup(6, "Other"),
 	})
-	if info := idx.Info(); info.Editions != 303 || info.Tracks != 1+200+300 || info.Albums != 5 {
+	if info := idx.Info(); info.Editions != 305 || info.Tracks != 1+200+300 || info.Albums != 5 {
 		t.Fatalf("counts: %+v", info)
 	}
 	browse := func(group, limit, offset int) *musicbrainz.DiscoverBrowsePage[musicbrainz.DiscoverEdition] {
@@ -91,8 +91,9 @@ func TestStoredReleases(t *testing.T) {
 	if err != nil || list.DiscCount != 100 || list.TrackCount != 200 || list.Tracks[199].DiscPosition != 100 || list.Tracks[199].RecordingMBID != ct.RecordingID(100) || list.Group.ReleaseType != "Album" {
 		t.Fatalf("box set: %+v, %v", list, err)
 	}
-	// An edition without a disc is listed, but there is nothing to open.
-	if page = browse(5, 25, 0); len(page.Results) != 1 || page.Results[0].DiscCount != 0 {
+	// A page holds the earliest editions, listed by ID. One without a disc is
+	// there too, but there is nothing to open.
+	if page = browse(5, 2, 0); len(page.Results) != 2 || page.Results[0].ReleaseMBID != ct.EditionID(7) || page.Results[1].ReleaseMBID != ct.EditionID(8) || page.Results[0].DiscCount != 0 {
 		t.Fatalf("no discs: %+v", page)
 	}
 	if page = browse(6, 25, 0); page.Results == nil || len(page.Results) != 0 || page.Total != 0 {

@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"slices"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -151,7 +153,10 @@ func (idx *Index) BrowseReleaseGroupEditions(ctx context.Context, group uuid.UUI
 	}
 	from := min(offset, len(editions))
 	to := min(from+limit, len(editions))
-	page := &musicbrainz.DiscoverBrowsePage[musicbrainz.DiscoverEdition]{Results: editions[from:to], Total: len(editions), Limit: limit, Offset: offset, IndexAsOf: &idx.info.AsOf}
+	rows := slices.Clone(editions[from:to])
+	// MusicBrainz chooses a page by date, then lists it by ID.
+	slices.SortFunc(rows, func(a, b musicbrainz.DiscoverEdition) int { return strings.Compare(a.ReleaseMBID, b.ReleaseMBID) })
+	page := &musicbrainz.DiscoverBrowsePage[musicbrainz.DiscoverEdition]{Results: rows, Total: len(editions), Limit: limit, Offset: offset, IndexAsOf: &idx.info.AsOf}
 	if to < len(editions) {
 		page.Truncated = to > musicbrainz.DiscoverBrowseMaxOffset
 		if page.HasMore = !page.Truncated; page.HasMore {

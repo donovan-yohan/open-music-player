@@ -214,8 +214,8 @@ func TestDiscoverReleaseFromTheMountedFile(t *testing.T) {
 	}
 	about := `{"releaseMbid":"` + ct.EditionID(1) + `","date":"2026-08-10","country":"XW","formats":["Digital Media","CD"],"disambiguation":"","discCount":2,"trackCount":3`
 	want := `{"releaseGroupMbid":"` + ct.GroupID(1) + `","title":"Harbour","artist":"Act","artistCredits":[{"mbid":"` + act + `","name":"Act"}],"releaseType":"EP","releaseDate":"2025-12-01",` +
-		`"edition":` + about + `,"coverArtUrl":"https://coverartarchive.org/release/` + ct.EditionID(1) + `/front-250"},"editions":[` +
-		`{"releaseMbid":"` + ct.EditionID(2) + `","date":"2026-09-22","country":"KR","formats":["CD"],"disambiguation":"","discCount":1,"trackCount":1},` + about + `}],"editionsTruncated":false,` +
+		`"edition":` + about + `,"coverArtUrl":"https://coverartarchive.org/release/` + ct.EditionID(1) + `/front-250"},"editions":[` + about + `},` +
+		`{"releaseMbid":"` + ct.EditionID(2) + `","date":"2026-09-22","country":"KR","formats":["CD"],"disambiguation":"","discCount":1,"trackCount":1}],"editionsTruncated":false,` +
 		`"tracks":[` + line(1, 1, 1, "1") + `,` + line(1, 2, 2, "2") + `,` + line(2, 1, 1, "B1") + `]}`
 	if w := f.send(f.account, "discover/releases/"+ct.GroupID(1), nil); w.Code != 200 || strings.TrimSpace(w.Body.String()) != want {
 		t.Fatalf("HTTP %d\n%s\nwant\n%s", w.Code, w.Body, want)
