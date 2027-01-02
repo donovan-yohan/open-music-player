@@ -21,21 +21,25 @@ import kotlinx.serialization.json.*
 internal class ListPlace(index: Int = 0, offset: Int = 0, private val make: (Int, Int) -> LazyListState = { at, by -> LazyListState(at, by) }) {
     var state by mutableStateOf(make(index, offset))
         private set
+    /** Rows that stand above the list itself on this screen. A place is counted without them. */
+    private var above = 0
     /** Where to go back to once the rows are there. */
     private var goal: Pair<Int, Int>? = (index to offset).takeIf { it != START }
-    val at get() = goal ?: (state.firstVisibleItemIndex to state.firstVisibleItemScrollOffset)
+    val at get() = goal ?: (state.firstVisibleItemIndex - above).let { if (it < 0) START else it to state.firstVisibleItemScrollOffset }
 
     fun rest() { val now = at; state = make(now.first, now.second); goal = now.takeIf { it != START } }
     fun top() { goal = null; state.requestScrollToItem(0) }
 
     /** Goes back as the rows arrive. [more] is true while longer lists can still come. A finger on the list ends it. */
-    @Composable fun Settle(loaded: Boolean, more: Boolean = false) {
+    @Composable fun Settle(loaded: Boolean, more: Boolean = false, above: Int = 0) {
         val list = state
+        SideEffect { this.above = above }
         LaunchedEffect(list) { list.interactionSource.interactions.collect { if (it is DragInteraction.Start) goal = null } }
-        LaunchedEffect(list, loaded, more) {
+        LaunchedEffect(list, loaded, more, above) {
             if (!loaded) return@LaunchedEffect
             snapshotFlow { list.layoutInfo.totalItemsCount }.takeWhile { goal != null }.collect { count ->
-                val (index, offset) = goal ?: return@collect
+                val (row, offset) = goal ?: return@collect
+                val index = row + above
                 if (count == 0) return@collect
                 val reached = count > index
                 // Standing at the end of what there is asks the list for its next page.

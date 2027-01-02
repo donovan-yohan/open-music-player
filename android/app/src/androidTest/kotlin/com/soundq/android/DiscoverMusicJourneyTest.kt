@@ -904,7 +904,16 @@ class DiscoverMusicJourneyTest {
         turn(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)
         sheetStands()
         capture("turned-sheet")
+        compose.onNodeWithTag("choose-source").performTouchInput { swipeUp() }
+        compose.waitForIdle()
+        capture("turned-sheet-down")
+        fun whole() = server.uploads().let { all -> (0 until all.length()).filter { i -> compose.onAllNodes(upload(all.getJSONObject(i))).fetchSemanticsNodes().any { it.boundsInRoot.height >= it.size.height } } }
+        val turned = whole()
+        assertTrue("A phone on its side has room for uploads: $turned", turned.size >= 3)
         turn(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+        waitFor(sheet, 20)
+        until("the same uploads are there: $turned") { whole().contains(turned.first()) }
+        compose.onNodeWithTag("choose-source").performScrollToIndex(0)
         sheetStands()
         assertEquals("Nothing is asked for again", read to searched, pages() to server.uploadReads().size)
 

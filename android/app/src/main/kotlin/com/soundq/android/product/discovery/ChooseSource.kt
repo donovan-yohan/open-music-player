@@ -14,6 +14,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -140,6 +141,8 @@ private fun Upload.facts(): UploadFacts {
     var starting by remember(request) { mutableStateOf(false) }
     val using = starting || state.sent != null
     val large = LocalDensity.current.fontScale >= 1.3f
+    // A phone on its side has no height to spare: everything but the actions scrolls.
+    val short = LocalConfiguration.current.screenHeightDp < 480
     fun close() { visit?.retire(); actions.closeSource(request) }
 
     val pending = state.pending
@@ -225,7 +228,7 @@ private fun Upload.facts(): UploadFacts {
     val rows = found?.uploads.orEmpty().filter { state.filter == null || it.provider == state.filter }
     val selected = state.selected?.takeIf { chosen -> rows.any { it === chosen } }
     val list = state.list.state
-    state.list.Settle(loaded = state.pending?.let { it.provider != null } ?: true)
+    state.list.Settle(loaded = state.pending?.let { it.provider != null } ?: true, above = if (large || short) 2 else 0)
     @Composable fun Top() {
         PinnedSong(song, host, length = true)
         SoundQSearchStrip(state.editor, state::edit, if (state.linking) DiscoverCopy.LINK_FIELD else DiscoverCopy.SOURCE_FIELD,
@@ -239,13 +242,13 @@ private fun Upload.facts(): UploadFacts {
         }
     }
     SoundQWorkspaceSheet(DiscoverCopy.CHOOSE, ::close, description = DiscoverCopy.chooseFor(song.title), closeLabel = DiscoverCopy.CLOSE,
-        titleStyle = SoundQ.typography.pageTitle, fixedTitle = !large, container = SoundQ.colors.background) {
-        if (!large) Top()
+        titleStyle = SoundQ.typography.pageTitle, fixedTitle = !large && !short, container = SoundQ.colors.background) {
+        if (!large && !short) Top()
         LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("choose-source").selectableGroup(), state = list) {
-            if (large) {
+            if (large || short) {
                 // Large text needs the height more than the title does.
                 item("title") { SoundQWorkspaceTitle(DiscoverCopy.CHOOSE, ::close, DiscoverCopy.CLOSE, SoundQ.typography.pageTitle) }
-                stickyHeader("top") { Column(Modifier.background(SoundQ.colors.background)) { Top() } }
+                if (short) item("top") { Column { Top() } } else stickyHeader("top") { Column(Modifier.background(SoundQ.colors.background)) { Top() } }
             }
             val asking = state.pending
             val paste: () -> Unit = { state.paste(); field.requestFocus() }
@@ -295,7 +298,7 @@ private fun Upload.facts(): UploadFacts {
                 SoundQListActionRow(DiscoverCopy.PASTE, paste, vector = SoundQPlayerIcon.Link)
             }
         }
-        if (rows.isNotEmpty() && (state.link == null)) SourceBar(request.intent, song.title.takeIf { actions.row(request.row).trackId != null }, selected, using, large, {
+        if (rows.isNotEmpty() && (state.link == null)) SourceBar(request.intent, song.title.takeIf { actions.row(request.row).trackId != null }, selected, using, large && !short, {
             selected?.let { openUpload(context, it.source) }
         }) { focus.clearFocus(); use() }
     }
