@@ -83,6 +83,9 @@ func TestStoredEditionsMatchLiveOnes(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				for i := range live.Tracks {
+					live.Tracks[i].TrackMBID = ""
+				}
 				if stored, err := group.Tracklist(edition.Release); err != nil || !reflect.DeepEqual(stored, live) {
 					t.Fatalf("%s: %v\n%+v\nlive\n%+v", live.ReleaseMBID, err, stored, live)
 				}
@@ -105,10 +108,31 @@ func TestStoredTracklistsAreChecked(t *testing.T) {
 	if list, err := read(group, release); err != nil || list.TrackCount != 2 {
 		t.Fatalf("%+v, %v", list, err)
 	}
+
+	// Discs 2 and 4 are all MusicBrainz has of this one, and a box set can be
+	// larger than a reply is allowed to be.
+	box := ct.Edition(2, "1990", "DE", ct.Disc(2, "CD", ct.Track(1, 1, nil)), ct.Disc(4, "CD", ct.Track(1, 2, nil)))
+	rows = ct.Exported(ct.ReleaseGroup(2, "Album", box))
+	twoDiscs, release2 := unwrap(rows[0]), unwrap(rows[1])
+	if list, err := read(twoDiscs, release2); err != nil || list.DiscCount != 2 || list.Tracks[0].DiscPosition != 2 || list.Tracks[1].DiscPosition != 4 {
+		t.Fatalf("discs 2 and 4: %+v, %v", list, err)
+	}
+	for n := range 300 {
+		tracks := make([]any, 15)
+		for i := range tracks {
+			tracks[i] = ct.Track(i+1, n*20+i, nil)
+		}
+		box["media"] = append(box["media"].([]any), ct.Disc(n+5, "CD", tracks...))
+	}
+	rows = ct.Exported(ct.ReleaseGroup(2, "Album", box))
+	if list, err := read(unwrap(rows[0]), unwrap(rows[1])); err != nil || list.DiscCount != 302 || len(list.Tracks) != 4502 {
+		t.Fatalf("a large box set: %v", err)
+	}
 	for name, edit := range map[string][2]string{
 		"another edition":   {group, strings.ReplaceAll(release, ct.EditionID(1), ct.EditionID(2))},
 		"a gap":             {group, strings.Replace(release, `"position":2`, `"position":3`, 1)},
 		"a place twice":     {group, strings.Replace(release, `"position":2`, `"position":1`, 1)},
+		"a disc twice":      {strings.Replace(twoDiscs, `"position":4`, `"position":2`, 1), release2},
 		"a track too many":  {strings.Replace(group, `"track-count":2`, `"track-count":1`, 1), release},
 		"no discs":          {group, `{"id":"` + ct.EditionID(1) + `","media":[]}`},
 		"no recording":      {group, strings.Replace(release, ct.RecordingID(2), "", 1)},

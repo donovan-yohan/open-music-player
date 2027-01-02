@@ -16,7 +16,7 @@ func TestTracklists(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
-	group, edition, track := "20000000-0000-4000-8000-00000000000", "40000000-0000-4000-8000-0000000000", "50000000-0000-4000-8000-0000000000"
+	group, edition := "20000000-0000-4000-8000-00000000000", "40000000-0000-4000-8000-0000000000"
 	birch := `{"name":"Birch","artist":{"id":"10000000-0000-4000-8000-000000000002","name":"Birch"}}`
 	both := `[{"name":"Á.","joinphrase":" + ","artist":{"id":"` + artistID + `","name":"Áster"}},` + birch + `]`
 	song := func(n string) string { return `"recording":{"id":"30000000-0000-4000-8000-00000000000` + n + `"}}` }
@@ -30,21 +30,21 @@ func TestTracklists(t *testing.T) {
 			`{"id":"` + edition + `14","title":"Spring","date":"2022-02-28","country":"XW","status":"Official","media":[]},` +
 			`{"id":"` + edition + `11","title":"Spring deluxe","artist-credit":[` + birch + `],"date":"2023","country":"AT","status":"Official","disambiguation":"deluxe","media":[{"position":1,"track-count":1}]}]}}`,
 		`{"release":{"id":"` + edition + `10","release-group":"` + group + `1","media":[{"tracks":[` +
-			`{"id":"` + track + `20","position":1,"number":"1","title":"Bloom","length":200123,` + song("1") + `,` +
-			`{"id":"` + track + `21","position":2,"number":"2","title":"Bloom (reprise)","artist-credit":[` + birch + `],` + song("1") + `]},` +
-			`{"pregap":{"id":"` + track + `22","position":0,"number":"0","title":"Standalone","length":5000,` + song("3") + `,` +
-			`"tracks":[{"id":"` + track + `23","position":1,"number":"A1","title":"Bloom (live)","length":201000,` + song("2") + `],` +
-			`"data-tracks":[{"id":"` + track + `24","position":2,"number":"2","title":"Film","length":90000,` + song("4") + `]}]}}`,
+			`{"position":1,"number":"1","title":"Bloom","length":200123,` + song("1") + `,` +
+			`{"position":2,"number":"2","title":"Bloom (reprise)","artist-credit":[` + birch + `],` + song("1") + `]},` +
+			`{"pregap":{"position":0,"number":"0","title":"Standalone","length":5000,` + song("3") + `,` +
+			`"tracks":[{"position":1,"number":"A1","title":"Bloom (live)","length":201000,` + song("2") + `],` +
+			`"data-tracks":[{"position":2,"number":"2","title":"Film","length":90000,` + song("4") + `]}]}}`,
 		`{"release":{"id":"` + edition + `15","release-group":"` + group + `1","media":[]}}`,
 		`{"release":{"id":"` + edition + `14","release-group":"` + group + `1","media":[]}}`,
-		`{"release":{"id":"` + edition + `11","release-group":"` + group + `1","media":[{"tracks":[{"id":"` + track + `02","position":1,"number":"2","title":"Bloom (alt title)","artist-credit":` + both + `,` + song("1") + `]}]}}`,
+		`{"release":{"id":"` + edition + `11","release-group":"` + group + `1","media":[{"tracks":[{"position":1,"number":"2","title":"Bloom (alt title)","artist-credit":` + both + `,` + song("1") + `]}]}}`,
 		// A cancelled edition is listed but doesn't date the group.
 		`{"group":{"id":"` + group + `2","title":"Seasons","first-release-date":"2027-09","artist-credit":` + both + `,"releases":[` +
 			`{"id":"` + edition + `13","title":"Cancelled","date":"1990-12-05","country":"AT","status":"Cancelled","media":[{"position":1,"track-count":0}]},` +
 			`{"id":"` + edition + `12","title":"Seasons","date":"2027-09","status":"Official","media":[{"position":1,"track-count":2}]}]}}`,
 		`{"release":{"id":"` + edition + `13","release-group":"` + group + `2","media":[{}]}}`,
 		`{"release":{"id":"` + edition + `12","release-group":"` + group + `2","media":[{"tracks":[` +
-			`{"id":"` + track + `03","position":1,"number":"3","title":"Bloom",` + song("1") + `,{"id":"` + track + `04","position":2,"number":"4","title":"Bloom (live)",` + song("2") + `]}]}}`,
+			`{"position":1,"number":"3","title":"Bloom",` + song("1") + `,{"position":2,"number":"4","title":"Bloom (live)",` + song("2") + `]}]}}`,
 		`{"group":{"id":"` + group + `3","title":"[untitled]","artist-credit":[` + birch + `],"releases":[]}}`,
 		`{"merged":["` + group + `a","` + group + `1"]}`,
 		`{"merged":["` + edition + `0a","` + edition + `10"]}`,
@@ -61,7 +61,7 @@ func TestTracklists(t *testing.T) {
 	execute(t, ctx, db, `DELETE FROM musicbrainz.artist_credit_name WHERE artist_credit=2`)
 	out.Reset()
 	var broken *ProjectionError
-	if _, err := ExportTracklists(ctx, db, &out); !errors.As(err, &broken) || broken.Kind != "track" || strings.Contains(out.String(), `"end"`) {
+	if _, err := ExportTracklists(ctx, db, &out); !errors.As(err, &broken) || broken.Kind != "track of release" || strings.Contains(out.String(), `"end"`) {
 		t.Fatalf("a credit with no artists: %v", err)
 	}
 }

@@ -87,6 +87,11 @@ func Exported(group Object) (rows []string) {
 		}
 		return out
 	}
+	placed := func(track, above any) Object {
+		out := trim(track.(Object), above)
+		delete(out, "id")
+		return out
+	}
 	var editions []Object
 	var tracklists []string
 	for _, e := range group["releases"].([]Object) {
@@ -98,11 +103,11 @@ func Exported(group Object) (rows []string) {
 				case "tracks", "data-tracks":
 					var tracks []Object
 					for _, t := range v.([]any) {
-						tracks = append(tracks, trim(t.(Object), e["artist-credit"]))
+						tracks = append(tracks, placed(t, e["artist-credit"]))
 					}
 					disc[k] = tracks
 				case "pregap":
-					disc[k] = trim(v.(Object), e["artist-credit"])
+					disc[k] = placed(v, e["artist-credit"])
 				case "track-offset":
 				default:
 					about[k] = v

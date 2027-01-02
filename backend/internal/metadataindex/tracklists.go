@@ -47,9 +47,9 @@ const dictionary = `"disambiguation":"deluxe edition","disambiguation":"clean","
 	`"first-release-date":"20","primary-type":"Other","primary-type":"Broadcast","primary-type":"EP","primary-type":"Single","primary-type":"Album",` +
 	`"artist-credit":[{"name":"Various Artists","artist":{"id":"89ad4ac3-39f7-470e-963a-56509c546377","name":"Various Artists"}}],"releases":[{"id":"` +
 	`","title":"","date":"20","country":"XW","status":"Official","media":[{"position":1,"format":"CD","track-count":1},{"position":1,"format":"Digital Media","track-count":1}]}]}` +
-	`","release-group":"","media":[{"pregap":{"id":"","position":0,"number":"0","title":"[untitled]"},"data-tracks":[{"id":"` +
+	`","release-group":"","media":[{"pregap":{"position":0,"number":"0","title":"[untitled]"},"data-tracks":[{"position":9,"number":"` +
 	` (live) (remix) (feat. The Love You) (instrumental) (original mix)","length":1,"artist-credit":[{"name":"","joinphrase":" & ","artist":{"id":"","name":"` +
-	`"}},{"name":"","joinphrase":" feat. ","artist":{"id":"","name":""}}],"recording":{"id":""}}]},{"tracks":[{"id":"","position":1,"number":"1","title":"","length":2,"recording":{"id":""}},{"id":"`
+	`"}},{"name":"","joinphrase":" feat. ","artist":{"id":"","name":""}}],"recording":{"id":""}}]},{"tracks":[{"position":1,"number":"1","title":"","length":2,"recording":{"id":""}},{"position":`
 
 // packer compresses rows one after another.
 type packer struct {

@@ -7,8 +7,9 @@ import (
 
 // StoredGroup is a release group as a metadata snapshot keeps it, in the shape
 // of a web service reply. Its editions pass the same checks as live ones and
-// mean the same. Only what repeats is left out: an edition without an artist
-// credit has its group's, and a track without one has its edition's.
+// mean the same. What repeats is left out: an edition without an artist credit
+// has its group's, and a track without one has its edition's. So is the ID of a
+// track's place on its disc, which nothing reads and doesn't compress.
 type StoredGroup struct{ editions []discoverReleaseProviderRow }
 
 func ReadStoredGroup(group []byte) (*StoredGroup, error) {
@@ -21,7 +22,7 @@ func ReadStoredGroup(group []byte) (*StoredGroup, error) {
 	}
 	for i := range stored.Releases {
 		row := &stored.Releases[i]
-		row.ReleaseGroup = about.ReleaseGroup
+		row.ReleaseGroup, row.stored = about.ReleaseGroup, true
 		if row.ArtistCredit == nil {
 			row.ArtistCredit = about.ReleaseGroup.ArtistCredit
 		}

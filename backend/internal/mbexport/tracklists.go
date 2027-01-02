@@ -76,7 +76,6 @@ type disc struct {
 }
 
 type trackRow struct {
-	ID           string       `json:"id"`
 	Position     int          `json:"position"`
 	Number       string       `json:"number"`
 	Title        string       `json:"title"`
@@ -286,14 +285,14 @@ func readEditions(ctx context.Context, tx *sql.Tx, countries map[int64]country, 
 		return nil, err
 	}
 
-	err = each(ctx, tx, `SELECT t.medium,t.gid,t.position,t.number,t.name,r.name,t.length,t.is_data_track,t.artist_credit,r.gid
+	err = each(ctx, tx, `SELECT t.medium,t.position,t.number,t.name,r.name,t.length,t.is_data_track,t.artist_credit,r.gid
  FROM musicbrainz.track t JOIN musicbrainz.recording r ON r.id=t.recording
  WHERE t.medium=ANY($1) ORDER BY t.medium,t.position,t.id`, []any{pq.Array(mediumIDs)}, func(scan scanFunc) error {
 		var medium int64
 		var t trackRow
 		var recording string
 		var data bool
-		if err := scan(&medium, &t.ID, &t.Position, &t.Number, &t.Title, &recording, &t.Length, &data, &t.credit, &t.Recording.ID); err != nil {
+		if err := scan(&medium, &t.Position, &t.Number, &t.Title, &recording, &t.Length, &data, &t.credit, &t.Recording.ID); err != nil {
 			return err
 		}
 		if strings.TrimSpace(t.Title) == "" {
@@ -381,7 +380,7 @@ func (g *groupRow) finish(credits map[int64][]creditName) error {
 					continue
 				}
 				if t.ArtistCredit = credits[t.credit]; t.ArtistCredit == nil {
-					return missing("track", t.ID)
+					return missing("track of release", r.ID)
 				}
 			}
 		}
