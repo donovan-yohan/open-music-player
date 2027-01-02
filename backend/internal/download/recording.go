@@ -29,8 +29,6 @@ type Recording struct {
 	Track            int    `json:"track,omitempty"`
 	CoverArtURL      string `json:"coverArtUrl,omitempty"`
 	Chosen           string `json:"chosen"`
-	// Request is the exact ask. An identical repeat finds its job by it.
-	Request string `json:"request,omitempty"`
 }
 
 // Missing names the display facts the server could not resolve.

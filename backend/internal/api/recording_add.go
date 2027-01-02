@@ -1,0 +1,432 @@
+package api
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+
+	"github.com/openmusicplayer/backend/internal/auth"
+	"github.com/openmusicplayer/backend/internal/catalog"
+	"github.com/openmusicplayer/backend/internal/db"
+	"github.com/openmusicplayer/backend/internal/discovery"
+	"github.com/openmusicplayer/backend/internal/download"
+	"github.com/openmusicplayer/backend/internal/logger"
+	"github.com/openmusicplayer/backend/internal/metadataindex"
+	"github.com/openmusicplayer/backend/internal/musicbrainz"
+	"github.com/openmusicplayer/backend/internal/preview"
+)
+
+const (
+	// A busy MusicBrainz must leave time to ask the upload providers.
+	recordingIdentityBudget = 3500 * time.Millisecond
+	recordingQueryLimit     = 512
+	// download_jobs and track_metadata_overrides hold names in VARCHAR(500).
+	recordingNameLimit = db.TrackMetadataFieldMaxLen
+)
+
+var (
+	errMusicUnavailable   = errors.New("song details are unavailable right now")
+	errEditionMismatch    = errors.New("that release does not hold this recording")
+	errRecordingNotFound  = errors.New("recording not found")
+	errSourcesUnavailable = errors.New("no upload provider answered")
+	errNoSource           = errors.New("no upload matches this recording")
+)
+
+type recordingUploadFinder interface {
+	SearchUploads(ctx context.Context, facts discovery.RecordingFacts, query, provider, link string) discovery.RecordingUploads
+	ReadUpload(ctx context.Context, facts discovery.RecordingFacts, provider, sourceURL, link string) discovery.RecordingUploads
+}
+
+type recordingDownloads interface {
+	FindRecordingDownload(ctx context.Context, userID uuid.UUID, mbid, sourceURL string) (db.RecordingDownload, error)
+	CreateRecordingDownload(ctx context.Context, userID uuid.UUID, candidate download.SourceCandidate, reason string) (db.RecordingDownload, error)
+}
+
+type recordingEnqueuer interface {
+	EnsureSourceCandidateWithID(ctx context.Context, jobID, userID string, candidate download.SourceCandidate, mbRecordingID *string) (*download.DownloadJob, error)
+}
+
+// RecordingAddHandlers lets a listener find and add audio for a known song. The
+// server supplies every music fact; a client only names the song and, if it
+// wants to, one upload.
+type RecordingAddHandlers struct {
+	Music     *musicbrainz.Client
+	Index     *metadataindex.Index // optional
+	Uploads   recordingUploadFinder
+	Downloads recordingDownloads
+	Queue     recordingEnqueuer
+}
+
+func (h *RecordingAddHandlers) register(mux *http.ServeMux, withAuth func(http.HandlerFunc) http.HandlerFunc) {
+	if h == nil {
+		return
+	}
+	mux.HandleFunc("GET /api/v1/catalog/recordings/{mb_id}/uploads", withAuth(h.GetUploads))
+	mux.HandleFunc("POST /api/v1/catalog/recordings/{mb_id}/add", withAuth(h.Add))
+}
+
+// recordingSong is a resolved song: what to save, and what to compare uploads to.
+type recordingSong struct {
+	download.Recording
+	facts discovery.RecordingFacts
+	link  string // the one upload MusicBrainz ties to this recording
+	video bool   // MusicBrainz says this recording is a video, not a song's audio
+}
+
+type recordingFactsResponse struct {
+	MBID       string `json:"mbid"`
+	Title      string `json:"title"`
+	Artist     string `json:"artist,omitempty"`
+	DurationMs int    `json:"durationMs,omitempty"`
+}
+
+type recordingUploadsResponse struct {
+	Recording recordingFactsResponse      `json:"recording"`
+	Query     string                      `json:"query"`
+	Providers []discovery.UploadProvider  `json:"providers"`
+	Uploads   []discovery.RecordingUpload `json:"uploads"`
+}
+
+// GetUploads handles GET /api/v1/catalog/recordings/{mb_id}/uploads. The query is
+// the listener's own words, so it is never logged.
+func (h *RecordingAddHandlers) GetUploads(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	if _, ok := recordingAddUser(w, r); !ok {
+		return
+	}
+	id, ok := recordingAddID(w, r)
+	if !ok {
+		return
+	}
+	query, err := catalogQuery(r, "q", "provider", "indexRef")
+	provider, text := query.Get("provider"), strings.TrimSpace(query.Get("q"))
+	if err != nil || r.Method != http.MethodGet || (provider != "" && provider != "youtube" && provider != "soundcloud") ||
+		len(text) > recordingQueryLimit || !utf8.ValidString(text) || strings.ContainsFunc(text, unicode.IsControl) {
+		writeErrorResponse(w, http.StatusBadRequest, "INVALID_REQUEST", "the uploads request is not valid")
+		return
+	}
+	var pasted download.SourceCandidate
+	if link := pastedLink(text); link != "" {
+		if pasted, err = chosenUpload(link); err != nil || provider != "" && provider != pasted.Provider {
+			writeErrorResponse(w, http.StatusBadRequest, "UNSUPPORTED_LINK", "only YouTube and SoundCloud links to one upload are supported")
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), recordingSourceBudget)
+	defer cancel()
+	song, err := h.song(ctx, id, uuid.Nil, query.Get("indexRef"), true)
+	if err != nil {
+		writeRecordingAddError(w, r, err)
+		return
+	}
+	var found discovery.RecordingUploads
+	if pasted.SourceURL != "" {
+		text = pasted.SourceURL
+		found = h.Uploads.ReadUpload(ctx, song.facts, pasted.Provider, pasted.SourceURL, song.link)
+	} else {
+		text = cmp.Or(text, discovery.UploadQuery(song.facts))
+		found = h.Uploads.SearchUploads(ctx, song.facts, text, provider, song.link)
+	}
+	writeRecordingAddJSON(w, http.StatusOK, recordingUploadsResponse{
+		Recording: recordingFactsResponse{MBID: song.MBID, Title: song.Title, Artist: song.Artist, DurationMs: song.LengthMs},
+		Query:     text, Providers: found.Providers, Uploads: found.Uploads,
+	})
+}
+
+type recordingAddResponse struct {
+	JobID         string `json:"jobId,omitempty"`
+	Status        string `json:"status,omitempty"`
+	TrackID       int64  `json:"trackId,omitempty"`
+	RecordingMBID string `json:"recordingMbid"`
+	Chosen        string `json:"chosen,omitempty"`
+	// Missing names display facts the server could not find, such as
+	// trackPosition while MusicBrainz is busy.
+	Missing []string `json:"missing,omitempty"`
+}
+
+// Add handles POST /api/v1/catalog/recordings/{mb_id}/add.
+func (h *RecordingAddHandlers) Add(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	user, ok := recordingAddUser(w, r)
+	if !ok {
+		return
+	}
+	id, ok := recordingAddID(w, r)
+	if !ok {
+		return
+	}
+	var link, editionRaw, indexRef string
+	seen, err := catalogBody(w, r, map[string]any{"url": &link, "editionMbid": &editionRaw, "indexRef": &indexRef})
+	if err != nil || seen["editionMbid"] && !catalog.ValidID(editionRaw) {
+		writeErrorResponse(w, http.StatusBadRequest, "INVALID_REQUEST", "send a JSON object with url, editionMbid and indexRef, all optional")
+		return
+	}
+	var picked download.SourceCandidate
+	if seen["url"] {
+		if picked, err = chosenUpload(link); err != nil {
+			writeErrorResponse(w, http.StatusBadRequest, "INVALID_URL", err.Error())
+			return
+		}
+	}
+	if h.Downloads == nil || h.Queue == nil {
+		writeErrorResponse(w, http.StatusServiceUnavailable, "DOWNLOAD_UNAVAILABLE", "download processing is unavailable")
+		return
+	}
+	ctx := r.Context()
+	// Answer a repeat before asking anyone else. It must work while they are down.
+	state, err := h.Downloads.FindRecordingDownload(ctx, user, id.String(), picked.SourceURL)
+	if err == nil && state == (db.RecordingDownload{}) {
+		state, err = h.create(ctx, user, id, picked, editionRaw, indexRef)
+	}
+	if err != nil {
+		writeRecordingAddError(w, r, err)
+		return
+	}
+	if state.TrackID != 0 {
+		writeRecordingAddJSON(w, http.StatusOK, recordingAddResponse{TrackID: state.TrackID, RecordingMBID: id.String()})
+		return
+	}
+	// The row is durable, so a failure here leaves a job that a repeat or a restart
+	// picks up. Ensure is atomic: it never queues one job twice.
+	saved := state.Download
+	job, err := h.Queue.EnsureSourceCandidateWithID(ctx, saved.Job.ID, user.String(), saved.Candidate, nil)
+	if err != nil {
+		writeRecordingAddError(w, r, err)
+		return
+	}
+	writeRecordingAddJSON(w, http.StatusCreated, recordingAddResponse{
+		JobID: job.ID, Status: job.Status, RecordingMBID: id.String(),
+		Chosen: saved.Candidate.Recording.Chosen, Missing: saved.Candidate.Recording.Missing(),
+	})
+}
+
+func (h *RecordingAddHandlers) create(ctx context.Context, user, id uuid.UUID, picked download.SourceCandidate, editionRaw, indexRef string) (db.RecordingDownload, error) {
+	// A provider may use up the whole lookup. Saving has its own time.
+	lookup, cancel := context.WithTimeout(ctx, recordingSourceBudget)
+	defer cancel()
+	edition, _ := uuid.Parse(editionRaw)
+	song, err := h.song(lookup, id, edition, indexRef, picked.SourceURL == "")
+	if err != nil {
+		return db.RecordingDownload{}, err
+	}
+	reason := "upload chosen by the listener for a catalog recording"
+	song.Chosen = download.ChosenListener
+	if picked.SourceURL == "" {
+		reason = "upload matched to a catalog recording"
+		song.Chosen = download.ChosenAutomatic
+		if picked, err = h.match(lookup, song); err != nil {
+			return db.RecordingDownload{}, err
+		}
+	}
+	picked.Title, picked.Artist, picked.Album = song.Title, song.Artist, song.Album
+	picked.Recording = &song.Recording
+	return h.Downloads.CreateRecordingDownload(ctx, user, picked, reason)
+}
+
+// match picks what GetUploads marks automatic for the same song.
+func (h *RecordingAddHandlers) match(ctx context.Context, song recordingSong) (download.SourceCandidate, error) {
+	if song.video {
+		return download.SourceCandidate{}, errNoSource
+	}
+	if song.link != "" {
+		return chosenUpload(song.link)
+	}
+	found := h.Uploads.SearchUploads(ctx, song.facts, discovery.UploadQuery(song.facts), "", "")
+	at := slices.IndexFunc(found.Uploads, func(u discovery.RecordingUpload) bool { return u.Automatic })
+	switch {
+	case at >= 0:
+		candidate, err := chosenUpload(found.Uploads[at].URL)
+		candidate.Uploader, candidate.DurationMs, candidate.ThumbnailURL = found.Uploads[at].Uploader, found.Uploads[at].DurationMs, found.Uploads[at].ThumbnailURL
+		return candidate, err
+	case found.Failed():
+		return download.SourceCandidate{}, errSourcesUnavailable
+	}
+	return download.SourceCandidate{}, errNoSource
+}
+
+// song resolves a recording's facts: the named release's tracklist, then the
+// recording itself, each from cache when it can, then the row of the metadata
+// index the client came from. A fact nobody could confirm stays empty. linked
+// asks for MusicBrainz's own upload link, which a tracklist does not carry.
+func (h *RecordingAddHandlers) song(ctx context.Context, id, edition uuid.UUID, indexRef string, linked bool) (recordingSong, error) {
+	var indexed catalog.Record
+	if h.Index != nil && indexRef != "" {
+		// A stale or foreign reference is only a lost hint.
+		if row, err := h.Index.SourceRecord(ctx, catalog.Song, id.String(), indexRef); err == nil {
+			indexed = row
+		}
+	}
+	music, cancel := context.WithTimeout(ctx, recordingIdentityBudget)
+	defer cancel()
+	var onEdition, recording *musicbrainz.RecordingIdentity
+	var err error
+	if h.Music != nil {
+		if edition != uuid.Nil {
+			onEdition, err = h.Music.GetEditionRecording(music, edition, id)
+			if errors.Is(err, musicbrainz.ErrNotOnEdition) || errors.Is(err, musicbrainz.ErrNotFound) {
+				return recordingSong{}, errEditionMismatch
+			}
+		}
+		if onEdition == nil || linked {
+			recording, err = h.Music.GetRecordingIdentity(music, id)
+		}
+	}
+	identity := onEdition
+	var release *musicbrainz.RecordingRelease
+	switch {
+	case onEdition != nil:
+		release = &onEdition.Releases[0]
+	case recording != nil:
+		identity = recording
+		if edition == uuid.Nil {
+			release = recording.DefaultRelease(indexed.AlbumMBID)
+		} else if release = recording.Release(edition.String()); release == nil && !recording.MaybeMoreReleases() {
+			return recordingSong{}, errEditionMismatch
+		}
+	case indexed.Title != "":
+		return indexedSong(h.Music, indexed), nil
+	case errors.Is(err, musicbrainz.ErrNotFound):
+		return recordingSong{}, errRecordingNotFound
+	default:
+		return recordingSong{}, errMusicUnavailable
+	}
+	song := recordingSong{
+		Recording: download.Recording{
+			MBID: id.String(), Title: recordingName(identity.Title), Artist: recordingName(identity.Credit),
+			ArtistMBID: identity.ArtistMBID, LengthMs: identity.LengthMs,
+			Album: recordingName(indexed.Album), ReleaseGroupMBID: indexed.AlbumMBID, CoverArtURL: h.Music.ReleaseGroupCoverURL(indexed.AlbumMBID),
+		},
+		facts: discovery.RecordingFacts{Title: identity.Title, Artists: identity.Artists, LengthMs: identity.LengthMs, Version: matchVersion(identity.Version)},
+		video: !identity.Audio,
+	}
+	if release != nil {
+		song.Album, song.ReleaseGroupMBID = recordingName(release.Title), release.ReleaseGroupMBID
+		song.EditionMBID, song.Disc, song.Track = release.ReleaseMBID, release.Disc, release.Track
+		song.CoverArtURL = h.Music.CoverURL(*release)
+	}
+	if recording != nil && recording.URL != nil {
+		song.link = *recording.URL
+	}
+	if song.Title == "" {
+		return recordingSong{}, errMusicUnavailable
+	}
+	return song, nil
+}
+
+// indexedSong knows the album but not a release, so it has no track position.
+func indexedSong(music *musicbrainz.Client, row catalog.Record) recordingSong {
+	artists := row.Credits
+	if len(artists) == 0 && row.Artist != "" {
+		artists = []string{row.Artist}
+	}
+	song := recordingSong{
+		Recording: download.Recording{
+			MBID: row.MBID, Title: recordingName(row.Title), Artist: recordingName(row.Artist), LengthMs: row.DurationMS,
+			Album: recordingName(row.Album), ReleaseGroupMBID: row.AlbumMBID, CoverArtURL: music.ReleaseGroupCoverURL(row.AlbumMBID),
+		},
+		facts: discovery.RecordingFacts{Title: row.Title, Artists: artists, LengthMs: row.DurationMS, Version: matchVersion(row.Version)},
+	}
+	if len(row.ArtistMBIDs) > 0 {
+		song.ArtistMBID = row.ArtistMBIDs[0]
+	}
+	return song
+}
+
+// matchVersion drops the one note that does not name another take.
+func matchVersion(version string) string {
+	if strings.EqualFold(version, "explicit") {
+		return ""
+	}
+	return version
+}
+
+func recordingName(value string) string {
+	runes := []rune(strings.TrimSpace(strings.ToValidUTF8(value, "")))
+	return string(runes[:min(len(runes), recordingNameLimit)])
+}
+
+// chosenUpload applies the rules of POST /downloads, then gives every alias of
+// one upload the same address.
+func chosenUpload(raw string) (download.SourceCandidate, error) {
+	if len(raw) > 4096 {
+		return download.SourceCandidate{}, errors.New("url is too long")
+	}
+	candidate, err := normalizedDirectCandidate(CreateDownloadRequest{URL: raw})
+	if err != nil {
+		return download.SourceCandidate{}, err
+	}
+	key := preview.SourceKey(candidate.Provider, candidate.SourceURL)
+	if key == "" {
+		return candidate, nil
+	}
+	return normalizedDirectCandidate(CreateDownloadRequest{URL: strings.Replace(key, "https://music.youtube.com/", "https://www.youtube.com/", 1)})
+}
+
+var bareLink = regexp.MustCompile(`(?i)^(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be|soundcloud\.com)/\S+$|^on\.soundcloud\.com/\S+$`)
+
+// pastedLink returns text as a link if the listener pasted one instead of words.
+func pastedLink(text string) string {
+	switch {
+	case bareLink.MatchString(text):
+		return "https://" + text
+	case strings.Contains(text, "://") && !strings.ContainsFunc(text, unicode.IsSpace):
+		return text
+	}
+	return ""
+}
+
+func recordingAddUser(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
+	user := auth.GetUserFromContext(r.Context())
+	if user == nil || user.UserID == uuid.Nil {
+		writeErrorResponse(w, http.StatusUnauthorized, "UNAUTHORIZED", "authentication required")
+		return uuid.Nil, false
+	}
+	return user.UserID, true
+}
+
+func recordingAddID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
+	raw := r.PathValue("mb_id")
+	if !catalog.ValidID(raw) {
+		writeErrorResponse(w, http.StatusBadRequest, "INVALID_REQUEST", "a canonical recording MBID is required")
+		return uuid.Nil, false
+	}
+	return uuid.MustParse(raw), true
+}
+
+func writeRecordingAddJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func writeRecordingAddError(w http.ResponseWriter, r *http.Request, err error) {
+	for _, known := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{errMusicUnavailable, http.StatusServiceUnavailable, "MUSIC_UNAVAILABLE"},
+		{errSourcesUnavailable, http.StatusServiceUnavailable, "SOURCES_UNAVAILABLE"},
+		{errNoSource, http.StatusConflict, "NO_SOURCE_FOUND"},
+		{errEditionMismatch, http.StatusBadRequest, "EDITION_MISMATCH"},
+		{errRecordingNotFound, http.StatusNotFound, "RECORDING_NOT_FOUND"},
+	} {
+		if errors.Is(err, known.err) {
+			writeErrorResponse(w, known.status, known.code, known.err.Error())
+			return
+		}
+	}
+	// Storage errors carry IDs at most, never what the listener typed.
+	logger.Default().WithComponent("recording_add").Error(r.Context(), "Add a recording failed", nil, err)
+	writeErrorResponse(w, http.StatusServiceUnavailable, "DOWNLOAD_UNAVAILABLE", "the song could not be queued")
+}

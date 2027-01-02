@@ -87,7 +87,6 @@ type SourceSelectionDownload struct {
 	Decision  *SourceSelectionDecision
 	Job       *download.DownloadJob
 	Candidate download.SourceCandidate
-	Existing  bool // an identical earlier request already owns this job
 }
 
 type SourceSelectionDownloadEnqueuer interface {

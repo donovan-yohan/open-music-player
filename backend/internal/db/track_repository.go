@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/openmusicplayer/backend/internal/catalog"
+	"github.com/openmusicplayer/backend/internal/download"
 	"github.com/openmusicplayer/backend/internal/romaji"
 	"github.com/openmusicplayer/backend/internal/textfold"
 )
@@ -67,11 +68,15 @@ type Track struct {
 	// a per-user override for this track, so clients can render an "edited" affordance.
 	// Repository reads leave it false; matcher/ingestion paths must ignore it.
 	HasMetadataOverride bool
-	AnalysisStatus      sql.NullString
-	AnalysisSummary     json.RawMessage
-	AnalysisUpdatedAt   sql.NullTime
-	CreatedAt           time.Time
-	UpdatedAt           time.Time
+	// Recording is the catalog song the requesting user added this track as. Like
+	// HasMetadataOverride it comes only from the display merge. It is not
+	// evidence: verified identity is MBRecordingID with MBVerified.
+	Recording         *download.Recording `json:"-"`
+	AnalysisStatus    sql.NullString
+	AnalysisSummary   json.RawMessage
+	AnalysisUpdatedAt sql.NullTime
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
 
 	sharedDownload bool // take the acquisition fence before creating this track
 	pendingImport  *catalog.Download

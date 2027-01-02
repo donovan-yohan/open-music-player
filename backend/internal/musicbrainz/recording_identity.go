@@ -25,12 +25,11 @@ type RecordingIdentity struct {
 
 // RecordingRelease is one placement of a recording.
 type RecordingRelease struct {
-	MBID, GroupMBID, Title string
-	Status, Date           string
-	PrimaryType            string
-	Compilation            bool // Any secondary type: compilation, live, soundtrack and so on.
-	HasCover               bool // Known only for a release read on its own.
-	Disc, Track            int  // Zero when MusicBrainz did not say.
+	DiscoverEdition
+	PrimaryType string
+	Compilation bool // Any secondary type: compilation, live, soundtrack and so on.
+	HasCover    bool // Known only for a release read on its own.
+	Disc, Track int  // Zero when MusicBrainz did not say.
 }
 
 type recordingIdentityRow struct {
@@ -61,10 +60,10 @@ func (c *Client) GetRecordingIdentity(ctx context.Context, id uuid.UUID) (*Recor
 		out := &RecordingIdentity{RecordingSource: *source}
 		out.setCredit(row.ArtistCredit)
 		for _, release := range row.Releases {
-			if !validDiscoverID(release.ID) {
-				continue
+			placed, err := c.placement(release)
+			if err != nil {
+				continue // One unusable release says nothing about the recording.
 			}
-			placed := release.placement()
 			for _, medium := range release.Media {
 				if len(medium.Tracks.rows) > 0 && medium.Tracks.rows[0].Position != nil {
 					placed.Disc, placed.Track = medium.Position, *medium.Tracks.rows[0].Position
@@ -101,7 +100,10 @@ func (c *Client) GetEditionRecording(ctx context.Context, edition, recording uui
 			if track.Recording.ID != recording.String() {
 				continue
 			}
-			placed := row.placement()
+			placed, err := c.placement(*row)
+			if err != nil {
+				return nil, err
+			}
 			placed.Disc, placed.Track = medium.Position, *track.Position
 			out := &RecordingIdentity{Releases: []RecordingRelease{placed}}
 			out.Title = cmp.Or(track.Recording.Title, track.Title)
@@ -133,24 +135,40 @@ func (r *RecordingIdentity) setCredit(rows []discoverArtistCredit) {
 	}
 }
 
-func (row discoverReleaseProviderRow) placement() RecordingRelease {
+func (c *Client) placement(row discoverReleaseProviderRow) (RecordingRelease, error) {
+	edition, err := c.discoverEditionRow(row)
 	return RecordingRelease{
-		MBID: row.ID, GroupMBID: row.ReleaseGroup.ID, Title: row.Title, Status: row.Status, Date: row.Date,
-		PrimaryType: row.ReleaseGroup.PrimaryType, Compilation: len(row.ReleaseGroup.SecondaryTypes) > 0,
-		HasCover: row.CoverArtArchive.Front,
-	}
+		DiscoverEdition: edition, PrimaryType: row.ReleaseGroup.PrimaryType,
+		Compilation: len(row.ReleaseGroup.SecondaryTypes) > 0, HasCover: row.CoverArtArchive.Front,
+	}, err
 }
 
-// Release picks the placement to show when the listener named none. group, if
-// known, is the album they saw; another album must not replace it.
-func (r *RecordingIdentity) Release(group string) *RecordingRelease {
-	releases := slices.DeleteFunc(slices.Clone(r.Releases), func(release RecordingRelease) bool {
-		return group != "" && release.GroupMBID != group
-	})
-	if len(releases) == 0 {
-		return nil
+// MaybeMoreReleases reports that MusicBrainz may have cut the release list, so
+// a missing release is not proof of anything.
+func (r *RecordingIdentity) MaybeMoreReleases() bool { return len(r.Releases) >= 25 }
+
+// Release returns the recording's placement on one release, or nil.
+func (r *RecordingIdentity) Release(edition string) *RecordingRelease {
+	for i := range r.Releases {
+		if r.Releases[i].ReleaseMBID == edition {
+			return &r.Releases[i]
+		}
 	}
-	rank := func(release RecordingRelease) int {
+	return nil
+}
+
+// DefaultRelease picks the placement to save when the listener named none. group
+// is the album they saw, if known. Within one album DefaultEdition decides, so a
+// song is saved from the edition its release page opens.
+func (r *RecordingIdentity) DefaultRelease(group string) *RecordingRelease {
+	groups := make(map[string][]DiscoverEdition)
+	for _, release := range r.Releases {
+		groups[release.ReleaseGroupMBID] = append(groups[release.ReleaseGroupMBID], release.DiscoverEdition)
+	}
+	if seen, ok := groups[group]; ok {
+		groups = map[string][]DiscoverEdition{group: seen}
+	}
+	rank := func(release *RecordingRelease) int {
 		switch {
 		case release.Status != "Official":
 			return 4
@@ -163,13 +181,34 @@ func (r *RecordingIdentity) Release(group string) *RecordingRelease {
 		}
 		return 2
 	}
-	date := func(release RecordingRelease) string { return cmp.Or(release.Date, "9999") }
-	return &slices.SortedFunc(slices.Values(releases), func(a, b RecordingRelease) int {
-		return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(date(a), date(b)), cmp.Compare(a.MBID, b.MBID))
-	})[0]
+	var best *RecordingRelease
+	for _, editions := range groups {
+		edition, ok := DefaultEdition(editions)
+		if !ok {
+			continue
+		}
+		release := r.Release(edition.ReleaseMBID)
+		if best == nil || cmp.Or(cmp.Compare(rank(release), rank(best)), compareEditions(edition, best.DiscoverEdition),
+			cmp.Compare(edition.ReleaseMBID, best.ReleaseMBID)) < 0 {
+			best = release
+		}
+	}
+	return best
 }
 
-// ReleaseGroupCoverURL is the album's cover. Any edition with art supplies it.
+// CoverURL is the cover of one placement. An edition without its own front image
+// takes the album's, which any edition with art supplies.
+func (c *Client) CoverURL(release RecordingRelease) string {
+	if release.HasCover {
+		return c.GetCoverArtURL(release.ReleaseMBID)
+	}
+	return c.ReleaseGroupCoverURL(release.ReleaseGroupMBID)
+}
+
+// ReleaseGroupCoverURL is the album's cover.
 func (c *Client) ReleaseGroupCoverURL(group string) string {
+	if !validDiscoverID(group) {
+		return ""
+	}
 	return c.releaseGroupCoverArtURL(releaseGroupID(group))
 }

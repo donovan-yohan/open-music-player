@@ -79,11 +79,22 @@ func (f *catalogFixture) request(user uuid.UUID, path string, body any, status i
 	return w
 }
 func (f *catalogFixture) send(user uuid.UUID, path string, body any) *httptest.ResponseRecorder {
-	f.t.Helper()
-	var payload []byte
 	method := "GET"
 	if body != nil {
 		method = "POST"
+	}
+	return f.do(method, user, path, body)
+}
+func (f *catalogFixture) put(user uuid.UUID, path, body string) *httptest.ResponseRecorder {
+	return f.do("PUT", user, path, body)
+}
+func (f *catalogFixture) delete(user uuid.UUID, path string) *httptest.ResponseRecorder {
+	return f.do("DELETE", user, path, nil)
+}
+func (f *catalogFixture) do(method string, user uuid.UUID, path string, body any) *httptest.ResponseRecorder {
+	f.t.Helper()
+	var payload []byte
+	if body != nil {
 		if raw, ok := body.(string); ok {
 			payload = []byte(raw)
 		} else {
