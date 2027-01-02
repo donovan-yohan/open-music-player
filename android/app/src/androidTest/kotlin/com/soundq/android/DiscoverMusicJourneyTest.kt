@@ -439,6 +439,12 @@ class DiscoverMusicJourneyTest {
         compose.onAllNodesWithText("Home").filterToOne(hasClickAction()).performClick()
         compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
     }
+    /** The visit that is already open asks once too, and has to be over before there is something to show. */
+    private fun visitPicks() {
+        until("the first visit has asked") { (server.routes["GET /me/discovery/picks"] ?: 0) > 0 }
+        server.picks = true
+        visitDiscover()
+    }
     private val popOffPick get() = hasContentDescription("Pop Off Pop Off, KiiiKiii, WhyKiiiKiii, 2 minutes 21 seconds") and hasClickAction()
     private val nextPick get() = hasContentDescription("Love, Lana Del Rey, Lust for Life, 4 minutes 32 seconds") and hasClickAction()
 
@@ -446,14 +452,14 @@ class DiscoverMusicJourneyTest {
 
     /** The first thing in Discover. Its songs look and act like search results, and nothing moves while one is added. */
     @Test fun theLandingPagesSongsAreAddedWhereTheyStand() {
-        server.picks = true
         server.finishImports = false
-        visitDiscover()
+        visitPicks()
         waitFor(popOffPick)
         assertTrue(shown(hasText("For you") and isHeading()))
         until("the first song shows its album's cover") { painted("media-artwork", covers.tint(server.rows("nirvana").getJSONObject(0).getString("albumMbid"))) > .3f }
         for (old in listOf("Local index", "Find sources", "2026-08-10")) assertFalse(old, shown(hasText(old, substring = true)))
-        assertTrue("An unknown server is asked one empty question, and a known one nothing", server.sent("/discover/music").let { it.size <= 1 && it.all { asked -> asked.query.isEmpty() } })
+        val asked = server.sent("/discover/music").map { it.query }
+        assertTrue("An unknown server is asked one empty question, and a known one nothing: $asked", asked.size <= 1 && asked.all { it.isEmpty() })
         capture("landing")
         val lists = server.sent("/me/discovery/picks").size
         val place = compose.onNode(nextPick).getUnclippedBoundsInRoot()
@@ -494,9 +500,8 @@ class DiscoverMusicJourneyTest {
     }
 
     @Test fun aLandingSongWithoutASourceAsksForOneAndAnAccountChangeForgetsIt() {
-        server.picks = true
         server.finishImports = false
-        visitDiscover()
+        visitPicks()
         tap(popOffPick)
         waitFor(sheet)
         assertEquals("The index reference finds the song while MusicBrainz is busy", setOf("indexRef"), server.uploadReads().single().query.keys)
@@ -523,8 +528,7 @@ class DiscoverMusicJourneyTest {
 
     /** The phone remembers a newer server, which has since gone back. */
     @Test fun aServerThatLostItsMusicGetsTheOlderLandingRowsBack() {
-        server.picks = true
-        visitDiscover()
+        visitPicks()
         waitFor(popOffPick)
         server.older = true
         tap(popOffAdd)
@@ -801,7 +805,8 @@ class DiscoverMusicJourneyTest {
         until("the same upload is asked for again") { picked().takeLast(2) == listOf(url(1), url(1)) }
         until("the retry is saved", 20_000) { server.saved.getValue(POP_OFF) !in setOf(old, new) }
         compose.onNodeWithContentDescription("Close Imports").performClick()
-        find("discover-list", hasContentDescription("In Library: Pop Off Pop Off"))
+        // Back on the album Imports was opened from.
+        find("music-release", hasContentDescription("In Library: Pop Off Pop Off"))
 
         tab("Library")
         until("one song, the new one") { app.graph.library.state.value.rows.map { it.id.value } == listOf(server.saved.getValue(POP_OFF)) }
@@ -971,10 +976,13 @@ class DiscoverMusicJourneyTest {
         compose.runOnIdle { vm.logout() }
         until("signed out") { app.graph.session.capture() == null }
         tab("Library")
+        server.account = "another-fixture-account"
         compose.signInThroughSettings("discover-other@example.test", "fixture-only-password") { app.graph.session.capture() != null }
         tab("Discover")
         waitFor(hasContentDescription("Search music") and hasSetTextAction())
-        assertFalse(shown(hasText("KiiiKiii")))
+        // Nor does the player bar go on with the first account's song.
+        val left = compose.onAllNodes(hasText("KiiiKiii")).fetchSemanticsNodes().map { it.config.getOrNull(SemanticsProperties.ContentDescription) }
+        assertTrue("Nothing of the first account: $left", left.isEmpty())
     }
 
     /** Android closes an app it needs the memory of. Only what it saved comes back: no view model, no pages and no results. */

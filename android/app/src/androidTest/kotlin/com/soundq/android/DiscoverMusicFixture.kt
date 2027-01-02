@@ -59,6 +59,7 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
     @Volatile var uploadsFail: Set<String> = emptySet()
     @Volatile var uploadRows: (RecordedRequest) -> JSONArray = { uploads() }
     @Volatile var previewMissing: Set<String> = emptySet()
+    @Volatile var account: String? = null
     @Volatile var finishImports = true
     @Volatile var failImports = false
     /** Uploads whose download fails. */
@@ -100,6 +101,9 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
 
     override fun dispatch(request: RecordedRequest): MockResponse {
         val path = request.url.encodedPath.removePrefix("/api/v1")
+        // Otherwise everyone who signs in is the same account.
+        account?.takeIf { path == "/auth/login" }?.let { id -> return json(JSONObject().put("accessToken", "synthetic-fixture-access")
+            .put("refreshToken", "synthetic-fixture-refresh").put("user", JSONObject().put("id", id))) }
         if (request.headers["Authorization"] != "Bearer synthetic-fixture-access") return fallback.dispatch(request)
         routes.merge("${request.method} ${path.replace(Regex("[0-9a-f]{8}-[0-9a-f-]{27}|(?<=/)[0-9]+"), "{id}")}", 1, Int::plus)
         val query = request.url.queryParameterNames.associateWith { request.url.queryParameter(it).orEmpty() }
