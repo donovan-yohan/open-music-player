@@ -120,13 +120,18 @@ func (s *Service) FindRecordingSources(ctx context.Context, facts RecordingFacts
 // FindRecordingSource searches providers for one catalog recording and returns
 // its canonical source key, or "" when no result carries the same artist, title
 // and length. A near miss is not returned: it may be a cover or another version.
+// Nor is an upload that is copy protected, or that nobody could check.
 // The search returns what it has when ctx ends.
 func (s *Service) FindRecordingSource(ctx context.Context, facts RecordingFacts) string {
 	if facts.Version != "" || matchText(facts.Title) == "" || facts.LengthMs <= 0 || len(facts.Artists) == 0 || matchText(facts.Artists[0]) == "" {
 		return ""
 	}
-	found := s.SearchSources(ctx, facts.Artists[0]+" "+facts.Title, nil, recordingMatchLimit)
-	return selectRecordingMatch(facts, found.Results)
+	found, known := s.searchUploads(ctx, facts.Artists[0]+" "+facts.Title, s.normalizeRequestedProviders(nil), recordingMatchLimit, func(candidate Candidate) bool {
+		return recordingMatchRank(facts, candidate) > 0
+	})
+	return selectRecordingMatch(facts, slices.DeleteFunc(found.Results, func(candidate Candidate) bool {
+		return !known.open(uploadAddress(candidate))
+	}))
 }
 
 func selectRecordingMatch(facts RecordingFacts, candidates []Candidate) string {

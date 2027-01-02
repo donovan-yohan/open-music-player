@@ -909,7 +909,8 @@ type YTDLPProvider struct {
 type ytdlpCommandRunner func(ctx context.Context, args []string) ([]byte, error)
 
 func NewYTDLPProvider(name, prefix, urlPrefix string) *YTDLPProvider {
-	return &YTDLPProvider{name: name, prefix: prefix, urlPrefix: urlPrefix}
+	return &YTDLPProvider{name: name, prefix: prefix, urlPrefix: urlPrefix,
+		metadataEnrichmentSlots: make(chan struct{}, DefaultYouTubeMusicMetadataEnrichmentConcurrency)}
 }
 
 // NewYouTubeMusicProvider queries yt-dlp's YouTube Music songs surface. It

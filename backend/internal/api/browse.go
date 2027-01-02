@@ -35,6 +35,7 @@ const recordingSourceBudget = 8 * time.Second
 // recordingSourceFinder looks for a recording its catalog entry does not link.
 type recordingSourceFinder interface {
 	FindRecordingSource(context.Context, discovery.RecordingFacts) string
+	UploadAccess(ctx context.Context, sourceURL string) discovery.UploadAccess
 }
 
 // NewBrowseHandlers creates a new BrowseHandlers instance
@@ -160,6 +161,10 @@ func (h *BrowseHandlers) GetRecordingSource(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	sourceURL := source.URL
+	// Apps download what this returns. MusicBrainz may link a protected upload.
+	if sourceURL != nil && h.sources != nil && h.sources.UploadAccess(ctx, *sourceURL) != discovery.AccessOpen {
+		sourceURL = nil
+	}
 	// Most new recordings have no source link in the catalog yet. A versioned
 	// one is not searched for: providers cannot confirm which take they hold.
 	searchable := source.Audio && (source.Version == "" || strings.EqualFold(source.Version, "explicit"))
