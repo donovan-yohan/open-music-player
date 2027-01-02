@@ -102,10 +102,10 @@ func (idx *Index) stored(ctx context.Context, table string, id uuid.UUID) (uuid.
 	}
 	var packed []byte
 	query := `SELECT row FROM ` + table + ` WHERE id=?`
-	err := idx.db.QueryRowContext(ctx, query, rowKey(id)).Scan(&packed)
+	err := idx.keyed.QueryRowContext(ctx, query, rowKey(id)).Scan(&packed)
 	if errors.Is(err, sql.ErrNoRows) {
 		var ids []byte
-		if err = idx.db.QueryRowContext(ctx, `SELECT ids FROM merged WHERE id=?`, rowKey(id)).Scan(&ids); err == nil {
+		if err = idx.keyed.QueryRowContext(ctx, `SELECT ids FROM merged WHERE id=?`, rowKey(id)).Scan(&ids); err == nil {
 			if len(ids) != 32 {
 				return id, nil, errInvalid
 			}
@@ -113,7 +113,7 @@ func (idx *Index) stored(ctx context.Context, table string, id uuid.UUID) (uuid.
 				return id, nil, catalog.ErrNotFound
 			}
 			id = uuid.UUID(ids[16:])
-			err = idx.db.QueryRowContext(ctx, query, rowKey(id)).Scan(&packed)
+			err = idx.keyed.QueryRowContext(ctx, query, rowKey(id)).Scan(&packed)
 		}
 	}
 	if errors.Is(err, sql.ErrNoRows) {

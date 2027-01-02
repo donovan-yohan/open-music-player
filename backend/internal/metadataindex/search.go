@@ -290,6 +290,6 @@ func (idx *Index) ArtistName(ctx context.Context, artist string) (string, error)
 	}
 	id := uuid.MustParse(artist)
 	var name string
-	err := idx.db.QueryRowContext(ctx, `SELECT title FROM entity WHERE kind='artist' AND mbid=?`, id[:]).Scan(&name)
+	err := idx.keyed.QueryRowContext(ctx, `SELECT title FROM entity WHERE kind='artist' AND mbid=?`, id[:]).Scan(&name)
 	return name, err
 }

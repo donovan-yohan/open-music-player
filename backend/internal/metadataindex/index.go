@@ -48,14 +48,22 @@ type Receipt struct {
 }
 
 type Index struct {
-	db      *sql.DB
+	db      *sql.DB // searches
+	keyed   *sql.DB // single rows by key, which never wait behind a search
 	info    Info
 	columns string // what a search reads of each row
 }
 
-func (idx *Index) Close() error { return idx.db.Close() }
+func (idx *Index) Close() error { return errors.Join(idx.db.Close(), idx.keyed.Close()) }
 func (idx *Index) Info() Info   { return idx.info }
 
+// A search for a few common words keeps a core busy for a good part of a
+// second, so more searches at once than the server has cores only slow each
+// other down. Every connection has its own page cache of up to 8 MiB.
+const searchConnections = 2
+
+// database allows one connection. Canceling a read stops it and frees its
+// connection for the next one.
 func database(path string, readOnly bool) (*sql.DB, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, errInvalid
@@ -88,6 +96,8 @@ func Open(ctx context.Context, path string) (*Index, error) {
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxOpenConns(searchConnections)
+	db.SetMaxIdleConns(searchConnections)
 	var m Info
 	var version, stamp string
 	err = db.QueryRowContext(ctx, `SELECT format,sequence,as_of,count,artists,albums,songs,feed FROM manifest WHERE id=1`).Scan(
@@ -104,9 +114,14 @@ func Open(ctx context.Context, path string) (*Index, error) {
 		return nil, errInvalid
 	}
 	m.AsOf = asOf.UTC()
-	idx := &Index{db: db, info: m, columns: fields + ",NULL"}
-	if err := idx.openTracklists(ctx); err != nil {
+	keyed, err := database(path, true)
+	if err != nil {
 		db.Close()
+		return nil, err
+	}
+	idx := &Index{db: db, keyed: keyed, info: m, columns: fields + ",NULL"}
+	if err := idx.openTracklists(ctx); err != nil {
+		idx.Close()
 		return nil, err
 	}
 	return idx, nil
