@@ -91,7 +91,8 @@ private class RowActions {val surface:RadarArtworkRoute?=null;var notesOnRows=fa
 private enum class SoundQRowImport {Idle}
 private class MusicSong(val key:Any)
 private class MusicSongActions {var olderState:(MusicSong)->SoundQRowImport={SoundQRowImport.Idle};fun clear(){}}
-private fun rememberMusicSongActions(model:ProductViewModel,scope:com.soundq.android.data.AccountScope,view:DiscoveryView,root:RadarArtworkRoute,shown:Boolean)=MusicSongActions()
+private object place {val sheet:Any?=null}
+private fun rememberMusicSongActions(model:ProductViewModel,scope:com.soundq.android.data.AccountScope,view:DiscoveryView,root:RadarArtworkRoute,shown:Boolean,sheet:Any?)=MusicSongActions()
 private fun recordingImportRow(recording:Any)=recording
 private fun rowImport(origin:Any?,jobs:Map<String,Any?>)=SoundQRowImport.Idle
 private fun rememberDiscoveryRowActions(model:ProductViewModel,view:DiscoveryView?,root:RadarArtworkRoute,shown:Boolean)=RowActions()
