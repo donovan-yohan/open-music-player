@@ -79,6 +79,7 @@ Future<void> mount(WidgetTester tester, CatalogPlaybackFixture f,
     bool library = false,
     LikedTracksState? likes,
     bool fullPlayer = false,
+    bool followsAdds = false,
     double width = 1200}) async {
   if (_output.isNotEmpty) await loadFlightFonts(tester);
   tester.view.physicalSize = Size(width, 860);
@@ -105,10 +106,12 @@ Future<void> mount(WidgetTester tester, CatalogPlaybackFixture f,
       child: MaterialApp(
           theme: AppTheme.darkTheme,
           builder: (context, child) => SoundQDesktopTheme(
-              child: SavedCopiesHost(
-                  client: f.wire.api,
-                  playback: f.player,
-                  child: RepaintBoundary(key: _boundary, child: child!))),
+              child: RepaintBoundary(
+                  key: _boundary,
+                  child: followsAdds
+                      ? SavedCopiesHost(
+                          client: f.wire.api, playback: f.player, child: child!)
+                      : child!)),
           home: fullPlayer
               ? const PlayerScreen()
               : Scaffold(
@@ -431,7 +434,7 @@ void main() {
     });
     final likes = LikedTracksState(LibraryService(f.wire.api));
     addTearDown(likes.dispose);
-    await mount(tester, f, library: true, likes: likes);
+    await mount(tester, f, library: true, likes: likes, followsAdds: true);
     try {
       final selected = f.player.playTrack(local(7));
       await settleCatalog(tester);
@@ -653,8 +656,14 @@ void main() {
           expect(f.catalog.isCurrent, isFalse);
           expect(f.wire.api.captureAuthSession().isCurrent, isTrue);
           // Discover reloads for the new session before the old reply arrives.
-          expect(f.wire.requests.skip(before).map((r) => r.path),
-              unorderedEquals(['/catalog/releases', '/me/discovery/picks']));
+          expect(
+              f.wire.requests.skip(before).map((r) => r.path),
+              unorderedEquals([
+                '/catalog/releases',
+                '/me/discovery/picks',
+                // What this account is adding itself.
+                '/downloads'
+              ]));
         }
         final atRelease = f.wire.requests.length;
         release.complete();

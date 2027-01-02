@@ -182,6 +182,7 @@ void main() {
     expect(find.textContaining('Researching: baseline'), findsOneWidget);
     expect(find.byKey(const ValueKey('research_cancel')), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 1));
   });
 
   for (final operation in ['cancel', 'retry']) {
@@ -239,6 +240,7 @@ void main() {
       expect(find.text('New result'), findsOneWidget);
       expect(find.byKey(const ValueKey('assist_status_banner')), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 1));
     });
   }
 

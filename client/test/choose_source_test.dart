@@ -251,7 +251,7 @@ void main() {
     final bench = await openDiscover(tester, server.call);
     await searchMusic(tester, 'pop off');
     await tapAdd(tester);
-    expect(bench.wire.requests.where((r) => r.path.startsWith('/downloads')),
+    expect(bench.wire.requests.where((r) => r.path.startsWith('/downloads/')),
         isEmpty);
     expect(find.byIcon(Icons.check), findsWidgets);
     await tester.tap(find.text('Pop Off Pop Off').first);

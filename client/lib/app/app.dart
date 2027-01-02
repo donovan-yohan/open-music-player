@@ -265,6 +265,7 @@ class _OpenMusicPlayerAppState extends ConsumerState<OpenMusicPlayerApp>
               ),
               child: SavedCopiesHost(
                 client: widget.apiClient,
+                auth: widget.authState,
                 playback: widget.playbackState,
                 child:
                     AppFeedbackTheme(child: child ?? const SizedBox.shrink()),

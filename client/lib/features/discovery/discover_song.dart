@@ -31,6 +31,18 @@ class DiscoverSong {
   factory DiscoverSong.pick(CatalogEntry entry) =>
       DiscoverSong._of(entry, ReleaseGroupId.tryParse(entry.albumMbid));
 
+  /// A song known only from its download.
+  factory DiscoverSong.download(CatalogApi api, RecordingDownload job) =>
+      DiscoverSong(
+          api: api,
+          mbid: job.mbid,
+          title: job.title,
+          artist: job.artist,
+          album: job.album,
+          edition: job.edition,
+          durationMs: job.durationMs,
+          covers: [if (job.coverUrl != null) job.coverUrl!]);
+
   factory DiscoverSong._of(CatalogEntry entry, ReleaseGroupId? coverGroup) =>
       DiscoverSong(
           api: entry.catalog,
