@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/text/unicode/norm"
 
+	"github.com/openmusicplayer/backend/internal/download"
 	"github.com/openmusicplayer/backend/internal/preview"
 )
 
@@ -17,7 +18,7 @@ const (
 	// Each YouTube Music row costs a detail read. Stay under its shared slots so
 	// one tap reads them together instead of queueing a second round.
 	recordingMatchLimit     = 4
-	recordingMatchTolerance = 3000 // milliseconds
+	recordingMatchTolerance = download.RecordingLengthToleranceMs
 	// Two YouTube surfaces and one SoundCloud search. Do not ask for more
 	// results to replace duplicates or misses.
 	maxRecordingCandidates = 3 * recordingMatchLimit

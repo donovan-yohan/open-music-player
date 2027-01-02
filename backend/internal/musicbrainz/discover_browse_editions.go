@@ -65,8 +65,13 @@ type discoverReleaseProviderRow struct {
 	Status         string                 `json:"status"`
 	Disambiguation string                 `json:"disambiguation"`
 	ReleaseGroup   struct {
-		ID string `json:"id"`
+		ID             string   `json:"id"`
+		PrimaryType    string   `json:"primary-type"`
+		SecondaryTypes []string `json:"secondary-types"`
 	} `json:"release-group"`
+	CoverArtArchive struct {
+		Front bool `json:"front"`
+	} `json:"cover-art-archive"`
 	Media []discoverMedium `json:"media"`
 }
 
@@ -99,9 +104,12 @@ type discoverProviderTrack struct {
 	Length       *int                   `json:"length"`
 	ArtistCredit []discoverArtistCredit `json:"artist-credit"`
 	Recording    struct {
-		ID           string                 `json:"id"`
-		Title        string                 `json:"title"`
-		ArtistCredit []discoverArtistCredit `json:"artist-credit"`
+		ID             string                 `json:"id"`
+		Title          string                 `json:"title"`
+		Length         int                    `json:"length"`
+		Disambiguation string                 `json:"disambiguation"`
+		Video          *bool                  `json:"video"`
+		ArtistCredit   []discoverArtistCredit `json:"artist-credit"`
 	} `json:"recording"`
 }
 
@@ -125,17 +133,27 @@ func (c *Client) GetEditionTracklist(ctx context.Context, id uuid.UUID) (*Discov
 	if id == uuid.Nil {
 		return nil, ErrInvalidDiscoverBrowse
 	}
-	params := url.Values{"fmt": {"json"}, "inc": {"artist-credits recordings release-groups"}}
-	reqURL := baseURL + "/release/" + id.String() + "?" + params.Encode()
+	reqURL := editionTracklistURL(id)
 	return readDiscoverBrowse(ctx, c, reqURL, discoverTracklistMaxBytes, entityLookupTTL, func(ctx context.Context) ([]byte, error) {
 		return c.fetchDiscoverTracklist(ctx, reqURL)
 	}, func(body []byte) (*DiscoverEditionTracklist, error) {
-		var row discoverReleaseProviderRow
-		if json.Unmarshal(body, &row) != nil || row.ID != id.String() {
-			return nil, errInvalidDiscoverResponse
-		}
-		return c.discoverTracklist(row)
+		_, list, err := c.decodeEditionTracklist(body, id)
+		return list, err
 	})
+}
+
+func editionTracklistURL(id uuid.UUID) string {
+	params := url.Values{"fmt": {"json"}, "inc": {"artist-credits recordings release-groups"}}
+	return baseURL + "/release/" + id.String() + "?" + params.Encode()
+}
+
+func (c *Client) decodeEditionTracklist(body []byte, id uuid.UUID) (*discoverReleaseProviderRow, *DiscoverEditionTracklist, error) {
+	var row discoverReleaseProviderRow
+	if json.Unmarshal(body, &row) != nil || row.ID != id.String() {
+		return nil, nil, errInvalidDiscoverResponse
+	}
+	list, err := c.discoverTracklist(row)
+	return &row, list, err
 }
 
 // The small interactive page ceiling is too low for some box sets. Keep the

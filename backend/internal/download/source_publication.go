@@ -45,7 +45,7 @@ func (q *Queue) ensureSourceAtomic(ctx context.Context, jobID, userID string, c 
 		jobID = uuid.NewString()
 	}
 	now := time.Now()
-	job := &DownloadJob{ID: jobID, UserID: userID, URL: c.SourceURL, SourceType: c.Provider, Status: StatusQueued, CandidateID: c.CandidateID, SourceID: c.SourceID, Title: c.Title, Artist: c.Artist, Album: c.Album, Uploader: c.Uploader, DurationMs: c.DurationMs, ThumbnailURL: c.ThumbnailURL, Metadata: c.Metadata, MBRecordingID: mb, PlaylistID: playlistID, CreatedAt: now, UpdatedAt: now}
+	job := &DownloadJob{ID: jobID, UserID: userID, URL: c.SourceURL, SourceType: c.Provider, Status: StatusQueued, CandidateID: c.CandidateID, SourceID: c.SourceID, Title: c.Title, Artist: c.Artist, Album: c.Album, Uploader: c.Uploader, DurationMs: c.DurationMs, ThumbnailURL: c.ThumbnailURL, Metadata: c.Metadata, Recording: c.Recording, MBRecordingID: mb, PlaylistID: playlistID, CreatedAt: now, UpdatedAt: now}
 	data, e := json.Marshal(job)
 	if e != nil {
 		return nil, e

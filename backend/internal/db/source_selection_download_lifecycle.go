@@ -253,7 +253,7 @@ func (l *SourceSelectionDownloadLifecycle) RecoverWithPlayback(ctx context.Conte
 		SELECT j.id, j.user_id, d.selected_candidate, j.mb_recording_id,
 			qi.queue_item_id, qi.insert_position,
 			pi.import_job_id, pi.id, pij.playlist_id, pi.playlist_position,
-			j.target_playlist_id, COALESCE(pij.is_source_sync,FALSE)
+			j.target_playlist_id, COALESCE(pij.is_source_sync,FALSE), j.recording
 		FROM download_jobs AS j
 		JOIN source_selection_decisions AS d ON d.download_job_id = j.id
 		LEFT JOIN source_selection_queue_intents AS qi
@@ -280,18 +280,21 @@ func (l *SourceSelectionDownloadLifecycle) RecoverWithPlayback(ctx context.Conte
 	recovered := 0
 	for rows.Next() {
 		var jobID, userID uuid.UUID
-		var snapshot json.RawMessage
+		var snapshot, recording json.RawMessage
 		var mbRecordingID uuid.NullUUID
 		var queueItemID, insertPosition sql.NullString
 		var importJobID uuid.NullUUID
 		var manualSync bool
 		var importItemID, playlistID, playlistPosition, targetPlaylistID sql.NullInt64
-		if err := rows.Scan(&jobID, &userID, &snapshot, &mbRecordingID, &queueItemID, &insertPosition, &importJobID, &importItemID, &playlistID, &playlistPosition, &targetPlaylistID, &manualSync); err != nil {
+		if err := rows.Scan(&jobID, &userID, &snapshot, &mbRecordingID, &queueItemID, &insertPosition, &importJobID, &importItemID, &playlistID, &playlistPosition, &targetPlaylistID, &manualSync, (*[]byte)(&recording)); err != nil {
 			return recovered, err
 		}
 		candidate, err := candidateFromPersistedSelection(snapshot)
 		if err != nil {
 			return recovered, fmt.Errorf("decode durable source-selection job %s: %w", jobID, err)
+		}
+		if candidate.Recording, err = parseRecording(recording); err != nil {
+			return recovered, fmt.Errorf("decode recording for job %s: %w", jobID, err)
 		}
 		// Classification belongs to the canonical server-created acquisition,
 		// not the latest observing operation or a newly supplied client flag.

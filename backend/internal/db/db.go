@@ -376,6 +376,11 @@ func (db *DB) Migrate() error {
 			title IS NOT NULL OR artist IS NOT NULL OR album IS NOT NULL
 		)
 	);
+	-- The catalog song this listener added the track as. It lives here and not on
+	-- tracks because one upload is one shared row: a pick there would rename and
+	-- re-identify it for every other account. Ownership, radio and source checks
+	-- must keep reading tracks.mb_verified, never this column.
+	ALTER TABLE track_metadata_overrides ADD COLUMN IF NOT EXISTS recording JSONB;
 
 	-- Track commit precedes Library attachment and job completion. Direct
 	-- queue jobs need not have a download_jobs row. This is a replay fence,
@@ -429,6 +434,11 @@ func (db *DB) Migrate() error {
 		REFERENCES playlists(id) ON DELETE SET NULL;
 	CREATE INDEX IF NOT EXISTS idx_download_jobs_target_playlist
 		ON download_jobs(target_playlist_id) WHERE target_playlist_id IS NOT NULL;
+
+	-- The catalog song a job was asked for, resolved by the server so it survives
+	-- a retry and a restart. metadata_json cannot hold it: the queue route fills
+	-- that column from the client's request, so a client could forge one.
+	ALTER TABLE download_jobs ADD COLUMN IF NOT EXISTS recording JSONB;
 
 	CREATE TABLE IF NOT EXISTS source_selection_sessions (
 		id UUID PRIMARY KEY,
