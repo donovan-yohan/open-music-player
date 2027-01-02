@@ -95,8 +95,9 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
         val all by adds.state.collectAsStateWithLifecycle()
         val playback by model.playback.collectAsStateWithLifecycle()
         val sounding by adds.sounding.collectAsStateWithLifecycle()
+        val gone by adds.gone.collectAsStateWithLifecycle()
         val add = all[song.recording]?.takeIf { adds.find(scope, song.recording) === it }
-        val track = song.trackId ?: add?.track
+        val track = copy(song, add, gone)
         val adding = when {
             track != null -> SoundQRowImport.Complete
             add?.busy == true -> SoundQRowImport.Active
@@ -111,7 +112,9 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
             else track != null && playback.queue.firstOrNull { it.occurrenceId == playback.selectedOccurrence }?.trackId == track.value
         return SongRow(track, add?.lengthMs ?: song.facts.lengthMs, adding, preparing?.key === song.key, note, playing)
     }
-    fun track(song: MusicSong) = song.trackId ?: adds.find(scope, song.recording)?.track
+    fun track(song: MusicSong) = copy(song, adds.find(scope, song.recording), adds.gone.value)
+    /** The server's answer is as old as the row. A copy removed since is no copy, and one saved since counts. */
+    private fun copy(song: MusicSong, add: SongAdd?, gone: Set<TrackId>) = listOfNotNull(song.trackId, add?.track).firstOrNull { it !in gone }
 
     private fun active(place: SongPlace) = surface?.current() == true && place.current() && model.graph.session.discoveryCurrent(scope)
 
@@ -123,13 +126,16 @@ internal class MusicSongActions(private val model: ProductViewModel, val scope: 
         val entry = when {
             track != null -> CatalogEntry(DiscoveryResultType.Song, song.recording.value, song.facts.title, song.facts.artist,
                 song.facts.album, song.facts.version, durationMs = song.facts.lengthMs, trackId = track,
-                accountCopy = song.entry?.accountCopy != false || song.trackId == null)
-            song.entry?.copy != null -> song.entry
+                accountCopy = song.entry?.accountCopy != false || song.trackId != track)
+            song.entry?.copy != null -> song.entry.withoutTrack()
             else -> null
         }
         if (entry != null) {
             prepare(song, place) { valid ->
-                if (!model.controller.startCatalog(scope, CatalogPlay.One(entry), valid) && valid()) fail(song, DiscoverCopy.COULD_NOT_PLAY)
+                if (!model.controller.startCatalog(scope, CatalogPlay.One(entry), valid) && valid()) {
+                    // Looking for the copy can show that it was removed elsewhere. Then it plays like any song not saved.
+                    if (track != null && track(song) == null) { preparing = null; tap(song, place) } else fail(song, DiscoverCopy.COULD_NOT_PLAY)
+                }
             }
             return
         }

@@ -90,17 +90,19 @@ internal class MusicReads(private val api: SoundQApi) {
         require(offset in 0..MAX_OFFSET && query.codePointCount(0, query.length) <= MAX_QUERY && (query.isNotBlank() || artist != null))
         require(!live || offset == 0)
         require(artist == null || kind == DiscoveryResultType.Song || kind == DiscoveryResultType.Album)
+        val asked = api.presence.now()
         val reply = api.musicExchange(scope, path("/discover/music", "q" to query.takeIf(String::isNotBlank),
             "kind" to kind.name.lowercase(), "artistMbid" to artist?.value, "limit" to "$PAGE", "offset" to "$offset",
             "live" to "1".takeIf { live }), calls = calls, valid = valid)
-        return MusicJson.page(reply, kind, offset, live)
+        return MusicJson.page(reply, kind, offset, live).also { page -> api.presence.saved(scope, asked, page.results.mapNotNull { it.trackId }) }
     }
 
     fun release(scope: AccountScope, group: ReleaseGroupMbid, edition: ReleaseMbid?, calls: DiscoveryCalls,
         valid: () -> Boolean): ReleasePage {
         canonicalMembershipId(group.value)
+        val asked = api.presence.now()
         val reply = api.musicExchange(scope, path("/discover/releases/${group.value}", "edition" to edition?.value), calls = calls, valid = valid)
-        return MusicJson.release(reply, group, edition)
+        return MusicJson.release(reply, group, edition).also { page -> api.presence.saved(scope, asked, page.tracks.mapNotNull { it.trackId }) }
     }
 
     /** Reads both providers for one recording. Order, fit and differences are the server's answer. */

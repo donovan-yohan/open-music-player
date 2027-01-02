@@ -47,6 +47,9 @@ class CatalogEntry internal constructor(
     internal fun withoutPlayback() = CatalogEntry(kind, mbid, title, artist, album, version, releaseDate,
         durationMs, reason = reason, artists = artists, group = group, observedAt = observedAt, indexRef = indexRef,
         cover = cover, releaseType = releaseType, accountCopy = accountCopy, published = published)
+    /** The same song after its copy left the Library. A published source can still play it in full. */
+    internal fun withoutTrack() = CatalogEntry(kind, mbid, title, artist, album, version, releaseDate, durationMs, null, sourceId, canSave,
+        reason, artists, group, observedAt, indexRef, cover, releaseType, accountCopy, published)
     internal fun withSource(source: CatalogSource) = CatalogEntry(kind, mbid, title, artist, album, version, releaseDate,
         durationMs, source.trackId, source.copy.sourceId, source.canSave, reason, artists, group, observedAt, indexRef,
         cover, releaseType, published = published).also {

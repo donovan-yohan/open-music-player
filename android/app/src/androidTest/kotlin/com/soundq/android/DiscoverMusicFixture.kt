@@ -67,6 +67,13 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
     private val jobs = ConcurrentHashMap<String, Job>()
     private val replaced = ConcurrentHashMap.newKeySet<String>()
     private val library = CopyOnWriteArrayList<JSONObject>()
+    /** Once it has held a song, an empty Library is empty. */
+    @Volatile private var keeps = false
+
+    /** Saved in an earlier session, as the server would hold it. */
+    fun savedBefore(recording: String, track: Long) { saved[recording] = track; keep(Job(recording, JSONObject().put("editionMbid", WHY_EDITION)), track) }
+    /** Gone from the Library, here or on another device. */
+    fun removeTrack(track: Long) { library.removeAll { it.getLong("id") == track }; saved.values.removeAll { it == track } }
 
     fun rows(name: String): JSONArray = data.getJSONArray(name)
     fun uploads(): JSONArray = JSONArray(data.getJSONArray("uploads").toString())
@@ -90,7 +97,8 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
         val query = request.url.queryParameterNames.associateWith { request.url.queryParameter(it).orEmpty() }
         val reads = Regex("/catalog/recordings/([0-9a-f-]{36})/(uploads|add)").matchEntire(path)
         val mine = path == "/me/discovery/picks" && picks || path == "/discover/music" || path.startsWith("/discover/releases/") || reads != null || path == "/discovery/preview" ||
-            path == "/discovery/search" || path == "/source-selections" || path == "/queue/items" && request.method == "POST" || path == "/discovery/podcasts" || path.startsWith("/downloads/") && path.removePrefix("/downloads/").let { jobs.containsKey(it) || it == UPLOAD_JOB } || path == "/library"
+            path == "/discovery/search" || path == "/source-selections" || path == "/queue/items" && request.method == "POST" || path == "/discovery/podcasts" || path.startsWith("/downloads/") && path.removePrefix("/downloads/").let { jobs.containsKey(it) || it == UPLOAD_JOB } || path == "/library" ||
+            request.method == "DELETE" && path.startsWith("/library/tracks/")
         if (!mine) return fallback.dispatch(request)
         val body = request.body?.takeIf { it.size > 0 }?.let { JSONObject(it.utf8()) }
         sent += Sent(request.method, path, query, body)
@@ -110,7 +118,8 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
             path == "/source-selections" -> select(checkNotNull(body))
             path == "/queue/items" -> json("""{"queue":{"items":[]},"downloadJobId":"$UPLOAD_JOB","idempotent":false}""", 202)
             path == "/discovery/podcasts" -> json("""{"results":[],"partial":false}""")
-            path == "/library" -> if (library.isEmpty()) fallback.dispatch(request) else library(query)
+            request.method == "DELETE" -> { removeTrack(path.substringAfterLast('/').toLong()); MockResponse.Builder().code(204).build() }
+            path == "/library" -> if (!keeps) fallback.dispatch(request) else library(query)
             else -> job(path.removePrefix("/downloads/"))
         }
     }
@@ -227,6 +236,7 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
             .firstOrNull { it.third.optString("recordingMbid") == job.recording }
         val row = listOf("kiiikiii", "love", "sabbath", "nirvana", "weak").flatMap { rows(it).objects() }.firstOrNull { it.getString("mbid") == job.recording }
         val length = uploads().objects().firstOrNull { it.getString("url") == job.body.optString("url") }?.getLong("durationMs")
+        keeps = true
         library += JSONObject().put("id", track).put("title", found?.third?.getString("title") ?: row!!.getString("title"))
             .put("artist", found?.second?.getString("artist") ?: row!!.getString("artist")).put("album", found?.second?.getString("title") ?: row!!.getString("album"))
             .put("duration_ms", length ?: row?.optLong("durationMs") ?: 1000L).put("is_liked", false).put("has_metadata_override", false)

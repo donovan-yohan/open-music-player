@@ -459,6 +459,13 @@ class DiscoverMusicJourneyTest {
         assertEquals("The list is read once in a visit", lists, server.sent("/me/discovery/picks").size)
         capture("landing-saved")
 
+        // Removed while it is still on the shelf, it is offered again in the same place, and can be added once more.
+        app.graph.api.trackDetailsRemove(app.graph.session.capture()!!, com.soundq.android.data.TrackId(server.saved.getValue(POP_OFF))) { true }
+        waitFor(popOffAdd)
+        assertEquals(place, compose.onNode(nextPick).getUnclippedBoundsInRoot())
+        tap(popOffAdd)
+        waitFor(hasContentDescription("In Library: Pop Off Pop Off"))
+
         scrollTo("discover-list", hasContentDescription("View all recommendations") and hasClickAction()).performClick()
         scrollTo("discover-list", hasContentDescription("Love, Keyshia Cole, The Way It Is, 4 minutes 15 seconds"))
         scrollTo("discover-list", hasText("Release radar") and isHeading())
@@ -468,7 +475,7 @@ class DiscoverMusicJourneyTest {
         visitDiscover()
         waitFor(nextPick)
         assertFalse("The next visit leaves the saved song out", shown(popOffPick))
-        assertEquals("Nothing is added again", 1, server.adds().size)
+        assertEquals("Nothing is added by itself", 2, server.adds().size)
         assertTrue("A server seen once is not asked again", server.sent("/discover/music").size <= 1)
     }
 
@@ -527,6 +534,100 @@ class DiscoverMusicJourneyTest {
         assertFalse(shown(popOffAdd))
         capture("landing-older")
         assertTrue(server.uploadReads().isEmpty() && server.adds().isEmpty())
+    }
+
+    private fun tab(name: String) = compose.onAllNodesWithText(name).filterToOne(hasClickAction()).performClick()
+    /** More offers both ways to get the song again. */
+    private fun assertOffered(more: SemanticsMatcher) {
+        tap(more)
+        see("Add to Library"); assertTrue(shown(hasText("Choose source") and hasClickAction())); assertFalse(shown(hasText("Play next")))
+        compose.onNodeWithContentDescription("Close").performClick()
+        until("the menu closes") { !shown(hasText("Add to Library") and hasClickAction()) }
+    }
+
+    /** Looks from the top, in either direction. Scrolling to a node that is above the screen does not always find it. */
+    private fun find(tag: String, matcher: SemanticsMatcher): SemanticsNodeInteraction {
+        val list = compose.onNodeWithTag(tag)
+        var index = 0
+        while (runCatching { list.performScrollToIndex(index) }.isSuccess) {
+            if (shown(matcher)) {
+                // One more step lifts a row that only just came in at the bottom.
+                runCatching { list.performScrollToIndex(index + 3) }
+                if (!shown(matcher)) list.performScrollToIndex(index)
+                return compose.onNode(matcher)
+            }
+            index += 3
+        }
+        throw AssertionError("${matcher.description} is not in $tag")
+    }
+
+    /** The way to replace bad audio: take the song out of the Library, then add it from another source. */
+    @Test fun aSongRemovedFromTheLibraryIsOfferedAgainOnEveryPage() {
+        server.savedBefore(POP_OFF, 90)
+        server.savedBefore(server.rows("kiiikiii").let { rows -> (0 until rows.length()).map(rows::getJSONObject).first { it.optString("title") == "Hey Hi" } }.getString("mbid"), 91)
+        app.graph.library.refine(com.soundq.android.data.LibraryQuery()) // Signing in read it before these were there.
+        fun questions() = server.sent.count { it.path.startsWith("/discover/") }
+        search("KiiiKiii")
+        waitFor(named("KiiiKiii, Artist, South Korean girl group"))
+        find("discover-list", hasContentDescription("In Library: Pop Off Pop Off"))
+        var asked = questions()
+
+        tab("Library")
+        tap(named("More for Pop Off Pop Off"))
+        compose.onNodeWithText("Song details").performScrollTo().performClick()
+        until("the details are read") { app.graph.trackDetails.state.value.let { it.detail != null && !it.loading } }
+        compose.onNodeWithText("Remove from Library").performScrollTo().performClick()
+        compose.onNodeWithText("Confirm Library removal").performClick()
+        until("the song is removed") { app.graph.trackDetails.state.value.missing }
+        compose.onNodeWithContentDescription("Close Song details").performScrollTo().performClick()
+
+        tab("Discover")
+        find("discover-list", popOffAdd)
+        assertOffered(named("More for Pop Off Pop Off, KiiiKiii"))
+        capture("search-removed")
+        find("discover-list", hasContentDescription("In Library: Hey Hi"))
+        assertEquals("No search ran again", asked, questions())
+
+        // Now playing can open Song details over a page, so a song can also leave while its page is open.
+        find("discover-list", named("KiiiKiii, Artist, South Korean girl group")).performClick()
+        waitFor(named("WhyKiiiKiii, EP, 2026"))
+        find("music-artist", named("WhyKiiiKiii, EP, 2026")).performClick()
+        waitFor(named("Play 1 song from WhyKiiiKiii"))
+        asked = questions()
+        app.graph.api.trackDetailsRemove(app.graph.session.capture()!!, com.soundq.android.data.TrackId(91)) { true }
+        val heyHi = named("Add to Library: Hey Hi, KiiiKiii")
+        waitFor(heyHi)
+        assertFalse("Nothing here is left to play", shown(hasContentDescription("from WhyKiiiKiii", substring = true)))
+        assertOffered(named("More for Hey Hi, KiiiKiii"))
+        capture("release-removed")
+        compose.onNodeWithContentDescription("Back").performClick()
+        find("music-artist", hasText("View all songs") and hasClickAction()).performClick()
+        find("music-shelf", heyHi)
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithContentDescription("Back").performClick()
+        find("discover-list", heyHi)
+        val later = server.sent.filter { it.path.startsWith("/discover/") }.drop(asked)
+        assertTrue("Only the song list went on to its next rows: ${later.map { it.query }}", later.all { it.query["offset"].orEmpty() !in setOf("", "0") })
+
+        find("discover-list", popOffAdd)
+        // Another source, saved as the very track that was removed.
+        tap(named("More for Pop Off Pop Off, KiiiKiii")); tapText("Choose source")
+        waitFor(sheet)
+        tap(hasContentDescription("KiiiKiii 키키 'Pop Off Pop Off' MV, STARSHIP and KiiiKiii, YouTube", substring = true) and isSelectable())
+        compose.onNodeWithContentDescription("Use this source, adds to Library").performClick()
+        waitFor(hasContentDescription("In Library: Pop Off Pop Off"))
+        assertEquals(1, server.adds().size)
+
+        // Removed on another device. Nothing has told this phone yet, so a tap finds out and plays it like any unsaved song.
+        server.removeTrack(server.saved.getValue(POP_OFF))
+        server.automatic = server.uploads().getJSONObject(0).getString("url")
+        compose.onNode(hasContentDescription("Pop Off Pop Off, KiiiKiii", substring = true) and hasClickAction() and hasAnyAncestor(hasTestTag("discover-list")) and
+            SemanticsMatcher("is the row") { node -> node.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.startsWith("Pop Off") == true }).performClick()
+        val vm = model
+        until("it is auditioned", 20_000) { vm.playback.value.let { it.source == PlaybackSource.DiscoveryPreview && it.title == "Pop Off Pop Off" } }
+        waitFor(popOffAdd)
+        assertFalse(shown(hasText("Couldn’t play", substring = true)))
+        assertEquals("Listening saves nothing", 1, server.adds().size)
     }
 
     /** What is saved here is checked after any Library change, once for all of it, and the check is not a change itself. */

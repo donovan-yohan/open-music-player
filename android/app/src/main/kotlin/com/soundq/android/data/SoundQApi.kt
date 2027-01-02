@@ -67,8 +67,6 @@ class SoundQApi internal constructor(
     val intakeReceipts: com.soundq.android.data.acquisition.IntakeReceipts,
     private val libraryOwnershipReadback: (AccountScope) -> Unit,
     private val originalImports: () -> OriginalImportRepository?,
-    /** A whole read of the Library did not hold this track. */
-    private val libraryAbsence: (AccountScope, TrackId) -> Unit = { _, _ -> },
 ) {
     constructor(session: AccountSession, client: OkHttpClient = OkHttpClient(),
         intakeReceipts: com.soundq.android.data.acquisition.IntakeReceipts = com.soundq.android.data.acquisition.IntakeReceipts(),
@@ -91,6 +89,7 @@ class SoundQApi internal constructor(
     private class LibraryMutationAdmission(val admit: (() -> Boolean) -> Boolean) : () -> Boolean {
         override fun invoke(): Boolean = false
     }
+    internal val presence = LibraryPresence(session)
     internal val music = com.soundq.android.data.discovery.MusicCatalog(this)
     internal val musicReads = com.soundq.android.data.discovery.MusicReads(this)
     internal val personal = com.soundq.android.data.discovery.PersonalDiscovery(this)
@@ -671,11 +670,7 @@ class SoundQApi internal constructor(
         com.soundq.android.data.catalog.CatalogMembershipJson.ack(body,recording,scope.accountId,track)
     }
     fun trackDetailsSnapshot(scope:AccountScope,id:TrackId,valid:()->Boolean):com.soundq.android.data.trackdetails.TrackDetails? {
-        val found=libraryRows(scope,setOf(id),valid)[id]
-        if(found==null) {
-            if(valid()&&session.remoteCurrent(scope))libraryAbsence(scope,id)
-            return null
-        }
+        val found=libraryRows(scope,setOf(id),valid)[id] ?: return null
         // A parsed account Library row is ownership evidence, unlike a job/POST ACK.
         // Publish before optional playlist confirmation; never infer source/recording equivalence.
         if(!valid())throw SafeFailure(SafeFailure.Reason.Retired)
@@ -689,7 +684,9 @@ class SoundQApi internal constructor(
      */
     internal fun libraryRows(scope:AccountScope,ids:Set<TrackId>,valid:()->Boolean):Map<TrackId,com.soundq.android.data.trackdetails.TrackDetails> {
         if(ids.isEmpty())return emptyMap()
+        val asked=presence.now()
         var offset=0
+        var size:Int?=null
         val seen=mutableSetOf<TrackId>()
         val found=mutableMapOf<TrackId,com.soundq.android.data.trackdetails.TrackDetails>()
         repeat(1000) {
@@ -697,7 +694,11 @@ class SoundQApi internal constructor(
             val (rows,total)=com.soundq.android.data.trackdetails.TrackDetailsJson.page(body,offset)
             rows.forEach {row->if(!seen.add(row.track.id))throw SafeFailure(SafeFailure.Reason.InvalidResponse);if(row.track.id in ids)found[row.track.id]=row}
             offset+=rows.size
-            if(found.size==ids.size||offset>=total)return found
+            size=total.takeIf {size==null||size==it} ?: -1
+            if(found.size==ids.size||offset>=total) {
+                if(valid())presence.read(scope,asked,seen,whole=seen.size==size)
+                return found
+            }
             if(rows.isEmpty())throw SafeFailure(SafeFailure.Reason.InvalidResponse)
         }
         throw SafeFailure(SafeFailure.Reason.InvalidResponse)
@@ -775,6 +776,7 @@ class SoundQApi internal constructor(
         }
         if (!entered) throw SafeFailure(SafeFailure.Reason.RemovalNotSent)
         val admitted = fence
+        if (response.code == 204) presence.removed(scope, id)
         if (response.libraryAuthRefusal) {
             if (admitted != null && !checkNotNull(imports).retractUnenteredRemoval(admitted) && session.remoteCurrent(scope))
                 throw admitted.observe().failure()
@@ -1193,6 +1195,7 @@ class SoundQApi internal constructor(
         if(query.liked) url.addQueryParameter("liked","true")
         query.verified?.let { url.addQueryParameter("mb_verified",it.toString()) }
         if(query.genre.isNotBlank()) url.addQueryParameter("genre",query.genre)
+        val asked=presence.now()
         val body = authorized(scope,"/library?"+url.build().encodedQuery,valid=valid,importRead=importRead)
         return try {
             val rows=body.getValue("tracks").jsonArray
@@ -1214,6 +1217,10 @@ class SoundQApi internal constructor(
             }.toMap()
             val page = LibraryPage(tracks,body.getValue("total").jsonPrimitive.int,body.getValue("limit").jsonPrimitive.int,body.getValue("offset").jsonPrimitive.int,scannedIds,analysis)
             require(page.total>=0 && page.limit in 1..500 && page.offset==offset && rows.size<=page.limit)
+            val held=scannedIds.filter {it>0}.map(::TrackId)
+            if(query.text.isBlank()&&query.genre.isBlank()&&!query.liked&&query.verified==null)
+                presence.page(scope,asked,query.sort to query.ascending,offset,page.total,held)
+            else presence.read(scope,asked,held.toSet(),whole=false)
             page
         } catch (_: Exception) { throw SafeFailure(SafeFailure.Reason.InvalidResponse) }
     }

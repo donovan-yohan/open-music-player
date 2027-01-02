@@ -57,7 +57,7 @@ import kotlinx.coroutines.withContext
     if (request != null) key(request) { ChooseSource(model, host, request) }
     val (song, place) = actions.menu ?: return
     val work = rememberCoroutineScope()
-    val track = actions.track(song)
+    val track = actions.row(song).trackId
     val inLibrary = { model.graph.session.discoveryCurrent(actions.scope) && place.current() }
     fun owned(use: (Track) -> Unit) {
         val id = track ?: return
