@@ -63,7 +63,8 @@ sealed interface DiscoveryResultRow {
 class DiscoveryResults internal constructor(internal val batches:List<SourceResults>,internal val identity:Any=Any(),
     val query:String=batches.first().query,internal val items:List<DiscoveryResultRow> = batches.flatMap {batch ->
         batch.rows.map {DiscoveryResultRow.Source(batch,it)}+batch.entities.map {DiscoveryResultRow.Entity(it)}
-    },private val shortlist:DiscoveryShortlist?=null,internal val mixedItems:List<DiscoveryResultRow> = items,internal val indexed:CatalogPage?=null) {
+    },private val shortlist:DiscoveryShortlist?=null,internal val mixedItems:List<DiscoveryResultRow> = items,internal val indexed:CatalogPage?=null,
+    internal val music:MusicResults?=null) {
     val rows=batches.flatMap {it.rows}
     val providers=batches.flatMap {it.providers}
     val entities=items.filterIsInstance<DiscoveryResultRow.Entity>().map {it.entity}
@@ -84,6 +85,10 @@ class DiscoveryResults internal constructor(internal val batches:List<SourceResu
         return DiscoveryResults(batches,identity,query,full,shortlist,mixed)
     }
 
+    /** A provider asked again replaces only its own failure. Rows already shown keep their places. */
+    internal fun withoutFailure(provider:SourceProvider)=DiscoveryResults(batches.filterNot {batch->
+        batch.rows.isEmpty()&&batch.providers.all {it.provider.wire==provider.wire&&it.status!="ok"}},identity,query,items,shortlist,mixedItems)
+
     internal companion object {
         fun unified(query:String)=DiscoveryResults(emptyList(),query=query,shortlist=DiscoveryShortlist(query))
     }
@@ -97,7 +102,9 @@ internal enum class SearchFamily(val indexed: DiscoveryResultType? = null) {
     Ranked(DiscoveryResultType.All), Songs(DiscoveryResultType.Song), Artists(DiscoveryResultType.Artist), Albums(DiscoveryResultType.Album)
 }
 class DiscoverySearchRequest internal constructor(internal val view:DiscoveryView,internal val draft:DiscoveryDraft,internal val family:SearchFamily,
-    internal val catalogOnly:DiscoveryResultType?=null,internal val catalogOffset:Int=0) {
+    internal val catalogOnly:DiscoveryResultType?=null,internal val catalogOffset:Int=0,
+    /** Asks for music newer than the index. It never replaces the list's own request. */
+    internal val live:Boolean=false,internal val provider:SourceProvider?=null) {
     internal val catalogRetry get()=catalogOnly.takeIf {catalogOffset==0}
     internal var dispatched=false
     internal val calls=DiscoveryCalls()
@@ -140,8 +147,15 @@ class SourceImportReceipt internal constructor(val choice:SourceChoice,val decis
     override fun toString()="SourceImportReceipt([redacted])"
 }
 enum class DiscoveryPhase { Idle, Loading, Ready, Failed }
+/** Where the one request for music newer than the index stands. */
+enum class NewerMusic { Idle, Looking, Nothing, Found, Failed }
 data class DiscoveryState(val draft:DiscoveryDraft=DiscoveryDraft(""),val phase:DiscoveryPhase=DiscoveryPhase.Idle,val results:DiscoveryResults?=null,val inspected:SourceChoice?=null,val error:SafeFailure.Reason?=null,val expired:Boolean=false,val invalidQuery:Boolean=false,val resultType:DiscoveryResultType=DiscoveryResultType.Song,val canBack:Boolean=false,val recent:List<String> = emptyList(),internal val pendingProviders:Boolean=false,val catalog:Map<DiscoveryResultType,DiscoveryCatalogStatus> = emptyMap(),internal val searchActive:Boolean=false,
-    internal val catalogFirst:Boolean=false, internal val uploadsOnly:Boolean=false) {
+    internal val catalogFirst:Boolean=false, internal val uploadsOnly:Boolean=false,
+    /** The server answers music search itself. Uploads and podcasts are then separate tabs, never rows in All. */
+    internal val musicFirst:Boolean=false, internal val newer:NewerMusic=NewerMusic.Idle, internal val newerAsked:Boolean=false) {
+    internal val music get()=results?.music.takeIf {musicFirst&&!uploadsOnly}
+    /** A loose match asks MusicBrainz once by itself. A strong one waits for the listener. */
+    internal val asksNewer get()=music?.let {it.match==MusicMatch.Weak&&it.liveAvailable}==true&&newer==NewerMusic.Idle
     internal val confirmedEmpty: Boolean get() {
         val page = results ?: return false
         if (phase != DiscoveryPhase.Ready || items.isNotEmpty()) return false

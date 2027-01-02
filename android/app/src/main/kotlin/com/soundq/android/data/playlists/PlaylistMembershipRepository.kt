@@ -12,6 +12,8 @@ internal sealed class MembershipSource(val scope: AccountScope, val track: Track
         // An entered receipt can outlive the Compose visit. Do not retain its screen through the receipt.
         var current: (() -> Boolean)? = current
     }
+    /** A Library track reached from Discover, where the Library list itself is not mounted. */
+    class Owned(scope: AccountScope, track: Track, val current: () -> Boolean) : MembershipSource(scope, track)
 }
 class MembershipPicker internal constructor(internal val route: LibraryPlaylistRoute, internal val source: MembershipSource) {
     internal var intent = 0L
@@ -52,6 +54,7 @@ class PlaylistMembershipRepository(private val api: SoundQApi, private val libra
     private fun ownsTrack(source: MembershipSource) = when (source) {
         is MembershipSource.Library -> library.owns(source.capture)
         is MembershipSource.Radio -> source.current?.invoke() == true
+        is MembershipSource.Owned -> source.current()
     }
     @Synchronized private fun owns(owner: MembershipPicker) = picker === owner && route === owner.route && api.session.current(owner.source.scope) &&
         (owner.source is MembershipSource.Library || ownsTrack(owner.source))
@@ -241,6 +244,8 @@ class PlaylistMembershipRepository(private val api: SoundQApi, private val libra
 class LibraryPlaylistActions(private val repository: PlaylistMembershipRepository, private val enqueue: (() -> Unit) -> Unit) {
     private val owner = repository.enter()
     fun open(track: LibraryTrackCapture): MembershipPickerActions? = owner?.let { repository.open(it, track) }?.let { MembershipPickerActions(repository, it, enqueue) }
+    internal fun openOwned(scope: AccountScope, track: Track, current: () -> Boolean): MembershipPickerActions? =
+        owner?.let { repository.open(it, MembershipSource.Owned(scope, track, current)) }?.let { MembershipPickerActions(repository, it, enqueue) }
     internal fun openRadio(scope: AccountScope, row: RadioRecommendation, current: () -> Boolean): MembershipPickerActions? =
         owner?.let { repository.open(it, MembershipSource.Radio(scope, row, current)) }
             ?.let { MembershipPickerActions(repository, it, enqueue) }

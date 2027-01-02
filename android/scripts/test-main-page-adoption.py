@@ -82,7 +82,7 @@ class Adoption(unittest.TestCase):
         titles = {
             'library': '"Library"',
             'home': 'when(collection) {HomeSection.Recent->"Recently played";HomeSection.Top->"Your top tracks";else->"Home"}',
-            'discover': 'if(showRadarCollection)"New releases" else if (state.uploadsOnly) "Other uploads" else "Discover"',
+            'discover': 'if(showRadarCollection)"New releases" else if (state.uploadsOnly && !state.musicFirst) "Other uploads" else DiscoverCopy.TITLE',
             'playlists': '"Playlists"',
         }
         for key, title in [('library', 'Library'), ('home', 'Home'), ('discover', 'Discover'), ('playlists', 'Playlists')]:

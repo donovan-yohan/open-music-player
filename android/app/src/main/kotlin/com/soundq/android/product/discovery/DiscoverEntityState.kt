@@ -152,6 +152,13 @@ internal sealed class EntityDestination(val label: String) {
     class Editions(val album: EntityAlbum) : EntityDestination("Editions") { val scroll = LazyListState() }
 }
 
+/** An artist page with a search inside it. Back leaves that search first. */
+internal interface ArtistDestination {
+    val artist: ArtistMbid
+    val searching: Boolean
+    fun endSearch()
+}
+
 /** Retention is local to this nested stack. The parent retains root Discover independently. */
 internal class EntityBrowseNavigation(initial: EntityDestination, private val origin: () -> Boolean) {
     private val stack = mutableListOf(initial)
@@ -189,8 +196,19 @@ internal class EntityBrowseNavigation(initial: EntityDestination, private val or
             renew()
         } else push(EntityArtist(credit.id, credit.name))
     }
+    /** Returns to this artist if the stack already passed through it, rather than stacking a second copy. */
+    fun openArtist(credit: DiscoverArtistCredit) {
+        if (visit?.current() != true) return
+        if (stack.any { (it as? ArtistDestination)?.artist == credit.id }) {
+            visit?.retire()
+            while ((stack.last() as? ArtistDestination)?.artist != credit.id) stack.removeAt(stack.lastIndex)
+            destination = stack.last()
+            renew()
+        } else push(MusicArtist(credit.id, credit.name, ""))
+    }
     fun back(onExit: () -> Unit) {
         visit?.retire()
+        (destination as? ArtistDestination)?.takeIf { it.searching }?.let { it.endSearch(); renew(); return }
         val artist = destination as? EntityArtist
         if (artist?.search != null) {
             artist.edit(TextFieldValue())

@@ -96,7 +96,7 @@ class DiscoveryTypedJourneyTest {
             val model=compose.runOnIdle {ViewModelProvider(compose.activity)[ProductViewModel::class.java]}
             val queue=model.playback.value.queue;val selected=model.playback.value.selectedOccurrence
             compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
-            compose.onNodeWithContentDescription("Music search query").performTextInput("seed")
+            compose.onNodeWithContentDescription("Search music").performTextInput("seed")
             try {
                 compose.waitUntil(10000){app.graph.discovery.state.value.let {it.results?.query=="seed"&&!it.searchActive}}
             } catch(original:Throwable) {
@@ -116,7 +116,7 @@ class DiscoveryTypedJourneyTest {
             fun checkOptions(label:String) {
                 val accepted=app.graph.discovery.state.value.results
                 val count=reads.get()
-                compose.onNodeWithContentDescription("Discover options").assertIsDisplayed().performClick()
+                compose.onNodeWithContentDescription("More for Discover").assertIsDisplayed().performClick()
                 compose.onNodeWithText("Server tools").assertIsDisplayed()
                 compose.onNodeWithText("Settings").assertIsDisplayed()
                 captureListeningStage(label)
@@ -158,7 +158,7 @@ class DiscoveryTypedJourneyTest {
             tab("Albums").assertIsDisplayed().assertIsSelected()
             assertSame(acceptedAlbumSearch,app.graph.discovery.state.value.results)
             tab("Songs").performClick()
-            compose.onNode(hasContentDescription("Source: YouTube") and !hasClickAction(),useUnmergedTree=true).assertExists()
+            compose.onNode(hasContentDescription("YouTube") and !hasClickAction(),useUnmergedTree=true).assertExists()
             compose.onNode(hasText("2:03") and !hasClickAction(),useUnmergedTree=true).assertExists()
             compose.onNodeWithText("Typed source").performScrollTo().performClick()
             compose.waitUntil(5000){previews.get()==1&&compose.onAllNodesWithContentDescription("Play preview for Typed source").fetchSemanticsNodes().isNotEmpty()}
@@ -170,7 +170,7 @@ class DiscoveryTypedJourneyTest {
             assertEquals(selected,model.playback.value.selectedOccurrence);assertFalse(model.playback.value.isPlaying)
             assertEquals(4,reads.get())
             val acceptedSong=app.graph.discovery.state.value.results
-            val editor=compose.onNodeWithContentDescription("Music search query")
+            val editor=compose.onNodeWithContentDescription("Search music")
             fun imeVisible()=compose.runOnUiThread {
                 ViewCompat.getRootWindowInsets(compose.activity.window.decorView)?.isVisible(WindowInsetsCompat.Type.ime())==true
             }

@@ -143,7 +143,7 @@ class FirstEightLaterPageJourneyTest {
         try {
             val model=signIn();val before=model.playback.value
             compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
-            compose.onNodeWithContentDescription("Music search query").performTextInput("Captured source")
+            compose.onNodeWithContentDescription("Search music").performTextInput("Captured source")
 
             compose.waitUntil(10000){compose.onAllNodesWithText("Captured source 21").fetchSemanticsNodes().isNotEmpty()}
             // Add opens the captured exact-source confirmation, including its optional playlist destination.

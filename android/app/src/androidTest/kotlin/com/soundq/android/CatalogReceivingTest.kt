@@ -213,7 +213,7 @@ class CatalogReceivingTest {
             see("Nurture")
             capture("releases")
             phase("new releases")
-            val query = compose.onNodeWithContentDescription("Music search query")
+            val query = compose.onNodeWithContentDescription("Search music")
             val start = android.os.SystemClock.elapsedRealtime()
             query.performTextReplacement("porter")
             see("Something Comforting")

@@ -37,7 +37,7 @@ class OrdinaryReleaseRadarJourneyTest {
         list.performScrollToNode(hasContentDescription("View all New releases"))
         compose.onNodeWithContentDescription("View all New releases").performClick()
         list.performScrollToNode(hasText("Radar fixture 20"))
-        compose.onNodeWithContentDescription("Add to Library: Radar fixture 20").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Add to Library: Radar fixture 20, Synthetic listened artist").assertIsDisplayed()
         val sourceRead="GET /api/v1/catalog/recordings/${page.songs.last().recording.value}/source"
         val sourceReads=ProductTransportFixture.requests.count {it==sourceRead}
         compose.onNodeWithText("Radar fixture 20").performClick()
@@ -123,7 +123,7 @@ class OrdinaryReleaseRadarJourneyTest {
         }}
         try {
             val model=open(app);val queue=model.playback.value.queue
-            compose.onNodeWithContentDescription("Add to Library: Radar fixture 01").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("Add to Library: Radar fixture 01, Synthetic listened artist").performScrollTo().performClick()
             compose.waitUntil(10000){app.graph.imports.state.value.acknowledgement?.id?.value==job}
             compose.onNodeWithText("Song evidence").assertDoesNotExist()
             compose.onNodeWithContentDescription("Imports").performClick()

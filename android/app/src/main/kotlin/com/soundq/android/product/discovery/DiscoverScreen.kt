@@ -42,8 +42,13 @@ private fun withImport(fact:String,importing:SoundQRowImport)=importing.label?.l
 private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else formatSongTime(ms)
 // The indexed path issues one local rank read, not the legacy provider batch.
 internal const val CATALOG_TYPING_PAUSE_MS = 50L
+internal const val NEWER_TYPING_PAUSE_MS = 1_000L
 
-@Composable internal fun DiscoverScreen(model:ProductViewModel,view:DiscoveryView?,intake:com.soundq.android.data.imports.ImportView?,onImports:()->Unit,onAccount:()->Unit,onAcquisition:()->Unit,onTaste:()->Unit,radarArtworkRoot:RadarArtworkRoute,radarVisible:()->Boolean) {
+/** [older] is what an older server opens instead, when it turns out to have no music pages. */
+private class MusicPageEntry(val current:()->Boolean,val older:()->Unit,val open:()->EntityDestination)
+
+@Composable internal fun DiscoverScreen(model:ProductViewModel,view:DiscoveryView?,intake:com.soundq.android.data.imports.ImportView?,onImports:()->Unit,onAccount:()->Unit,onAcquisition:()->Unit,onTaste:()->Unit,radarArtworkRoot:RadarArtworkRoute,radarVisible:()->Boolean,
+    addToPlaylist:(com.soundq.android.data.Track,()->Boolean)->Unit={_,_->}) {
     val repository=model.graph.discovery
     DisposableEffect(view,intake){onDispose {view?.let(repository::close);intake?.let(model.graph.imports::close)}}
     val state by repository.state.collectAsStateWithLifecycle()
@@ -76,6 +81,8 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
     val scrolls=remember(view) {mutableMapOf<Pair<Any?,DiscoveryResultType>,LazyListState>()}
     val pageIdentity=state.results?.identity
     val searchScroll=remember(view,pageIdentity,state.resultType) {scrolls.getOrPut(pageIdentity to state.resultType){LazyListState()}}
+    // Artist and release pages over the same accepted search.
+    var musicPage by remember(view) {mutableStateOf<MusicPageEntry?>(null)}
     val radarScroll=remember(view,radar.page) {LazyListState()}
     val fullRadarScroll=remember(view,radar.page) {radarFullListState()}
     val podcastScroll = remember(view, state.draft) { LazyListState() }
@@ -84,7 +91,12 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
     // The observer retires synchronously through STOP/RESUME even without recomposition.
     val radarLifecycle=LocalLifecycleOwner.current
     val radarShown=radarVisible()
-    val rows=rememberDiscoveryRowActions(model,view,radarArtworkRoot,radarShown&&catalogDetails==null)
+    val rows=rememberDiscoveryRowActions(model,view,radarArtworkRoot,radarShown&&catalogDetails==null&&musicPage==null)
+    rows.notesOnRows=state.musicFirst
+    val songs=if(view!=null)rememberMusicSongActions(model,view.scope,view,radarArtworkRoot,radarShown&&catalogDetails==null&&musicPage==null&&selection==null) else null
+    songs?.olderState={target->(target.key as? RadarSong)?.let {rows.importing(it,rowImport(importRows[recordingImportRow(it.recording)],importJobs))} ?: SoundQRowImport.Idle}
+    /** Everything a tap may have left pending belongs to the page being left. */
+    fun renewRows() {rows.renew();songs?.clear()}
     val rowSurface=rows.surface
     var radarActive by remember(view,radarLifecycle) {mutableStateOf(false)}
     var radarSurfaceVisit by remember(view,radarLifecycle) {mutableStateOf<RadarArtworkRoute?>(null)}
@@ -94,7 +106,7 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
     }
     fun changeRadarCollection(full:Boolean) {
         if(radarCollection==full)return
-        rows.renew()
+        renewRows()
         renewRadarArtwork()
         radarCollection=full
     }
@@ -130,7 +142,7 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
     }
     fun search() {
         val route=view ?: return
-        rows.renew()
+        renewRows()
         // Capture and claim before IME/focus can deliver a composition-ending callback.
         val submitted=editor.text
         if(repository.state.value.draft.text!=submitted)repository.edit(route,submitted)
@@ -147,7 +159,7 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
             val draft=state.draft
             if(draft.text.isNotBlank()&&state.phase==DiscoveryPhase.Idle) {
                 delay(when {
-                    !state.catalogFirst -> PROVIDER_TYPING_PAUSE_MS
+                    !state.catalogFirst || state.musicFirst -> PROVIDER_TYPING_PAUSE_MS
                     draft.text.length == 1 -> 150L
                     else -> CATALOG_TYPING_PAUSE_MS
                 })
@@ -156,6 +168,14 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
             }
         }
     }
+    // A loose match asks MusicBrainz once, after the listener has clearly stopped typing.
+    LaunchedEffect(view,state.draft,state.resultType,state.asksNewer) {
+        if(view==null||!state.asksNewer||podcastsOnly)return@LaunchedEffect
+        delay(NEWER_TYPING_PAUSE_MS-state.draft.editedAt.elapsedNow().inWholeMilliseconds)
+        repository.state.value.takeIf {it.draft===state.draft&&it.asksNewer}?.let {model.catalogSearch(repository.newerMusic(view,it,asked=false))}
+    }
+    val arrived=state.music?.let {it.newerFrom?.let {from->it.results.size-from}} ?: 0
+    LaunchedEffect(songs,pageIdentity,state.newer) {if(state.newer==NewerMusic.Found&&arrived>0)songs?.announce?.invoke(DiscoverCopy.arrived(arrived))}
     val editingSearch = queryFocused && keyboardVisible && !showRadarCollection
     val personal = if (view != null && radarShown && radarActive &&
         !showRadarCollection && !podcastsOnly && catalogDetails == null && entityDetails == null) {
@@ -163,6 +183,13 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
             radarVisible() && !radarCollection && !podcastsOnly && entityDetails == null && catalogDetails == null
         }
     } else null
+    val page = musicPage
+    if (view != null && page != null) {
+        LaunchedEffect(page, state.draft, radar.releases) { if (!page.current() && musicPage === page) musicPage = null }
+        MusicPages(model, view.scope, page, page.open, radarArtworkRoot, onImports, addToPlaylist, { if (musicPage === page) musicPage = null },
+            older = { if (musicPage === page) { musicPage = null; repository.missingMusic(view); page.older() } }) { musicPage === page && page.current() && radarVisible() }
+        return
+    }
     val picked = selection
     if (view != null && picked != null) {
         fun dismiss() { if (selection === picked) selection = null }
@@ -214,17 +241,23 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
         val current = { check() && rowSurface?.current() == true && selection == null && radarVisible() }
         val open = {
             if (current()) {
-                indexRows.clear(); rows.renew(); focus.clearFocus()
-                selection = CatalogSelection(entry, page.offersEnabled, check)
+                indexRows.clear(); renewRows(); focus.clearFocus()
+                val older = { selection = CatalogSelection(entry, page.offersEnabled, check) }
+                // New releases lead straight to the release. Search results here come from a server without its page.
+                if (state.draft.text.isBlank() && entry.kind != DiscoveryResultType.Song && repository.musicAvailable)
+                    musicPage = MusicPageEntry(check, older) { requireNotNull(entry.destination()) }
+                else older()
             }
         }
-        CatalogRow(entry, indexRows, current, open, open.takeIf { entry.kind == DiscoveryResultType.Song })
+        if (songs != null && state.draft.text.isBlank() && entry.kind == DiscoveryResultType.Album)
+            ReleaseRow(entry.title, entry.artist, entry.releaseType, entry.releaseDate, entry.covers(), MusicRowHost(model.graph.mediaClient, songs, songs.surface, onImports, current)) { open() }
+        else CatalogRow(entry, indexRows, current, open, open.takeIf { entry.kind == DiscoveryResultType.Song })
     }
-    val podcastQuery = !state.uploadsOnly && state.draft.source == null && !showRadarCollection
+    val podcastQuery = (state.musicFirst || !state.uploadsOnly) && state.draft.source == null && !showRadarCollection
     val recordingOwner by model.graph.api.recordingsAvailable.collectAsStateWithLifecycle()
     val draft = state.draft
     val query = draft.text.trim()
-    val canFind = podcastQuery && !podcastsOnly && query.isNotEmpty() && query.codePointCount(0, query.length) <= 160 &&
+    val canFind = !state.musicFirst && podcastQuery && !podcastsOnly && query.isNotEmpty() && query.codePointCount(0, query.length) <= 160 &&
         state.results?.indexed == null && recordingOwner?.let(model.graph.session::discoveryCurrent) == true
     var finding by remember(view, draft, canFind) { mutableStateOf(false) }
     if (view != null && finding) {
@@ -241,20 +274,33 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
         remember(view, state.draft) { PodcastResults(view, state.draft) }
     } else null
     val visit = if (podcasts != null && radarShown && selection == null && entityDetails == null &&
-        (podcastsOnly || state.resultType == DiscoveryResultType.All || state.draft.text.isBlank())) {
+        (podcastsOnly || !state.musicFirst && state.resultType == DiscoveryResultType.All || state.draft.text.isBlank())) {
         rememberPodcastRead(model, podcasts, radarArtworkRoot, {
             radarVisible() && selection == null && entityDetails == null && !radarCollection
         }) { podcastEnabled = it }
     } else null
     fun filterPodcasts(only: Boolean) {
         if (podcastsOnly == only) return
-        indexRows?.clear(); rows.renew(); focus.clearFocus()
+        indexRows?.clear(); renewRows(); focus.clearFocus()
         podcastsOnly = only
     }
     LaunchedEffect(podcastQuery, podcastEnabled) {
         if (!podcastQuery || !podcastEnabled) filterPodcasts(false)
     }
-    fun back() {indexRows?.clear();rows.renew();view?.let(repository::back)}
+    fun openUploads() {
+        val route = view ?: return
+        filterPodcasts(false)
+        indexRows?.clear(); renewRows(); focus.clearFocus()
+        model.catalogSearch(repository.openUploads(route))
+    }
+    val musicHost = if (view != null && songs != null) {
+        val surface = songs.surface
+        remember(view, songs, surface) { MusicRowHost(model.graph.mediaClient, songs, surface, onImports) { surface?.current() == true && repository.current(view) } }
+    } else null
+    val musicQuery = state.musicFirst && state.draft.text.isNotBlank() && !podcastsOnly && !showRadarCollection
+    val moreMusic = { if (view != null) model.catalogSearch(repository.moreMusic(view, repository.state.value)) }
+    LoadOnApproach(searchScroll, state.music, musicQuery && state.music?.next != null && !state.searchActive && state.error == null, moreMusic)
+    fun back() {indexRows?.clear();renewRows();view?.let(repository::back)}
     BackHandler(state.canBack&&entityDetails==null) {back()}
     BackHandler(showRadarCollection) {changeRadarCollection(false)}
     BackHandler(podcastsOnly) {filterPodcasts(false)}
@@ -262,16 +308,16 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
     Column(Modifier.fillMaxSize()) {
         // The editor replaces the page title while typing. Leave playback, filters
         // and navigation mounted; dismissing the IME returns the page actions.
-        if (!editingSearch) MainPageHeader(if(showRadarCollection)"New releases" else if (state.uploadsOnly) "Other uploads" else "Discover",navigation=if(showRadarCollection) ({
+        if (!editingSearch) MainPageHeader(if(showRadarCollection)"New releases" else if (state.uploadsOnly && !state.musicFirst) "Other uploads" else DiscoverCopy.TITLE,navigation=if(showRadarCollection) ({
             SoundQIconButton(SoundQIcon.Back,"Back to Discover",{changeRadarCollection(false)},Modifier.heightIn(min=56.dp),outlined=false)
         }) else if (podcastsOnly) ({
             SoundQIconButton(SoundQIcon.Back,"Back to Discover",{filterPodcasts(false)},Modifier.heightIn(min=56.dp),outlined=false)
         }) else if(state.canBack) ({
             SoundQIconButton(SoundQIcon.Back,"Back to previous search",{back()},Modifier.heightIn(min=56.dp),outlined=false)
         }) else null) {
-            SoundQIconButton(SoundQIcon.Download,"Imports",onImports,Modifier.heightIn(min=56.dp),outlined=false)
+            SoundQIconButton(SoundQIcon.Download,DiscoverCopy.IMPORTS,onImports,Modifier.heightIn(min=56.dp),outlined=false)
             Box {
-                SoundQIconButton(SoundQIcon.More,"Discover options",{options=true},Modifier.heightIn(min=56.dp),outlined=false)
+                SoundQIconButton(SoundQIcon.More,DiscoverCopy.MORE_DISCOVER,{options=true},Modifier.heightIn(min=56.dp),outlined=false)
                 DropdownMenu(options,{options=false}) {
                     DropdownMenuItem(text={Text("Server tools",style=SoundQ.typography.body)},leadingIcon={SoundQIcon(SoundQIcon.List,null)},onClick={options=false;onAcquisition()})
                     DropdownMenuItem(text={Text("Settings",style=SoundQ.typography.body)},leadingIcon={SoundQIcon(SoundQIcon.Settings,null)},onClick={options=false;onAccount()})
@@ -279,24 +325,29 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
             }
         }
         val starting=rememberSearchStarting(view,state)
+        val mixedPodcasts=podcastEnabled&&!repository.musicAvailable
         if(!showRadarCollection) {
-        SoundQSearchStrip(editor,{next->val changed=next.text!=editor.text;editor=next;if(changed){indexRows?.clear();rows.renew();view?.let {repository.edit(it,next.text)}}},
-            when { podcastsOnly -> "Search podcasts"; podcastEnabled -> "Search music and podcasts"; else -> "Search music" },
-            when { podcastsOnly -> "Podcast search query"; podcastEnabled -> "Music and podcast search query"; else -> "Music search query" },
-            "Search music","Clear search",onSubmit=null,
-            onClear={indexRows?.clear();rows.renew();editor=TextFieldValue("");view?.let {repository.edit(it,"")};queryFocus.requestFocus()},
+        SoundQSearchStrip(editor,{next->val changed=next.text!=editor.text;editor=next;if(changed){indexRows?.clear();renewRows();view?.let {repository.edit(it,next.text)}}},
+            when { podcastsOnly -> "Search podcasts"; mixedPodcasts -> "Search music and podcasts"; else -> DiscoverCopy.SEARCH_FIELD },
+            when { podcastsOnly -> "Podcast search query"; mixedPodcasts -> "Music and podcast search query"; else -> DiscoverCopy.SEARCH_FIELD },
+            DiscoverCopy.SEARCH_FIELD,DiscoverCopy.CLEAR_SEARCH,onSubmit=null,
+            onClear={indexRows?.clear();renewRows();editor=TextFieldValue("");view?.let {repository.edit(it,"")};queryFocus.requestFocus()},
             editorModifier=Modifier.focusRequester(queryFocus).onFocusChanged {queryFocused=it.hasFocus},
             clearEnabled=view!=null&&editor.text.isNotEmpty(), compact=editingSearch)
-        if (podcastQuery && (podcastEnabled || starting || state.phase != DiscoveryPhase.Idle)) {
-            val music = if (state.draft.text.isBlank()) listOf("All") else DiscoveryResultType.entries.map {it.tabLabel}
-            val labels = if (podcastEnabled) music + "Podcasts" else music
-            val selected = if (podcastsOnly && podcastEnabled) music.size else if (music.size == 1) 0 else state.resultType.ordinal
+        val uploadsTab = state.musicFirst && state.draft.text.isNotBlank()
+        if ((podcastQuery || uploadsTab && !showRadarCollection) && (podcastEnabled || starting || uploadsTab || state.phase != DiscoveryPhase.Idle)) {
+            val music = if (state.draft.text.isBlank()) listOf("All") else DiscoveryResultType.entries.map {it.tabLabel} +
+                if (uploadsTab) listOf(DiscoverCopy.UPLOADS) else emptyList()
+            val labels = if (podcastEnabled && podcastQuery) music + DiscoverCopy.PODCASTS else music
+            val selected = if (podcastsOnly && podcastEnabled) music.size else if (music.size == 1) 0
+                else if (uploadsTab && state.uploadsOnly) DiscoveryResultType.entries.size else state.resultType.ordinal
             SoundQTabs(labels, selected, Modifier.fillMaxWidth(), SoundQTabsTreatment.MainPageCells) { index ->
                 filterPodcasts(index == music.size)
-                if (index < music.size && music.size > 1 && view != null) {
+                if (uploadsTab && index == DiscoveryResultType.entries.size) openUploads()
+                else if (index < music.size && music.size > 1 && view != null) {
                     val type = DiscoveryResultType.entries[index]
-                    if (repository.state.value.resultType != type) {
-                        indexRows?.clear(); rows.renew(); model.selectDiscoveryType(view, type); focus.clearFocus()
+                    if (repository.state.value.let { it.resultType != type || it.musicFirst && it.uploadsOnly }) {
+                        indexRows?.clear(); renewRows(); model.selectDiscoveryType(view, type); focus.clearFocus()
                     }
                 }
             }
@@ -316,11 +367,34 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
         }
         LazyColumn(Modifier.fillMaxWidth().weight(1f).testTag("discover-list"),state=scroll) {
         if (podcastsOnly && podcastRows != null) { episodes(); return@LazyColumn }
+        if (musicQuery && musicHost != null && view != null) {
+            if (shown.uploadsOnly) uploadSearch(shown, starting, { provider ->
+                if (provider == null) search() else { focus.clearFocus(); model.catalogSearch(repository.retryUploads(view, shown, provider)) }
+            }) { UploadResult(model, view, intake, rows, it, onImports) }
+            else musicSearch(shown, starting, MusicSearchActions({ row ->
+                val check = repository.indexedGuard(view, row)
+                if (check() && radarVisible()) {
+                    renewRows(); focus.clearFocus()
+                    musicPage = MusicPageEntry(check, {}) { requireNotNull(row.destination()) }
+                }
+            }, ::openUploads, if (podcastEnabled) ({ filterPodcasts(true) }) else null, { search() }, moreMusic,
+                { model.catalogSearch(repository.newerMusic(view, repository.state.value, asked = true)) }), { row ->
+                val check = remember(view, row, rowSurface) { repository.indexedGuard(view, row) }
+                if (row.copy != null && indexRows != null) {
+                    // A published catalog streams its own full songs, and keeps its own Sources and Keep.
+                    val current = { check() && rowSurface?.current() == true && selection == null && radarVisible() }
+                    CatalogRow(row, indexRows, current, null, { if (current()) { indexRows.clear(); renewRows(); focus.clearFocus(); selection = CatalogSelection(row, false, check) } },
+                        artwork = { musicHost.Cover(row.covers()) })
+                } else MusicSongRow(remember(row) { row.song() }, musicHost, remember(row, check) { SongPlace(check) { searchScroll.shows(row.key) } })
+            }, musicHost)
+            indexRows?.error?.let { message -> item { CatalogNotice(message) } }
+            return@LazyColumn
+        }
         if (canFind && view != null) item(key = "find-recordings") {
             SoundQListActionRow("Find recordings", {
                 if (repository.current(view) && repository.state.value.draft === draft && radarVisible() &&
                     radarArtworkRoot.current() && selection == null && entityDetails == null) {
-                    indexRows?.clear(); rows.renew(); focus.clearFocus(); finding = true
+                    indexRows?.clear(); renewRows(); focus.clearFocus(); finding = true
                 }
             })
         }
@@ -336,21 +410,12 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
             Text(if (family == null) "Showing earlier results" else "Showing earlier $family results",
                 style = SoundQ.typography.caption, color = SoundQ.colors.muted)
         }
-        val indexed = if (shown.draft.text.isBlank()) radar.releases else shown.results?.indexed
-        indexed?.asOf?.let { stamp ->
-            if (stamp <= java.time.Instant.now().minus(48, java.time.temporal.ChronoUnit.HOURS)) {
-                discoverHeader(compact=editingSearch) {
-                    Text("Catalog as of ${stamp.toString().substringBefore('T')} UTC",
-                        style = SoundQ.typography.caption, color = SoundQ.colors.muted)
-                }
-            }
-        }
         if(!showRadarCollection&&queryFocused&&editor.text.isBlank()&&shown.recent.isNotEmpty()) {
             item {SoundQSectionHeading("Recent searches",trailing={
                 SoundQIconButton(SoundQIcon.Close,"Clear search history",{view?.let(repository::clearRecent)},outlined=false,container=SoundQ.colors.surface)
             })}
             items(shown.recent,key={"recent:$it"}) {query->SoundQTextRow(query,{
-                view?.let {route->repository.recent(route,query)?.let {draft->rows.renew();editor=TextFieldValue(draft.text);model.searchSources(route,draft);focus.clearFocus()}}
+                view?.let {route->repository.recent(route,query)?.let {draft->renewRows();editor=TextFieldValue(draft.text);model.searchSources(route,draft);focus.clearFocus()}}
             })}
         }
 
@@ -358,7 +423,7 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
             if (personal != null && indexRows != null && view != null) {
                 personalShelves(personal, indexRows, active = { selection == null && radarVisible() }, settings = onTaste,
                     sources = { song, valid ->
-                        indexRows.clear(); rows.renew(); focus.clearFocus()
+                        indexRows.clear(); renewRows(); focus.clearFocus()
                         selection = CatalogSelection(song, false, valid)
                     }, find = { song ->
                         indexRows.clear()
@@ -399,18 +464,17 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
                 } else if(page.coverage.providerStatus in setOf("unavailable","timeout"))discoverHeader {SoundQFeedback("Could not update new releases",FeedbackKind.Error)}
                 if(page.songs.isEmpty()&&radar.phase==RadarPhase.Ready)discoverHeader {SoundQFeedback(radarEmptyMessage(page.coverage),FeedbackKind.Empty)}
                 items(page.songs.take(if(showRadarCollection)20 else 5),key={"radar:${it.recording.value}"}) {song->
-                    val current={view!=null&&rowSurface?.current()==true&&radarSurfaceOwner?.current()==true&&repository.radarCurrent(view,page,song,draft)}
                     val enabled=view!=null&&rowSurface!=null&&!radar.stale&&radar.phase==RadarPhase.Ready
-                    val importing=rows.importing(song,rowImport(importRows[recordingImportRow(song.recording)],importJobs))
-                    SoundQMediaRow(song.title,song.artist,false,onActivate={
-                        if(view!=null)rows.preview(view,song,song.title,song.artist,song.artwork?.entryUrl,{rowSurface?.current()==true&&radarSurfaceOwner?.current()==true&&
-                            repository.radarCurrent(view,page,song,draft,preview=true)}) {valid->model.graph.api.recordingPreviewSource(view.scope,song.recording,valid)}
-                    },onMore=null,
-                        artwork={if(view!=null&&radarSurfaceOwner!=null)RadarArtwork(model.graph.mediaClient,repository,view,page,song,draft,radarSurfaceOwner,fullList=fullRadarScroll.takeIf {showRadarCollection})},
-                        supporting=withImport("First released · ${song.firstRelease.raw}",importing),enabled=enabled,
-                        preview=SoundQMediaPreviewActions(rows.pending(song),enabled&&intake!=null&&!imports.pending&&!rows.adding,importing,onImports) {
-                            if(view!=null&&intake!=null)rows.addRecording(view,intake,song,current)
-                        })
+                    val target=remember(song) {song.song()}
+                    val place=SongPlace({rowSurface?.current()==true&&radarSurfaceOwner?.current()==true&&view!=null&&
+                        repository.radarCurrent(view,page,song,draft,preview=true)}) {scroll.shows("radar:${song.recording.value}")}
+                    if(songs!=null&&musicHost!=null) {
+                        val row=songs.row(target)
+                        SoundQMediaRow(song.title,song.artist,row.playing,onActivate={songs.tap(target,place)},onMore={songs.openMenu(target,place)},
+                            artwork={if(view!=null&&radarSurfaceOwner!=null)RadarArtwork(model.graph.mediaClient,repository,view,page,song,draft,radarSurfaceOwner,fullList=fullRadarScroll.takeIf {showRadarCollection})},
+                            supporting=joined("First released · ${song.firstRelease.raw}",row.note),enabled=enabled,supportingMaxLines=if(row.note==null)1 else 2,
+                            activateLabel=DiscoverCopy.PLAY_SONG,preview=row.actions(target,musicHost,place,enabled&&!imports.pending&&!rows.adding))
+                    }
                 }
                 if(!showRadarCollection&&page.songs.isNotEmpty())item {
                     SoundQListActionRow("View all",{changeRadarCollection(true);focus.clearFocus()},enabled=view!=null&&!radar.stale&&radar.phase==RadarPhase.Ready,description="View all New releases")
@@ -453,7 +517,7 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
                     SoundQMediaRow(entity.title,entity.subtitle.ifBlank {entity.artist},false,onActivate={
                         if(entity.legacyDetails&&entity.title!=shown.draft.text.trim())refine()
                         else view?.let {route->repository.details(route,entity)?.let {details->
-                            rows.renew();focus.clearFocus();catalogDetails=details
+                            renewRows();focus.clearFocus();catalogDetails=details
                         }}
                     },onMore={entityDetails=entity},supporting=entity.type.label,enabled=view!=null&&(entity.legacyDetails||entity.catalogTarget!=null))
                 }
@@ -498,7 +562,7 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
             shown.draft.text.trim().toByteArray().size <= 512) item {
             SoundQListActionRow("Other uploads", {
                 if (rowSurface?.current() == true && selection == null) {
-                    indexRows?.clear(); rows.renew(); focus.clearFocus(); model.catalogSearch(repository.otherUploads(view, shown))
+                    indexRows?.clear(); renewRows(); focus.clearFocus(); model.catalogSearch(repository.otherUploads(view, shown))
                 }
             })
         }
@@ -529,12 +593,29 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
         }
     }
 
+    if (songs != null && musicHost != null) {
+        songs.olderAdd = { target, place -> (target.key as? RadarSong)?.let { song -> if (view != null && intake != null) rows.addRecording(view, intake, song, place.current) } }
+        // New releases also come from older servers, which keep their own artist and album pages.
+        fun openPage(older: DiscoveryEntity, page: () -> EntityDestination) {
+            val route = view ?: return
+            val open = { older.catalogTarget?.let { catalogDetails = DiscoveryDetails(route.scope, older, it) { repository.current(route) } }; Unit }
+            renewRows(); focus.clearFocus()
+            if (repository.musicAvailable) musicPage = MusicPageEntry({ repository.current(route) }, open, page) else open()
+        }
+        MusicSongSheets(model, musicHost, { group, song ->
+            openPage(DiscoveryEntity(DiscoveryResultType.Album, group.value, song.album.ifBlank { song.title }, "", song.artist)) {
+                MusicRelease(group, song.album, song.artist, "", null, song.covers, emptyList())
+            }
+        }, { artist ->
+            openPage(DiscoveryEntity(DiscoveryResultType.Artist, artist.id.value, artist.name, "")) { MusicArtist(artist.id, artist.name, "") }
+        }, addToPlaylist)
+    }
     entityDetails?.let {entity->SoundQSheet("${entity.type.label} details",{entityDetails=null}) {
         Text(entity.title,style=SoundQ.typography.title)
         if(entity.subtitle.isNotBlank())Text(entity.subtitle)
         if(entity.id.isNotBlank())Text("${if(entity.type==DiscoveryResultType.Album)"Release-group" else "Artist"} MusicBrainz ID: ${entity.id}",style=SoundQ.typography.mono)
         if(entity.legacyDetails&&entity.catalogTarget!=null)SoundQButton("Details",{view?.let {route->repository.details(route,entity)?.let {
-            rows.renew();focus.clearFocus();catalogDetails=it;entityDetails=null
+            renewRows();focus.clearFocus();catalogDetails=it;entityDetails=null
         }}},variant=SoundQButtonVariant.Secondary)
         if(entity.title!=state.draft.text.trim())SoundQButton("Refine search",{view?.let {route->repository.refine(route,entity)?.let {draft->entityDetails=null;model.searchSources(route,draft)}}},variant=SoundQButtonVariant.Secondary)
     }}

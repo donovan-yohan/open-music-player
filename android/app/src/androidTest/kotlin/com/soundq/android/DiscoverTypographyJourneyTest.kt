@@ -52,7 +52,7 @@ class DiscoverTypographyJourneyTest {
             compose.waitUntil(10000){app.graph.discovery.radar.value.page!=null}
             compose.waitUntil(10000){compose.onAllNodesWithText("Radar fixture 01").fetchSemanticsNodes().isNotEmpty()}
             captureListeningStage("discover-$name-releases")
-            val editor=compose.onNodeWithContentDescription("Music search query")
+            val editor=compose.onNodeWithContentDescription("Search music")
             queries.forEach {query->
                 editor.performTextReplacement(query);editor.performImeAction()
                 // Newest first. An earlier test may have left the same query further down.
@@ -62,7 +62,7 @@ class DiscoverTypographyJourneyTest {
             compose.waitUntil(10000){compose.onAllNodesWithText("Recent searches").fetchSemanticsNodes().isNotEmpty()}
             // The field, tabs and list settle over separate frames; judge only the settled screen.
             compose.waitUntil(10000){compose.onAllNodesWithText("Albums").fetchSemanticsNodes().isEmpty()&&
-                compose.onAllNodesWithTag("search-placeholder:Music search query",useUnmergedTree=true).fetchSemanticsNodes().isNotEmpty()}
+                compose.onAllNodesWithTag("search-placeholder:Search music",useUnmergedTree=true).fetchSemanticsNodes().isNotEmpty()}
             compose.waitForIdle();android.os.SystemClock.sleep(300)
             captureListeningStage("discover-$name-recent")
 

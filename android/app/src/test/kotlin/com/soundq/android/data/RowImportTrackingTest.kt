@@ -45,6 +45,23 @@ class RowImportTrackingTest {
         for(n in 1..4)assertEquals(RowImport.Complete,state(n))
     }
 
+    @Test fun aReplacedJobLeavesTheBatchAndIsNeverReadAgain()=rig {
+        add(1,2);read(1 to "downloading",2 to "downloading")
+        progress.unfollow(ImportJobId(id(1)))
+        assertEquals(1,progress.state.value!!.active);assertFalse(id(1) in progress.jobs.value)
+        now+=poll;read(2 to "complete")
+        assertEquals("its failure is nobody's",0,progress.state.value!!.failed);assertEquals(1,progress.state.value!!.complete)
+        foreground();read()
+    }
+    @Test fun replacingTheOnlyJobLeavesNoStrip()=rig {
+        add(1);read(1 to "downloading");progress.unfollow(ImportJobId(id(1)))
+        assertNull(progress.state.value);assertNull(progress.nextDelay(lease))
+        // Accepted but not read yet.
+        progress.follow(ImportJobId(id(2)));progress.unfollow(ImportJobId(id(2)));progress.receipts(lease)
+        assertNull(progress.state.value)
+        add(3);read(3 to "downloading");assertEquals(1,progress.state.value!!.active)
+    }
+
     @Test fun songAddedLongAfterAFailureIsStillRead()=rig {
         add(1);read(1 to "failed");assertEquals(RowImport.Failed,state(1))
         now+=ImportProgressObservation.EXPIRY_MS+60_000

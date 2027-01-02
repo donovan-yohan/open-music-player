@@ -23,12 +23,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class RadarArtworkPool(
     private val decode:(ByteArray)->Bitmap?={decodeArtwork(it,192)},
     private val reader:(OkHttpClient)->CaaArtworkRead={CaaArtworkRead(it)},
+    private val maxEntries:Int=MAX_CACHE_ENTRIES,private val maxBytes:Int=MAX_CACHE_BYTES,private val side:Int=192,
 ) {
-    companion object {const val MAX_LEASES=64;const val MAX_JOBS=32;const val MAX_CACHE_ENTRIES=16;const val MAX_CACHE_BYTES=2*1024*1024}
+    companion object {const val MAX_ABSENT=512;const val MAX_LEASES=64;const val MAX_JOBS=32;const val MAX_CACHE_ENTRIES=16;const val MAX_CACHE_BYTES=2*1024*1024}
     internal data class Key(val client:OkHttpClient,val ref:CaaArtworkRef)
     private data class Cached(val pixels:Bitmap?,val until:Long)
     private val cache=java.util.LinkedHashMap<Key,Cached>(16,0.75f,true)
     private var cacheBytes=0L
+    // A cover the archive does not have is not asked for again in this app session.
+    private val absent=linkedSetOf<CaaArtworkRef>()
     private val leases=mutableSetOf<Lease>()
     private val flights=mutableMapOf<Key,Work>()
     private val jobs=mutableSetOf<Work>()
@@ -42,7 +45,7 @@ internal class RadarArtworkPool(
         cache[key]=Cached(image,if(image==null)System.nanoTime()+10_000_000_000L else Long.MAX_VALUE)
         cacheBytes+=image?.allocationByteCount ?: 0
         val entries=cache.entries.iterator()
-        while(cache.size>MAX_CACHE_ENTRIES||cacheBytes>MAX_CACHE_BYTES) {
+        while(cache.size>maxEntries||cacheBytes>maxBytes) {
             cacheBytes-=entries.next().value.pixels?.allocationByteCount ?: 0;entries.remove()
         }
         // Never recycle: a submitted native draw may still hold evicted pixels.
@@ -92,6 +95,7 @@ internal class RadarArtworkPool(
             if(started||!current())return
             started=true
             val k=key!!
+            if(k.ref in absent){finish();return}
             cache[k]?.takeIf {System.nanoTime()<it.until}?.let {mutable.value=it.pixels;finish();return}
             val shared=flights[k]?.takeIf {it.current()}
             if(shared!=null){work=shared;shared.subscribers.add(this);return}
@@ -131,8 +135,9 @@ internal class RadarArtworkPool(
                     val source=synchronized(this@RadarArtworkPool){if(!valid())return@withPermit;running=true;reader(key.client).also {read=it}}
                     source.use {
                         val bytes=it.load(key.ref,::valid)
-                        val image=if(bytes!=null&&valid())decode(bytes)?.takeIf {b->b.width in 1..192&&b.height in 1..192&&b.allocationByteCount in 1..192*192*4}else null
+                        val image=if(bytes!=null&&valid())decode(bytes)?.takeIf {b->b.width in 1..side&&b.height in 1..side&&b.allocationByteCount in 1..side*side*4}else null
                         synchronized(this@RadarArtworkPool) {
+                            if(source.missing){absent.add(key.ref);if(absent.size>MAX_ABSENT)absent.remove(absent.first())}
                             if(valid()) {retain(key,image);subscribers.toList().forEach {lease->lease.publish(image)}}
                         }
                     }

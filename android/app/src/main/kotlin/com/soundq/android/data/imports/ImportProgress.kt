@@ -69,6 +69,14 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
         if(previous.foreground!=value)visibility.value=Visibility(value,previous.generation+1)
     }
     @Synchronized fun follow(id:ImportJobId) {expected.value+=java.util.UUID.fromString(id.value)}
+    @Synchronized fun unfollow(id:ImportJobId) {
+        val key=java.util.UUID.fromString(id.value)
+        expected.value-=key;quiet.remove(key);jobFacts.value-=id.value
+        if(facts.remove(key)==null)return
+        // A batch of nothing but this job has nothing left to tell.
+        if(facts.isEmpty()&&uncertain.isEmpty()&&!checking&&expected.value.isEmpty())clear()
+        lease?.let(::publish)
+    }
     private fun forget() {visit=null;clear();quiet.clear();expected.value=emptySet();jobFacts.value=emptyMap()}
     /** Worker-only journal snapshot. Old receipts are a boundary, never lifetime totals. */
     fun open():Lease? {

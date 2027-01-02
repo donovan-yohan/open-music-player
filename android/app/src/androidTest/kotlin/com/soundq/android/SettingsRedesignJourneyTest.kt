@@ -250,14 +250,14 @@ class SettingsRedesignJourneyTest {
         back();back()
         compose.waitUntil(5000){compose.onAllNodes(hasText("Settings") and isHeading()).fetchSemanticsNodes().isEmpty()}
         compose.onNode(hasText("Discover") and hasClickAction()).performClick()
-        compose.waitUntil(10000){compose.onAllNodesWithContentDescription("Discover options").fetchSemanticsNodes().isNotEmpty()}
-        compose.onNodeWithContentDescription("Discover options").performClick()
+        compose.waitUntil(10000){compose.onAllNodesWithContentDescription("More for Discover").fetchSemanticsNodes().isNotEmpty()}
+        compose.onNodeWithContentDescription("More for Discover").performClick()
         compose.onNodeWithText("Settings").performClick()
         heading("Settings").assertIsDisplayed()
         back()
-        compose.waitUntil(10000){compose.onAllNodesWithContentDescription("Discover options").fetchSemanticsNodes().isNotEmpty()}
+        compose.waitUntil(10000){compose.onAllNodesWithContentDescription("More for Discover").fetchSemanticsNodes().isNotEmpty()}
         // The remounted screen owns current handles: an edit reaches the repository.
-        compose.onNode(hasContentDescription("Music search query") and hasSetTextAction()).performTextInput("after settings")
+        compose.onNode(hasContentDescription("Search music") and hasSetTextAction()).performTextInput("after settings")
         compose.waitUntil(5000){graph.discovery.state.value.draft.text=="after settings"}
     }
 

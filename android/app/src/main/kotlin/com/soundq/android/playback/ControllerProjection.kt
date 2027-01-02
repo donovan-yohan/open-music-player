@@ -224,7 +224,9 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
         val trackId = song?.trackId
         if (trackId != null) {
             val track = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                graph.api.music.owned(scope, trackId, song.recording, ::wire)
+                // The server already decided this account may play it. A chosen upload proves nothing about the recording.
+                if (song.accountCopy) graph.api.music.accountCopy(scope, trackId, ::wire)
+                else graph.api.music.owned(scope, trackId, song.recording, ::wire)
             } ?: return false
             if (!current() || !graph.session.remoteCurrent(scope)) return false
             graph.rememberCatalogTrack(scope, track)

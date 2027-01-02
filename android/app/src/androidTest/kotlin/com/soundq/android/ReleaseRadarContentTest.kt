@@ -53,11 +53,11 @@ class ReleaseRadarContentTest {
    val page=prepared.discovery.radar.value.page!!
    compose.onNodeWithText("New releases").assertExists()
    compose.onNodeWithText("Synthetic newest song").performScrollTo().performClick()
-   val loading="Loading preview for Synthetic newest song"
+   val loading="Loading Synthetic newest song"
    compose.waitUntil(10000){requests.count {it=="GET $exact"}==1&&compose.onAllNodesWithContentDescription(loading,useUnmergedTree=true).fetchSemanticsNodes().isNotEmpty()}
    compose.onNodeWithContentDescription(loading,useUnmergedTree=true).assertIsDisplayed().assertHasNoClickAction()
    compose.onNodeWithText("Song evidence").assertDoesNotExist()
-   compose.onNodeWithContentDescription("Add to Library: Synthetic newest song").assertIsEnabled()
+   compose.onNodeWithContentDescription("Add to Library: Synthetic newest song, Synthetic listened artist").assertIsEnabled()
    // Move the actual Activity through STOP and return to the same accepted row.
    compose.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
    compose.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
@@ -65,7 +65,7 @@ class ReleaseRadarContentTest {
    compose.onNodeWithContentDescription(loading,useUnmergedTree=true).assertDoesNotExist()
    compose.onNodeWithText("Synthetic newest song").performScrollTo().assertIsDisplayed()
    assertSame(page,prepared.discovery.radar.value.page)
-   compose.onNodeWithContentDescription("Music search query").performTextInput("ordinary search")
+   compose.onNodeWithContentDescription("Search music").performTextInput("ordinary search")
    compose.onNodeWithContentDescription("Clear search").performClick()
    compose.onNodeWithText("Synthetic newest song").performScrollTo().assertIsDisplayed()
    assertSame(page,prepared.discovery.radar.value.page)

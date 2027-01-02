@@ -1,0 +1,44 @@
+package com.soundq.android.product.discovery
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.soundq.android.data.Track
+import com.soundq.android.data.discovery.AddPhase
+import com.soundq.android.data.discovery.SongAdd
+import com.soundq.android.product.ProductViewModel
+import com.soundq.designsystem.*
+
+/** Songs Discover is adding, on the Imports page. A failed one keeps its own name and both ways forward. */
+internal class ImportedSongs(private val model: ProductViewModel, private val host: MusicRowHost?, val songs: List<SongAdd>,
+    private val addToPlaylist: (Track, () -> Boolean) -> Unit) {
+    @Composable fun Row(add: SongAdd) {
+        val host = host ?: return
+        val song = remember(add.song) { MusicSong(add.song.recording, add.song) }
+        val place = remember(host, song) { SongPlace(host.current) }
+        Column {
+            MusicSongRow(song, host, place)
+            if (add.phase == AddPhase.Failed) Row(Modifier.fillMaxWidth().padding(horizontal = SoundQ.spacing.gutter, vertical = SoundQ.spacing.small),
+                horizontalArrangement = Arrangement.spacedBy(SoundQ.spacing.small)) {
+                SoundQButton(DiscoverCopy.RETRY, { host.actions.add(song, place) }, Modifier.semantics { contentDescription = DiscoverCopy.retry(add.song.title) },
+                    SoundQButtonVariant.Secondary)
+                SoundQButton(DiscoverCopy.CHOOSE, { host.actions.choose(song, place) },
+                    Modifier.semantics { contentDescription = DiscoverCopy.chooseFor(add.song.title) }, SoundQButtonVariant.Secondary)
+            }
+        }
+    }
+    @Composable fun Sheets() { host?.let { MusicSongSheets(model, it, null, null, addToPlaylist) } }
+}
+
+@Composable internal fun rememberImportedSongs(model: ProductViewModel, view: Any, root: RadarArtworkRoute, shown: Boolean,
+    addToPlaylist: (Track, () -> Boolean) -> Unit): ImportedSongs {
+    val all by model.graph.musicAdds.state.collectAsStateWithLifecycle()
+    val scope = remember(view, model.graph.session.version()) { model.graph.session.capture() } ?: return ImportedSongs(model, null, emptyList(), addToPlaylist)
+    val actions = rememberMusicSongActions(model, scope, view, root, shown)
+    val surface = actions.surface
+    val host = remember(actions, surface) { MusicRowHost(model.graph.mediaClient, actions, surface, {}) { surface?.current() == true } }
+    return ImportedSongs(model, host, model.graph.musicAdds.started(scope, all), addToPlaylist)
+}

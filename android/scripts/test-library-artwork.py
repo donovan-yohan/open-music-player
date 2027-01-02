@@ -213,9 +213,11 @@ class BoxConstraintsScope {val maxWidth:Float get()=error("Native constraint mea
 fun BoxWithConstraints(modifier:Modifier,content:BoxConstraintsScope.()->Unit):Unit=error("Enlarged layout requires mounted Compose")
 fun Column(modifier:Modifier=Modifier,verticalArrangement:Int=0,content:()->Unit){content()}
 fun Row(modifier:Modifier=Modifier,verticalAlignment:Int=0,horizontalArrangement:Int=0,content:()->Unit){content()}
-object SoundQIcon {val Note=0;val More=1;val Play=2;val Plus=3}
+object SoundQIcon {val Note=0;val More=1;val Play=2;val Plus=3;val Arrow=4}
 var fallback=0
-fun SoundQIcon(icon:Int,label:String?,tint:Int=0){if(icon==SoundQIcon.Note)fallback++}
+fun mirrored()=Modifier
+fun mediaRowStackedHeight():Dp=error("Large-text height outside artwork fixture")
+fun SoundQIcon(icon:Int,label:String?,modifier:Modifier=Modifier,tint:Int=0){if(icon==SoundQIcon.Note)fallback++}
 fun Image(image:ImageBitmap,label:String?,modifier:Modifier,contentScale:Int){error("Decoded image painting outside host slot fixture")}
 class RowRevealState {fun close(){}}
 val text=mutableListOf<String>()
@@ -232,7 +234,7 @@ fun SoundQMediaIdentityText(text:String,selected:Boolean,identity:Any?,style:Tex
 fun SoundQDivider(modifier:Modifier=Modifier){}
 fun CellIcon(icon:Int,label:String,action:()->Unit,modifier:Modifier=Modifier,enabled:Boolean=true){}
 class SoundQMediaPreviewActions(val pending:Boolean,val addEnabled:Boolean,val onAdd:()->Unit)
-fun SoundQRowImportCell(title:String,actions:SoundQMediaPreviewActions,modifier:Modifier=Modifier):Unit=error("Row import outside artwork fixture")
+fun SoundQMediaRowActions(title:String,actions:SoundQMediaPreviewActions,onMore:(()->Unit)?,enabled:Boolean=true,modifier:Modifier=Modifier):Unit=error("Row actions outside artwork fixture")
 enum class LiveRegionMode {Polite}
 var Semantics.liveRegion:LiveRegionMode
  get()=error("Preview progress outside artwork fixture")
