@@ -240,6 +240,10 @@ class SignedAudioUrlException implements Exception {
   bool get isTrackRefusal =>
       statusCode == 404 && code == 'TRACK_NOT_FOUND' && trackId == null;
 
+  /// The account has [trackId], but the server has no audio for it.
+  bool get isMissingAudio => _missingAudio.contains(code.toLowerCase());
+  static const _missingAudio = {'audio_unavailable', 'artifact_missing'};
+
   /// Live feedback receipt: a newer auth intent can still invalidate it.
   bool get isFailedRefreshRetirement =>
       _failedRefreshScope?.wasRetiredByFailedRefresh ?? false;

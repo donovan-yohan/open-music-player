@@ -123,6 +123,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   /// snapshot before [restore] reads it.
   bool _persistenceReady;
   bool _persistenceDirty = false;
+
+  /// The saved queue could not be brought back, or not yet. Until something
+  /// else is queued, an empty player says nothing about it.
+  bool _savedQueueWaits = false;
   bool _receivedInitialQueueEmission = false;
   bool _receivedInitialIndexEmission = false;
   bool _receivedInitialShuffleEmission = false;
@@ -3760,10 +3764,12 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         transportGeneration == _transportCommandGeneration &&
         !_persistenceDirty;
 
+    _savedQueueWaits = true;
     try {
       await accountRetirement;
       if (!current()) return;
       var snapshot = await store.load();
+      if (snapshot.isEmpty) _savedQueueWaits = false;
       if (!current() || snapshot.isEmpty) return;
       final authored = snapshot.session?.continuationAllowed == false;
       final scope =
@@ -3771,37 +3777,36 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       bool restoreCurrent() => current() && (scope?.isCurrent ?? true);
       final prepared =
           snapshot.session?.clips.any((clip) => clip.stemEdits != null) == true;
-      final savedDownloadDurations = <int, Duration>{
-        for (final (i, track) in snapshot.tracks.indexed)
-          if (savedPlaylistDownloadDuration(track) case final Duration duration)
-            i: duration,
-      };
-      // An arrangement was made for the audio it names. Only a plain queue can
-      // go on with another copy of a song.
-      final plain = !prepared && !authored;
-      final resolved = prepared
-          ? await _preparedMediaItems(snapshot.tracks)
-          : plain
-              ? await _sourceResolver.resolveSavedQueue(snapshot.tracks,
-                  startIndex: snapshot.currentIndex,
-                  stillCurrent: restoreCurrent,
-                  savedPlaylistDownloadDurations: savedDownloadDurations)
-              : await _sourceResolver.resolveQueue(snapshot.tracks,
-                  startIndex: snapshot.currentIndex,
-                  keepUnavailableClips: authored,
-                  stillCurrent: restoreCurrent,
-                  savedPlaylistDownloadDurations: savedDownloadDurations);
+      Map<int, Duration> downloadDurations() => {
+            for (final (i, track) in snapshot.tracks.indexed)
+              if (savedPlaylistDownloadDuration(track)
+                  case final Duration duration)
+                i: duration,
+          };
+      var savedDownloadDurations = downloadDurations();
+      final List<MediaItem> resolved;
+      if (prepared) {
+        resolved = await _preparedMediaItems(snapshot.tracks);
+      } else if (authored) {
+        // An arrangement was made for the audio it names, so its rows neither
+        // leave nor change.
+        resolved = await _sourceResolver.resolveQueue(snapshot.tracks,
+            startIndex: snapshot.currentIndex,
+            keepUnavailableClips: true,
+            stillCurrent: restoreCurrent,
+            savedPlaylistDownloadDurations: savedDownloadDurations);
+      } else {
+        final saved = await _sourceResolver.resolveSavedQueue(snapshot.tracks,
+            startIndex: snapshot.currentIndex,
+            stillCurrent: restoreCurrent,
+            savedPlaylistDownloadDurations: savedDownloadDurations);
+        if (!restoreCurrent() || saved.items.isEmpty) return;
+        resolved = saved.items;
+        snapshot = snapshot.playableAs(resolved, saved.rows);
+        savedDownloadDurations = downloadDurations();
+      }
       if (!restoreCurrent() || resolved.length != snapshot.tracks.length) {
         return;
-      }
-      if (plain) {
-        final playable = snapshot.playableAs(resolved);
-        for (final (i, track) in playable.tracks.indexed) {
-          if (!identical(track, snapshot.tracks[i])) {
-            savedDownloadDurations.remove(i);
-          }
-        }
-        snapshot = playable;
       }
       MediaItem restoreRow(int index) {
         var row = resolved[index];
@@ -3896,6 +3901,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     final store = _persistence;
     if (store == null || _accountPersistenceSuppressed) return;
     if (_queueController.isMixPreviewQueue) return;
+    if (queue.isNotEmpty) _savedQueueWaits = false;
     if (!_persistenceReady) {
       if (!isStartupSeed) _persistenceDirty = true;
       return;
@@ -3919,6 +3925,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       return;
     }
     final currentQueue = queue;
+    if (currentQueue.isEmpty && _savedQueueWaits) return;
     final accepted = _queueController.snapshot;
     final session = _queueController.session;
     final snapshot = currentQueue.isEmpty

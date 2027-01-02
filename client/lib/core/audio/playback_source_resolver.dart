@@ -100,27 +100,32 @@ class PlaybackSourceResolver {
 
   /// The listening queue as it was saved. While every row plays this asks for
   /// nothing else. A track the account no longer has may have given way to
-  /// another copy when nobody was looking, and then that one takes its rows.
-  Future<List<MediaItem>> resolveSavedQueue(
+  /// another copy when nobody was looking, and then that one takes its rows. A
+  /// row that still cannot play is left out: item i is row `rows[i]`.
+  ///
+  /// Any other failure is not about a row, and may be over at the next start.
+  Future<({List<MediaItem> items, List<int> rows})> resolveSavedQueue(
     List<Map<String, dynamic>> tracks, {
     required int startIndex,
     required bool Function() stillCurrent,
     Map<int, Duration> savedPlaylistDownloadDurations = const {},
   }) async {
     try {
-      return await resolveQueue(tracks,
+      final items = await resolveQueue(tracks,
           startIndex: startIndex,
           stillCurrent: stillCurrent,
           savedPlaylistDownloadDurations: savedPlaylistDownloadDurations);
+      return (items: items, rows: [for (var i = 0; i < items.length; i++) i]);
     } on SignedAudioUrlException catch (error) {
-      if (!error.isTrackRefusal || !stillCurrent()) rethrow;
+      if (!error.isTrackRefusal && !error.isMissingAudio || !stillCurrent()) {
+        rethrow;
+      }
       final resolved = await _resolveQueue(tracks,
           startIndex: startIndex,
           stillCurrent: stillCurrent,
           savedQueue: true,
           savedPlaylistDownloadDurations: savedPlaylistDownloadDurations);
-      if (resolved.items.length != tracks.length) rethrow;
-      return resolved.items;
+      return (items: resolved.items, rows: resolved.rows);
     }
   }
 
@@ -132,11 +137,13 @@ class PlaybackSourceResolver {
     required int startIndex,
     required bool Function() stillCurrent,
     required void Function() onSplitEntered,
-  }) =>
-      _resolveQueue(tracks,
-          startIndex: startIndex,
-          stillCurrent: stillCurrent,
-          onSplitEntered: onSplitEntered);
+  }) async {
+    final resolved = await _resolveQueue(tracks,
+        startIndex: startIndex,
+        stillCurrent: stillCurrent,
+        onSplitEntered: onSplitEntered);
+    return (items: resolved.items, startIndex: resolved.startIndex);
+  }
 
   /// Gives each of these [tracks] that the account no longer has the copy that
   /// took its place. Says whether there was any.
@@ -181,7 +188,8 @@ class PlaybackSourceResolver {
         'duration': (copy.durationMs ?? 0) ~/ 1000,
       };
 
-  Future<({List<MediaItem> items, int startIndex})> _resolveQueue(
+  Future<({List<MediaItem> items, int startIndex, List<int> rows})>
+      _resolveQueue(
     List<Map<String, dynamic>> requested, {
     required int startIndex,
     required bool Function()? stillCurrent,
@@ -197,7 +205,7 @@ class PlaybackSourceResolver {
         : null;
     bool allowed() =>
         (stillCurrent?.call() ?? true) && (authoredScope?.isCurrent ?? true);
-    const empty = (items: <MediaItem>[], startIndex: 0);
+    const empty = (items: <MediaItem>[], startIndex: 0, rows: <int>[]);
     final likedAccountId = await _accountIdProvider?.call();
     if (!allowed() || requested.isEmpty) return empty;
     final tracks = _replaced.isEmpty
@@ -271,7 +279,8 @@ class PlaybackSourceResolver {
     if (indices.isEmpty) {
       throw const PlaylistPlaybackUnavailable.noPlayableTracks();
     }
-    final startAt = indices.indexWhere((i) => i >= requestedStart);
+    var startAt = indices.indexWhere((i) => i >= requestedStart);
+    if (startAt < 0 && savedQueue) startAt = 0;
     if (startAt < 0) {
       throw const PlaylistPlaybackUnavailable
           .noPlayableTrackAtOrAfterSelection();
@@ -378,7 +387,7 @@ class PlaybackSourceResolver {
       _scheduleWarm(cache, prioritizedIds, cachePaths, descriptors);
     }
 
-    return (items: items, startIndex: startAt);
+    return (items: items, startIndex: startAt, rows: indices);
   }
 
   /// Fire-and-forget cache warming for remote misses, bounded by

@@ -158,6 +158,7 @@ Future<void> save(List<Map<String, dynamic>> tracks,
   await app.playback.playQueue(tracks, startIndex: at);
   if (added != null) await app.playback.enqueue(track(added));
   if (shuffle) await app.playback.toggleShuffle();
+  await settle();
   app.listen(seconds);
   await app.close();
 }
@@ -342,6 +343,225 @@ void main() {
       expect(app.ids, ['5']);
       expect(await savedIds(), [5]);
     });
+  });
+
+  group('a song the account no longer has', () {
+    for (final (what, at, current, seconds) in [
+      ('ahead', 0, '1', 3),
+      ('behind', 2, '2', 3),
+      ('at the cursor', 1, '2', 0),
+    ]) {
+      test('$what leaves, and the others stay', () async {
+        await save([track(1), track(9), track(2)], at: at);
+        final before = QueueSnapshot.decode(await checkpoint()).session!.clips;
+        final app = await open(Library({1, 2}), copies: moved({}));
+        expect(app.ids, ['1', '2']);
+        expect(app.occurrences, [before[0].queueItemId, before[2].queueItemId]);
+        expect(app.starts, [0, 10000]);
+        expect(app.playback.currentItem!.id, current);
+        expect(app.position, Duration(seconds: seconds));
+        expect(app.playback.isPlaying, isFalse);
+        expect(await savedIds(), [1, 2]);
+        await app.playback.skipToIndex(0);
+        await app.playback.play();
+        app.listen(11);
+        await settle();
+        expect(app.playback.currentItem!.id, '2');
+      });
+    }
+
+    test('gives its turn to the next one that plays', () async {
+      await save([track(1), track(8), track(9), track(2), track(3)], at: 1);
+      final app = await open(Library({1, 2, 3}));
+      expect(app.ids, ['1', '2', '3']);
+      expect(app.playback.currentItem!.id, '2');
+      expect(app.position, Duration.zero);
+    });
+
+    test('at the end starts the queue over', () async {
+      await save([track(1), track(2), track(9)], at: 2);
+      final app = await open(Library({1, 2}));
+      expect(app.ids, ['1', '2']);
+      expect(app.playback.currentItem!.id, '1');
+      expect(app.position, Duration.zero);
+    });
+
+    for (final current in [false, true]) {
+      test(
+          'leaves the shuffle order as it was${current ? ', from the next one' : ''}',
+          () async {
+        await save([for (var id = 1; id < 9; id++) track(id)],
+            at: 3, shuffle: true);
+        final saved = QueueSnapshot.decode(await checkpoint());
+        final order = [
+          for (final occurrence in saved.shuffleTraversal!)
+            saved.session!.clips
+                .firstWhere((clip) => clip.queueItemId == occurrence)
+                .trackId
+        ];
+        expect(order.first, '4');
+        final gone = current ? '4' : order[3];
+        final app = await open(Library(
+            {for (var id = 1; id < 9; id++) id}..remove(int.parse(gone))));
+        final left = [...order]..remove(gone);
+        expect(app.order, left);
+        expect(app.playback.currentItem!.id, left.first);
+        expect(app.position, Duration(seconds: current ? 0 : 3));
+        var end = 0;
+        for (final cue in app.playback.snapshot.cues) {
+          expect(cue.timelineStart.inMilliseconds, end);
+          end += 10000;
+        }
+      });
+    }
+
+    test('leaves while another one was replaced', () async {
+      await save([track(1), track(9), track(7), track(2)], at: 3);
+      final app =
+          await open(Library({1, 2, 88}), copies: moved({9: (88, 14000)}));
+      expect(app.ids, ['1', '88', '2']);
+      expect(app.starts, [0, 10000, 24000]);
+      expect(app.playback.currentItem!.id, '2');
+      expect(app.position, const Duration(seconds: 3));
+      expect(app.lookedFor, [
+        [7, 9]
+      ]);
+    });
+
+    test('leaves with its new copy, if that is gone as well', () async {
+      await save([track(1), track(9), track(2)]);
+      final app = await open(Library({1, 2}), copies: moved({9: (88, 14000)}));
+      expect(app.ids, ['1', '2']);
+      expect(app.lookedFor, hasLength(1));
+    });
+
+    test('leaves when nobody can say what became of it', () async {
+      await save([track(1), track(9), track(2)]);
+      final app = await open(Library({1, 2}),
+          copies: (_) async => throw refusedWith(502));
+      expect(app.ids, ['1', '2']);
+      expect(app.position, const Duration(seconds: 3));
+    });
+
+    testWidgets('does not hold the others for long', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        QueuePersistenceStore.storageKey:
+            QueueSnapshot(tracks: [track(1), track(9), track(2)]).encode()
+      });
+      final app =
+          App(Library({1, 2}), copies: (_) => Completer<Never>().future);
+      unawaited(app.playback.restore());
+      await tester.pump(const Duration(seconds: 9));
+      expect(app.ids, isEmpty);
+      for (var i = 0; i < 20; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(app.ids, ['1', '2']);
+      // Letting go of the voices takes turns of the real event loop.
+      app.playback.dispose();
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+    });
+
+    for (final code in ['audio_unavailable', 'artifact_missing']) {
+      test('is not one whose audio is missing ($code)', () async {
+        await save([track(1), track(9), track(2)]);
+        final app = await open(Library({1, 2, 9})..unavailable[9] = code,
+            copies: moved({9: (88, 14000)}));
+        // It cannot play, but the account has it, so nothing took its place.
+        expect(app.ids, ['1', '2']);
+        expect(app.lookedFor, isEmpty);
+      });
+    }
+
+    test('leaves a trimmed song as it was', () async {
+      await save([track(1), track(9), track(2)]);
+      await rewrite((saved) {
+        final clip = ((saved['session'] as Map)['clips'] as List)[2] as Map;
+        clip['sourceStartMs'] = 2000;
+        clip['sourceEndMs'] = 8000;
+      });
+      final app = await open(Library({1, 2}));
+      final cue = app.playback.snapshot.cues.last;
+      expect(app.starts, [0, 10000]);
+      expect(cue.sourceStart.inMilliseconds, 2000);
+      expect(cue.sourceEnd.inMilliseconds, 8000);
+    });
+
+    test('is every one of them: nothing to play, and nothing thrown away',
+        () async {
+      await save([track(8), track(9)]);
+      final before = await checkpoint();
+      final app = await open(Library({1}));
+      expect(app.ids, isEmpty);
+      expect(await checkpoint(), before);
+    });
+  });
+
+  group('a cause that may pass', () {
+    final offline = DioException.connectionError(
+        requestOptions: RequestOptions(path: '/playback/urls'),
+        reason: 'fixture');
+    for (final (what, failure) in <(String, Object? Function(int))>[
+      ('offline', (_) => offline),
+      ('a server error', (_) => refusedWith(500, {'code': 'INTERNAL_ERROR'})),
+      ('a restart', (_) => refusedWith(503)),
+      ('signed out', (_) => refusedWith(401, {'code': 'UNAUTHORIZED'})),
+      ('a proxy that finds nothing', (_) => refusedWith(404, 'not found')),
+      // Half an answer is none: the row that failed may well play tomorrow.
+      ('an error while looking', (n) => n > 3 ? refusedWith(500) : null),
+      (
+        'a proxy that loses some of the answers',
+        (n) => n > 3 ? refusedWith(404, 'not found') : null
+      ),
+    ]) {
+      test('$what keeps the saved queue for the next start', () async {
+        await save([track(1), track(9), track(2)]);
+        final before = await checkpoint();
+        final library = Library({1, 2})..failure = failure;
+        final app = await open(library);
+        expect(app.ids, isEmpty);
+        // What is not about a row is not asked again row by row.
+        expect(library.asked, hasLength(failure(1) == null ? 4 : 1));
+        expect(await checkpoint(), before);
+        // Nor does a mode that is set on an empty player erase it.
+        await app.playback.toggleShuffle();
+        await app.playback.cycleLoopMode();
+        await settle();
+        expect(await checkpoint(), before);
+        final next = await open(Library({1, 2, 9}));
+        expect(next.ids, ['1', '9', '2']);
+        expect(next.position, const Duration(seconds: 3));
+      });
+    }
+
+    test('what is played instead is saved, and so is clearing it', () async {
+      await save([track(1), track(2)]);
+      final app = await open(Library({1, 2, 5})
+        ..failure = (n) {
+          return n == 1 ? offline : null;
+        });
+      await app.playback.playQueue([track(5)]);
+      await settle();
+      expect(await savedIds(), [5]);
+      await app.playback.removeFromQueue(0);
+      await settle();
+      expect(await checkpoint(), isNull);
+    });
+  });
+
+  test('an arranged mix keeps a silent place, and looks for nothing', () async {
+    await save([track(1), track(9), track(2)]);
+    await arrange();
+    final app = await open(
+        Library({1, 2, 9})..unavailable[9] = 'audio_unavailable',
+        copies: moved({9: (88, 14000)}));
+    expect(app.ids, ['1', '9', '2']);
+    expect(app.playback.snapshot.cues[1].audioUnavailable, isTrue);
+    expect(app.starts, [0, 10000, 20000]);
+    expect(app.lookedFor, isEmpty);
   });
 }
 

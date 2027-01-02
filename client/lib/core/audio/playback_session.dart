@@ -485,11 +485,23 @@ class MixSession {
     );
   }
 
-  /// This session with another copy of the same song in the rows [copies], as
-  /// [items] has them. Rows keep their identity, and the ones that simply follow
-  /// a copy move with its end.
-  MixSession withCopies(
-      List<MediaItem> items, Set<int> copies, List<int>? playOrder) {
+  /// This session with only the [rows] that [items] are for, and with another
+  /// copy of the same song in the items [copies]. Rows keep their identity, and
+  /// the ones that simply follow a change close up to it. [playOrder] is the
+  /// order of the items, where that is not their own.
+  MixSession withPlayable(List<MediaItem> items, List<int> rows,
+      {required Set<int> copies, List<int>? playOrder}) {
+    final kept = rows.toSet();
+    if (kept.length < clips.length) {
+      var left = this;
+      for (var row = clips.length - 1; row >= 0; row--) {
+        if (!kept.contains(row)) left = left.removeAt(row);
+      }
+      if (playOrder != null) left = left.reflowedByOrder(playOrder);
+      return left.withPlayable(
+          items, [for (var i = 0; i < items.length; i++) i],
+          copies: copies, playOrder: playOrder);
+    }
     if (copies.isEmpty) return this;
     return normalizedForQueue(items,
             replacedSourceIndices: copies, newCopies: true)
