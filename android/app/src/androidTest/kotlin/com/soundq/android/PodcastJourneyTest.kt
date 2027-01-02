@@ -2,6 +2,8 @@ package com.soundq.android
 
 import android.net.Uri
 import android.provider.MediaStore
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
@@ -32,6 +34,7 @@ import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TestName
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -43,6 +46,7 @@ import java.util.concurrent.atomic.AtomicInteger
 @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
 class PodcastJourneyTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+    @get:Rule val test = TestName()
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val app get() = instrumentation.targetContext.applicationContext as IsolatedCallbackFixtureApplication
     private val graph get() = app.graph
@@ -50,6 +54,9 @@ class PodcastJourneyTest {
     private val playback get() = graph.controller.state.value
     private val server get() = ProductTransportFixture.server
     private lateinit var prior: Dispatcher
+    private lateinit var covers: CoverFixture
+    /** One journey stays with a server from before /discover/music, where one field searches music and podcasts. */
+    private val older get() = test.methodName == "rejectedAudioLeavesNoFileAndRetryTracksOnlyTheExactPublishedCopy"
     private val id = UUID.randomUUID().toString().replace("-", "").repeat(2)
     private val title = "NF42: Night Drive"
     private val show = "Night Frequencies"
@@ -87,12 +94,15 @@ class PodcastJourneyTest {
         assertTrue("Allow file access on the fixture package first", phone.platform.storageAllowed())
         assertTrue(length > 128L * 1024 * 1024)
         prior = server.dispatcher
+        covers = CoverFixture(app.fixtureClient)
+        val music = DiscoverMusicFixture(prior).also { it.older = older }
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.url.encodedPath
                 if (path in listOf("/api/v1/catalog/search", "/api/v1/catalog/releases"))
                     return MockResponse.Builder().addHeader("Content-Type", "application/json").addHeader("X-SoundQ-Sources", "rss")
                         .body("""{"sequence":22,"asOf":"${Instant.now()}","results":[],"hasMore":false,"offersEnabled":true}""").build()
+                if (path == "/api/v1/discover/music") return music.dispatch(request)
                 if (!path.startsWith("/api/v1/discovery/podcasts")) return prior.dispatch(request)
                 check(request.method == "GET" && !request.headers["Authorization"].isNullOrEmpty())
                 if (path == "/api/v1/discovery/podcasts/$id/audio") {
@@ -116,12 +126,44 @@ class PodcastJourneyTest {
         compose.waitUntil(15_000) { phone.state.value.let { it.ready && it.permission && !it.refreshing } }
         assertNull(receipt)
         compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
-        compose.waitUntil(15_000) { compose.onAllNodesWithContentDescription("Music and podcast search query").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithContentDescription("Music and podcast search query").performTextReplacement("NF june")
+        if (older) {
+            // Only its first answer says that a server is an older one. The words stay, and the field is for both from then on.
+            field("Search music").performTextReplacement("NF")
+            field("Music and podcast search query").assertTextContains("NF").performTextReplacement("NF june")
+            assertEquals("Asked once", 1, music.sent("/discover/music").size)
+        } else {
+            field("Search music").performTextReplacement("NF june")
+            openPodcasts(music)
+        }
         episode("Save to phone")
         assertTrue("Actual query missing", queries.contains("NF june"))
         assertEquals(0, gets.get())
         assertTrue(playback.queue.isEmpty())
+    }
+
+    private fun field(label: String): SemanticsNodeInteraction {
+        val field = hasContentDescription(label) and hasSetTextAction()
+        compose.waitUntil(15_000) { compose.onAllNodes(field).fetchSemanticsNodes().isNotEmpty() }
+        return compose.onNode(field)
+    }
+
+    /** All is music alone. The episode is under its own tab, with the words that are already typed. */
+    private fun openPodcasts(music: DiscoverMusicFixture) {
+        val song = music.rows("love").let { rows -> (0 until rows.length()).map(rows::getJSONObject).first { it.getString("kind") == "song" } }
+        val row = hasContentDescription(song.getString("title"), substring = true) and hasClickAction()
+        compose.waitUntil(15_000) { compose.onAllNodes(row).fetchSemanticsNodes().isNotEmpty() }
+        compose.waitUntil(15_000) { !graph.discovery.state.value.searchActive }
+        fun podcasts() = listOf(title, show).sumOf { words ->
+            compose.onAllNodes(hasText(words, substring = true) or hasContentDescription(words, substring = true), useUnmergedTree = true).fetchSemanticsNodes().size
+        }
+        val list = compose.onNodeWithTag("discover-list")
+        var index = 0
+        do { assertEquals("All shows music alone", 0, podcasts()) } while (runCatching { list.performScrollToIndex(index++) }.isSuccess)
+        assertFalse("Podcasts are asked about in their own tab", queries.contains("NF june"))
+        list.performScrollToIndex(0)
+        captureListeningStage("podcast-all-is-music")
+        compose.onNode(hasText("Podcasts") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)).performScrollTo().performClick()
+        field("Podcast search query").assertTextContains("NF june")
     }
 
     private fun episode(status: String): SemanticsNodeInteraction {
@@ -368,6 +410,7 @@ class PodcastJourneyTest {
     @After fun cleanup() {
         graph.podcasts.progress.value[id]?.let { graph.podcasts.cancel(it.save) }
         release.countDown()
+        if (::covers.isInitialized) covers.close()
         if (::prior.isInitialized) server.dispatcher = prior
         // Guest unlock can start another full hash scan even after the queue has cleared.
         // As in phone Delete, reserve this exact original before draining and removing it.

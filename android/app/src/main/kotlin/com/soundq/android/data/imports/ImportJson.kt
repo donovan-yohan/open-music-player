@@ -24,10 +24,10 @@ internal object ImportJson {
         }
         val provider=string(body,"source_type");require(provider in listOf("youtube","soundcloud"))
         val created=java.time.Instant.parse(string(body,"created_at"))
-        for(key in listOf("started_at","completed_at"))if(body[key]!=null && body[key]!=JsonNull)java.time.Instant.parse(string(body,key))
+        val (_,completed)=listOf("started_at","completed_at").map {key->if(body[key]!=null && body[key]!=JsonNull)java.time.Instant.parse(string(body,key)) else null}
         // Source URL and server error deliberately never enter presentation or diagnostic models. A picked upload's
         // address is kept only to ask for the same one again.
-        ImportJob(id,status(body),progress.int,track,provider,created,(body["recording"] as? JsonObject)?.let {recording(it,body)})
+        ImportJob(id,status(body),progress.int,track,provider,created,(body["recording"] as? JsonObject)?.let {recording(it,body)},completed)
     }
     /** A song that cannot be read is no song. The job itself still counts. */
     private fun recording(song:JsonObject,job:JsonObject):ImportedRecording? {

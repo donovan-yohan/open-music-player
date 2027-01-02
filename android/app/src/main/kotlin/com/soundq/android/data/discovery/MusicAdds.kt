@@ -15,6 +15,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** The server keeps every job it ever had, in no order. The last one for a song is the one that counts. */
 internal fun List<ImportJob>.newestBySong() = filter { it.song != null }.groupBy { it.song!!.mbid }.map { (_, jobs) -> jobs.maxBy { it.created } }
 
+private val finished = compareBy<ImportJob, java.time.Instant?>(nullsFirst()) { it.completed }.thenBy { it.created }
+/** Tracks of downloads that finished before another one of the same song, and the track of the last. */
+internal fun List<ImportJob>.earlierCopies(): Map<TrackId, TrackId> {
+    val songs = filter { it.song != null && it.track != null && it.status == ImportStatus.Complete }.groupBy { it.song!!.mbid }
+    // A track under two songs could be either of them.
+    val shared = songs.values.flatMap { jobs -> jobs.map { it.track }.distinct() }.groupingBy { it }.eachCount().filterValues { it > 1 }.keys
+    return songs.values.flatMap { jobs -> jobs.maxWith(finished).track!!.let { last -> jobs.map { it.track!! }.filter { it != last && it !in shared }.map { it to last } } }.toMap()
+}
+
 internal fun ImportedRecording.covers(): List<CaaArtworkRef> =
     listOfNotNull(cover?.let(CaaArtworkRef::of) ?: edition?.let { id -> runCatching { CaaArtworkRef.Edition(ReleaseMbid(id)) }.getOrNull() })
 
@@ -259,7 +268,7 @@ internal class MusicAdds(private val api: SoundQApi, private val io: CoroutineSc
         if (synchronized(this) { !enter(scope) }) return
         jobs.newestBySong().sortedBy { it.created }.forEach { job ->
             // An earlier one that was saved is the copy this one is to replace.
-            val copy = jobs.filter { it.song?.mbid == job.song?.mbid && it.id != job.id && it.status == ImportStatus.Complete }.maxByOrNull { it.created }?.track
+            val copy = jobs.filter { it.song?.mbid == job.song?.mbid && it.id != job.id && it.status == ImportStatus.Complete }.maxWithOrNull(finished)?.track
             adopt(scope, job, checkNotNull(job.song), copy)
         }
     }

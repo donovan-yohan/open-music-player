@@ -47,11 +47,12 @@ internal class ImportedSongs(private val model: ProductViewModel, private val ho
     @Composable fun Sheets() { host?.let { MusicSongSheets(model, it, null, null, addToPlaylist) } }
 }
 
-@Composable internal fun rememberImportedSongs(model: ProductViewModel, view: Any, root: RadarArtworkRoute, shown: Boolean,
+@Composable internal fun rememberImportedSongs(model: ProductViewModel, view: Any, root: RadarArtworkRoute, shown: Boolean, sheet: SheetSlot,
     addToPlaylist: (Track, () -> Boolean) -> Unit): ImportedSongs {
     val all by model.graph.musicAdds.state.collectAsStateWithLifecycle()
     val scope = remember(view, model.graph.session.version()) { model.graph.session.capture() } ?: return ImportedSongs(model, null, emptyList(), addToPlaylist)
-    val actions = rememberMusicSongActions(model, scope, view, root, shown)
+    val actions = rememberMusicSongActions(model, scope, view, root, shown, sheet)
+    DisposableEffect(sheet) { onDispose(sheet::rest) }
     val surface = actions.surface
     val host = remember(actions, surface) { MusicRowHost(model.graph.mediaClient, actions, surface, {}) { surface?.current() == true } }
     return ImportedSongs(model, host, model.graph.musicAdds.started(scope, all), addToPlaylist)

@@ -116,6 +116,9 @@ class DiscoveryTypedJourneyTest {
             fun checkOptions(label:String) {
                 val accepted=app.graph.discovery.state.value.results
                 val count=reads.get()
+                // The header is away while the keyboard is up.
+                androidx.test.espresso.Espresso.closeSoftKeyboard()
+                compose.waitUntil(5000){compose.onAllNodesWithContentDescription("More for Discover").fetchSemanticsNodes().isNotEmpty()}
                 compose.onNodeWithContentDescription("More for Discover").assertIsDisplayed().performClick()
                 compose.onNodeWithText("Server tools").assertIsDisplayed()
                 compose.onNodeWithText("Settings").assertIsDisplayed()
@@ -161,7 +164,9 @@ class DiscoveryTypedJourneyTest {
             compose.onNode(hasContentDescription("YouTube") and !hasClickAction(),useUnmergedTree=true).assertExists()
             compose.onNode(hasText("2:03") and !hasClickAction(),useUnmergedTree=true).assertExists()
             compose.onNodeWithText("Typed source").performScrollTo().performClick()
-            compose.waitUntil(5000){previews.get()==1&&compose.onAllNodesWithContentDescription("Play preview for Typed source").fetchSemanticsNodes().isNotEmpty()}
+            // The row itself is the play button. It loads until the answer, and then it can be tapped again.
+            compose.waitUntil(5000){previews.get()==1&&compose.onAllNodesWithContentDescription("Loading Typed source").fetchSemanticsNodes().isEmpty()}
+            compose.onNodeWithText("Typed source").assertHasClickAction()
             compose.onNodeWithText("Source details").assertDoesNotExist()
             compose.onNodeWithContentDescription("Add to Library: Typed source").assertIsEnabled()
             captureListeningStage("discover-song-preview-actions")
