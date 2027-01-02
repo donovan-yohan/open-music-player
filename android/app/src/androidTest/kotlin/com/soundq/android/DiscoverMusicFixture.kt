@@ -190,6 +190,7 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
             words == "black sabbath" -> rows("sabbath").objects()
             words == "paper boats" -> rows("uncovered").objects()
             words == "about a girl nirvana" -> rows("nirvana").objects()
+            words == "nf june" -> { match = "weak"; rows("love").objects() }
             else -> { match = "none"; emptyList() }
         }.filter { kind == "all" || it.getString("kind") == kind }
         val page = all.drop(offset).take(limit)
