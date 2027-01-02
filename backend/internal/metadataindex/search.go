@@ -2,6 +2,7 @@ package metadataindex
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"slices"
 	"strings"
@@ -220,6 +221,10 @@ SELECT `+fields+` FROM candidates c JOIN entity e ON e.id=c.rowid`, args...)
 	if err != nil {
 		return nil, err
 	}
+	return readHits(rows, ids)
+}
+
+func readHits(rows *sql.Rows, ids map[string]int64) ([]catalog.Hit, error) {
 	defer rows.Close()
 	var hits []catalog.Hit
 	for rows.Next() {

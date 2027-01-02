@@ -59,7 +59,7 @@ func TestMusicAcrossKinds(t *testing.T) {
 	} {
 		found, err := idx.Music(t.Context(), catalog.Search{Kind: tc.kind, Text: tc.text, Limit: 20})
 		var got []string
-		for _, r := range found.Rows {
+		for _, r := range found.Results {
 			got = append(got, r.MBID)
 			if tc.kind != "" && tc.kind != "all" && r.Kind != tc.kind {
 				t.Errorf("%s %q returned a %s", tc.kind, tc.text, r.Kind)
@@ -103,10 +103,10 @@ func TestMusicByArtist(t *testing.T) {
 	} {
 		found, err := idx.Music(t.Context(), catalog.Search{Kind: tc.kind, ArtistMBID: tc.artist, Text: tc.text, Limit: 20})
 		var got []string
-		for _, r := range found.Rows {
+		for _, r := range found.Results {
 			got = append(got, r.MBID)
 		}
-		if err != nil || !slices.Equal(got, tc.want) || found.More || (found.Match == "none") != (len(tc.want) == 0) {
+		if err != nil || !slices.Equal(got, tc.want) || found.HasMore || (found.Match == "none") != (len(tc.want) == 0) {
 			t.Errorf("%s by %s %q: %v %s, %v; want %v", tc.kind, tc.artist[:1], tc.text, got, found.Match, err, tc.want)
 		}
 	}
@@ -131,10 +131,10 @@ func TestMusicPagesNeverRepeatOrReorder(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, r := range found.Rows {
+				for _, r := range found.Results {
 					got = append(got, r.Kind+r.MBID)
 				}
-				if !found.More {
+				if !found.HasMore {
 					break
 				}
 			}
@@ -148,6 +148,36 @@ func TestMusicPagesNeverRepeatOrReorder(t *testing.T) {
 			} else if n := min(len(whole), len(got)); !slices.Equal(whole[:n], got[:n]) {
 				t.Fatalf("%+v: page size changed the order", s)
 			}
+		}
+	}
+}
+
+func TestMusicListsAnArtistInOrder(t *testing.T) {
+	artist := id("artist", 1)
+	song := func(n int, title, date string, weight int) catalog.Record {
+		r := row("song", n, title, "Echo", weight, artist)
+		r.ReleaseDate = date
+		return r
+	}
+	// Listed as they should appear, built in the opposite order.
+	want := []catalog.Record{
+		song(1, "Wide", "1999", 9), song(2, "New", "2026-08-10", 2), song(3, "Same month", "2026-08", 2),
+		song(4, "A", "2020-01-01", 2), song(5, "B", "2020-01-01", 2), song(6, "B", "2020-01-01", 2), song(7, "Undated", "", 2), song(8, "Rare", "2026-12-01", 1),
+	}
+	data := slices.Clone(want)
+	slices.Reverse(data)
+	_, idx := snapshot(t, data)
+	page, err := idx.Music(t.Context(), catalog.Search{Kind: "song", ArtistMBID: artist, Limit: 20})
+	if err != nil || len(page.Results) != len(want) {
+		t.Fatalf("%+v, %v", page, err)
+	}
+	for i, e := range page.Results {
+		if e.MBID != want[i].MBID {
+			t.Errorf("row %d is %q; want %q", i, e.Title, want[i].Title)
+		}
+		// The reference finds the same song again without a search.
+		if r, err := idx.SourceRecord(t.Context(), e.Kind, e.MBID, e.IndexRef); err != nil || r.Title != e.Title {
+			t.Errorf("unusable reference %q: %v", e.IndexRef, err)
 		}
 	}
 }

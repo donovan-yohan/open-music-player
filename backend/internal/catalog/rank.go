@@ -100,6 +100,7 @@ type Hit struct {
 }
 
 type relevance struct {
+	group                                                            int // within the work of an exact artist; see Rank
 	field, edition, established, artist, owned, weight, song, length int
 	id                                                               string
 }
@@ -302,7 +303,7 @@ func Rank(hits []Hit, key string) {
 	order := func(x, y Hit) int {
 		a, b := scores[x.id()], scores[y.id()]
 		// Any complete match of the right version beats a live take or remix.
-		return cmp.Or(cmp.Compare(min(b.field, 7), min(a.field, 7)), cmp.Compare(b.edition, a.edition),
+		return cmp.Or(cmp.Compare(b.group, a.group), cmp.Compare(min(b.field, 7), min(a.field, 7)), cmp.Compare(b.edition, a.edition),
 			cmp.Compare(b.field, a.field), cmp.Compare(b.established, a.established), cmp.Compare(b.artist, a.artist),
 			cmp.Compare(b.owned, a.owned), cmp.Compare(b.weight, a.weight),
 			cmp.Compare(b.song, a.song), cmp.Compare(a.length, b.length), cmp.Compare(a.id, b.id))
@@ -342,18 +343,22 @@ func Rank(hits []Hit, key string) {
 		return
 	}
 	// If the best result is the exact artist, show representative songs and
-	// albums by that artist before namesakes and incidental title hits. Rank
-	// the rest of their work with exact titles by lesser known artists.
+	// albums by that artist, then other artists of that name, the rest of the
+	// work and only then other people's titles that contain the name.
 	// A shared display name or a guest credit alone is not enough. While the
 	// name is still being typed, one song and one album are enough.
 	shown := []string{Song, Album}
 	switch {
 	case top.field >= 7:
 		for _, h := range hits[1:] {
-			if r := scores[h.id()]; h.by(leader) && r.field < 8 {
-				r.field, r.established = 8, 0
-				scores[h.id()] = r
+			r := scores[h.id()]
+			switch {
+			case h.by(leader):
+				r.group, r.field, r.established = 1, 0, 0 // ordered by version and weight alone
+			case h.Entry.Kind == Artist && r.field == 8:
+				r.group = 2
 			}
+			scores[h.id()] = r
 		}
 		slices.SortStableFunc(hits[1:], order)
 		shown = []string{Song, Album, Song, Song, Album, Song, Song, Album, Song, Album}
@@ -398,9 +403,21 @@ func Leading(ranked []Hit, kind, key string) ([]Hit, string) {
 	// Compilations can carry a dozen unmerged recordings of one song, all
 	// with the same name, credit and note. They may still be different takes,
 	// so list the best one in place and the rest last, never drop them.
+	// An exact artist's repeats still come before other people's titles.
+	own := -1
+	if len(ranked) > 0 && ranked[0].Entry.Kind == Artist && ranked[0].rank(key).field >= 7 {
+		for i, h := range ranked {
+			if h.by(ranked[0]) {
+				own = i
+			}
+		}
+	}
 	var rows, repeats []Hit
 	seen := make(map[string]bool)
-	for _, h := range ranked {
+	for i, h := range ranked {
+		if i == own+1 {
+			rows, repeats = append(rows, repeats...), nil
+		}
 		if kind != "" && kind != "all" && h.Entry.Kind != kind {
 			continue
 		}

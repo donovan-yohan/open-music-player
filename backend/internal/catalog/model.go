@@ -54,6 +54,7 @@ type Record struct {
 	SourceURLs   []string `json:"sourceUrls,omitempty"`
 	Weight       int      `json:"weight,omitempty"`
 	Deleted      bool     `json:"deleted,omitempty"`
+	ReleaseType  string   `json:"-"` // of an album, when a provider said so in passing
 }
 
 type Entry struct {
@@ -78,13 +79,6 @@ type Page struct {
 	Match         string  `json:"-"` // how well the leading result of the whole search fits
 }
 
-// Found is one page of public metadata, before anything about the account.
-type Found struct {
-	Rows  []Record
-	More  bool
-	Match string
-}
-
 // MaxOffset is the last place a page may start.
 const MaxOffset = 200
 
@@ -92,6 +86,7 @@ type Search struct {
 	Text, Kind, ArtistMBID, AlbumMBID string
 	Limit, Offset                     int
 	Releases                          bool
+	WidestFirst                       bool // list an artist by how widely issued the work is, not by date
 }
 
 type Recommendation struct {

@@ -12,37 +12,53 @@ import (
 // Music answers a listener typing in Discover, so unlike Search it reads every
 // kind in one pass, finishes a partly typed word and grades the best match.
 // The pool depends on the words alone, never the page, so pages don't shift.
-func (idx *Index) Music(ctx context.Context, s catalog.Search) (catalog.Found, error) {
+func (idx *Index) Music(ctx context.Context, s catalog.Search) (catalog.Page, error) {
 	query, err := s.Query()
 	if err != nil || s.AlbumMBID != "" || s.Releases || s.ArtistMBID != "" && s.Kind != catalog.Song && s.Kind != catalog.Album {
-		return catalog.Found{}, catalog.ErrInvalid
+		return catalog.Page{}, catalog.ErrInvalid
 	}
 	key := query.Key
+	selected := idx.Selections()
 	var hits []catalog.Hit
 	switch {
 	case key == "":
-		// Most widely issued first, which is already the builder's row order.
-		var rows []catalog.Record
-		rows, err = idx.postings(ctx, artistToken(prefix(s.Kind), s.ArtistMBID), s.Offset+s.Limit+1, nil)
-		for _, r := range rows {
-			hits = append(hits, catalog.Hit{Record: r, Entry: catalog.Entry{Identity: r.Identity}})
-		}
+		hits, err = selected.byArtist(ctx, s.Kind, s.ArtistMBID, s.Offset+s.Limit+1)
 	case s.ArtistMBID != "":
-		hits, err = idx.artistTitles(ctx, s.Kind, s.ArtistMBID, key)
+		hits, err = selected.artistTitles(ctx, s.Kind, s.ArtistMBID, key)
 	default:
-		hits, err = idx.music(ctx, s.Kind, key)
+		hits, err = selected.music(ctx, s.Kind, key)
 	}
 	if err != nil {
-		return catalog.Found{}, err
+		return catalog.Page{}, err
 	}
 	rows, match := catalog.Leading(hits, s.Kind, key)
-	found := catalog.Found{Match: match}
+	page := catalog.Page{Revision: idx.info.Revision, Results: []catalog.Entry{}, Match: match}
 	end := min(s.Offset+s.Limit, len(rows))
 	for _, h := range rows[min(s.Offset, len(rows)):end] {
-		found.Rows = append(found.Rows, h.Record)
+		if h.Entry.Kind == catalog.Song {
+			if h.Entry.IndexRef, err = selected.Reference(h.Entry.MBID); err != nil {
+				return catalog.Page{}, err
+			}
+		}
+		page.Results = append(page.Results, h.Entry)
 	}
-	found.More = end < len(rows) && end <= catalog.MaxOffset
-	return found, ctx.Err()
+	page.HasMore = end < len(rows) && end <= catalog.MaxOffset
+	return page, ctx.Err()
+}
+
+// The row order knows only the weight. Read well past the last page before
+// sorting, so the newest of many equal rows is found; prolific composers have
+// tens of thousands.
+const artistList = 2000
+
+func (s *Selections) byArtist(ctx context.Context, kind, artist string, limit int) ([]catalog.Hit, error) {
+	rows, err := s.index.db.QueryContext(ctx, `SELECT `+fields+` FROM entity e WHERE e.id IN
+ (SELECT rowid FROM terms WHERE terms MATCH ? ORDER BY rowid LIMIT ?)
+ ORDER BY e.weight DESC,e.released DESC,e.title,e.mbid LIMIT ?`, `"`+artistToken(prefix(kind), artist)+`"`, artistList, limit)
+	if err != nil {
+		return nil, err
+	}
+	return readHits(rows, s.ids)
 }
 
 // Every tab ranks the same rows, so Songs agrees with All. 200 per kind is
@@ -67,7 +83,7 @@ func typed(key string, texts ...string) bool {
 	return true
 }
 
-func (idx *Index) music(ctx context.Context, kind, key string) ([]catalog.Hit, error) {
+func (s *Selections) music(ctx context.Context, kind, key string) ([]catalog.Hit, error) {
 	// Every search reads all kinds, then shows the one asked for: "aespa" in
 	// Songs means the songs by aespa, not songs that happen to be called that.
 	kinds := []string{catalog.Artist, catalog.Album, catalog.Song}
@@ -77,7 +93,7 @@ func (idx *Index) music(ctx context.Context, kind, key string) ([]catalog.Hit, e
 	var hits []catalog.Hit
 	seen := make(map[string]bool)
 	read := func(keep func(catalog.Record) bool, lanes ...lane) (int, error) {
-		found, err := idx.lanes(ctx, nil, lanes...)
+		found, err := s.index.lanes(ctx, s.ids, lanes...)
 		added := len(hits)
 		for _, h := range found {
 			if id := h.Record.Kind + h.Record.MBID; !seen[id] && (keep == nil || keep(h.Record)) {
@@ -187,14 +203,14 @@ func (idx *Index) music(ctx context.Context, kind, key string) ([]catalog.Hit, e
 
 // artistTitles searches one artist's titles. Only the credited ID puts a row
 // in scope, and a word in the credit is not a word in the title.
-func (idx *Index) artistTitles(ctx context.Context, kind, artist, key string) ([]catalog.Hit, error) {
+func (s *Selections) artistTitles(ctx context.Context, kind, artist, key string) ([]catalog.Hit, error) {
 	p := prefix(kind)
 	scope := `"` + artistToken(p, artist) + `"`
 	lanes := []lane{{scope, maxResults}, {scope + ` AND "` + titleToken(p, key) + `"`, 64}}
 	if q := match(p, key, false); q != "" {
 		lanes = append(lanes, lane{scope + " AND (" + q + ")", maxResults})
 	}
-	hits, err := idx.lanes(ctx, nil, lanes...)
+	hits, err := s.index.lanes(ctx, s.ids, lanes...)
 	hits = slices.DeleteFunc(hits, func(h catalog.Hit) bool {
 		return !slices.Contains(h.Record.ArtistMBIDs, artist) ||
 			!slices.ContainsFunc(append(h.Record.Aliases[:len(h.Record.Aliases):len(h.Record.Aliases)], h.Record.Title), func(title string) bool {

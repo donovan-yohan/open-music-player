@@ -8,12 +8,42 @@ while SoundQ is running. No phone download or extra search service is needed.
 This is separate from [publishing a SoundQ catalog](catalog.md). Publication
 makes supported clients use the local catalog first. Attaching this file does
 not publish a catalog, replace ordinary provider search, or create any audio
-or Library entries. Before publication, [Find recordings](recording-sources.md)
-and local [personal picks](../backend/docs/taste-api.md) can use the snapshot
+or Library entries. Before publication,
+[Discover music search](#discover-music-search),
+[Find recordings](recording-sources.md) and local [personal picks](../backend/docs/taste-api.md) can use the snapshot
 directly, even while online search works. These are separate local reads,
 not continuations of a MusicBrainz page. Both use the same mounted file.
 
+## Discover music search
+
+`GET /api/v1/discover/music` reads this file **first**. It lists songs, albums
+and artists together, or one kind, and never lists uploads. The server picks
+the source, in this order:
+
+1. The published catalog. If it can't be read, the search fails with 503.
+   It doesn't fall through to this file.
+2. This file, only when nothing has ever been published.
+3. MusicBrainz, only when the local answer is empty or the client sends
+   `live=1` to ask for music newer than the file. A local match makes no
+   MusicBrainz request, so typing doesn't use up the shared request rate.
+
+If MusicBrainz is busy, local rows stay and the answer is marked `partial`.
+The search fails with 503 only when there is nothing to show from either.
+`source` and `asOf` say where the rows came from and how old they are.
+
+Searching works while a word is still being typed and corrects one slipped
+key. An exact artist is followed by their own songs and albums. Otherwise
+popular releases come before one-off copies with the same name. "Popular"
+means how often MusicBrainz says a recording was issued, not how often people
+play it. `match` is `strong` when the first result fits the words typed,
+`weak` for scattered words or a corrected typo, and `none` for no results.
+
+With `artistMbid`, the same route lists or searches one artist's songs or
+albums by their MusicBrainz ID. An artist of the same name is never mixed in.
+
 ## What answers a request
+
+The rest of this page describes the other routes, which ask MusicBrainz first.
 
 - On the MusicBrainz search paths, a fresh validated cache hit still wins.
   Direct and grouped searches also recheck nonempty matches in the ordinary

@@ -172,8 +172,10 @@ func (r *CatalogRepository) catalogSearch(ctx context.Context, tx *sql.Tx, user 
 	if s.Releases {
 		filter += " AND kind='album' AND released_on IS NOT NULL AND released_on<=" + bind(now.Format("2006-01-02")) + "::date"
 	}
-	const browseOrder = "released_on DESC NULLS LAST,weight DESC,mbid,kind"
-	order := browseOrder
+	order := "released_on DESC NULLS LAST,weight DESC,mbid,kind"
+	if s.WidestFirst && key == "" {
+		order = `weight DESC,record->>'releaseDate' DESC NULLS LAST,record->>'title' COLLATE "C",mbid,kind`
+	}
 	var selected string
 	switch {
 	case key == "":

@@ -10,6 +10,7 @@ The import supplies artists and songs for ranking. It does not add sources to th
 | Action | What changes |
 | --- | --- |
 | Search a published catalog, browse an album, see new releases | Reads the local publication and your own availability. No provider search. |
+| [Search music in Discover](metadata-index.md#discover-music-search) | Reads the publication, or the metadata index before one exists. Asks MusicBrainz only if nothing matches or you ask for newer music. Never searches uploads. |
 | [Compare sources](recording-sources.md) | Shows saved copies, approved full streams and known links for this recording. |
 | Search Soulseek | When enabled for you, sends the selected artist and title to peers. Only reported audio details come back. |
 | Find a release | Optionally asks [Prowlarr](catalog-offers.md) about one selected album. No request to acquire it. |
@@ -83,8 +84,8 @@ With a sealed [metadata index](metadata-index.md), enter a query and choose
 tab appears when release search is configured. You can also open a local
 recommendation directly. None of these actions automatically searches peers.
 
-Before the first publication, Android searches song sources, artists, and
-albums separately. A temporary failure of an existing local catalog does
+Before the first publication, Android releases that don't use Discover music
+search look up song sources, artists, and albums separately. A temporary failure of an existing local catalog does
 not send your query to an outside service.
 
 The optional [metadata fallback](metadata-index.md) lets the server check
@@ -218,7 +219,9 @@ before considering a replacement. An empty snapshot is refused.
 A future release with an exact date becomes eligible at local midnight
 without a reimport. A month or year alone never invents a release day. A
 release missing upstream still needs an upstream edit and a successful
-publication. Search does not contact MusicBrainz while a listener types.
+publication. `/catalog/search` never contacts MusicBrainz. The newer
+[Discover music search](metadata-index.md#discover-music-search) asks it only
+when the local copy has no match at all, or when the listener asks for newer music.
 
 ## Audio and retention
 

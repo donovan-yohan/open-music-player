@@ -29,7 +29,11 @@ type musicResult struct {
 	catalog.Identity
 	Version        string `json:"version"`
 	CoverGroupMBID string `json:"coverGroupMbid,omitempty"`
+	ReleaseType    string `json:"releaseType,omitempty"` // absent when unknown
 	TrackID        int64  `json:"trackId,omitempty"`
+	IndexRef       string `json:"indexRef,omitempty"`
+	SourceID       string `json:"sourceId,omitempty"` // published catalog only, as in /catalog/search
+	CanSave        bool   `json:"canSave,omitempty"`
 }
 
 type musicPage struct {
@@ -50,13 +54,14 @@ func musicError(w http.ResponseWriter, err error) {
 	writeLibraryError(w, 503, "MUSIC_UNAVAILABLE", "music search is unavailable")
 }
 
-func newMusicResult(item catalog.Identity, track int64) musicResult {
-	r := musicResult{Identity: item, Version: item.Version, TrackID: track}
-	switch item.Kind {
+func newMusicResult(e catalog.Entry, releaseType string) musicResult {
+	r := musicResult{Identity: e.Identity, Version: e.Version, ReleaseType: releaseType,
+		TrackID: e.TrackID, IndexRef: e.IndexRef, SourceID: e.SourceID, CanSave: e.CanSave}
+	switch e.Kind {
 	case catalog.Song:
-		r.CoverGroupMBID = item.AlbumMBID
+		r.CoverGroupMBID = e.AlbumMBID
 	case catalog.Album:
-		r.CoverGroupMBID = item.MBID
+		r.CoverGroupMBID = e.MBID
 	}
 	return r
 }
@@ -73,6 +78,7 @@ func (h *CatalogHandlers) discoverMusic(_ http.ResponseWriter, r *http.Request, 
 	if err != nil {
 		return nil, err
 	}
+	s.WidestFirst = true
 	live := q.Get("live") == "1"
 	if _, err := s.Query(); err != nil || q.Has("live") && (!live || s.Offset > 0) ||
 		s.ArtistMBID != "" && s.Kind != catalog.Song && s.Kind != catalog.Album {
@@ -121,31 +127,28 @@ func (h *CatalogHandlers) localMusic(ctx context.Context, user uuid.UUID, s cata
 	ctx, cancel := context.WithTimeout(ctx, localMusicBudget)
 	defer cancel()
 	page := musicPage{Source: "catalog", LiveAvailable: h.LiveMusic != nil, Results: []musicResult{}}
-	published, err := h.Repository.Search(ctx, user, s, time.Now().In(h.Location))
-	if err == nil {
-		page.AsOf, page.Match, page.HasMore = &published.AsOf, published.Match, published.HasMore
-		for _, e := range published.Results {
-			page.Results = append(page.Results, newMusicResult(e.Identity, e.TrackID))
+	found, err := h.Repository.Search(ctx, user, s, time.Now().In(h.Location))
+	if errors.Is(err, catalog.ErrUnpublished) {
+		if h.MetadataIndex == nil {
+			return musicPage{}, errNoLocalMusic
 		}
-		return page, nil
-	}
-	if !errors.Is(err, catalog.ErrUnpublished) {
-		return musicPage{}, err
-	}
-	if h.MetadataIndex == nil {
-		return musicPage{}, errNoLocalMusic
-	}
-	found, err := h.MetadataIndex.Music(ctx, s)
-	if errors.Is(err, catalog.ErrInvalid) {
-		return musicPage{}, err
+		page.Source = "index"
+		found, err = h.MetadataIndex.Music(ctx, s)
+		if err != nil && !errors.Is(err, catalog.ErrInvalid) {
+			return musicPage{}, errNoLocalMusic // MusicBrainz can still answer
+		}
+		if err == nil {
+			err = h.markOwned(ctx, user, found.Results)
+		}
 	}
 	if err != nil {
-		return musicPage{}, errNoLocalMusic // MusicBrainz can still answer
+		return musicPage{}, err
 	}
-	asOf := h.MetadataIndex.Info().AsOf
-	page.Source, page.AsOf, page.Match, page.HasMore = "index", &asOf, found.Match, found.More
-	page.Results, err = h.musicResults(ctx, user, found.Rows)
-	return page, err
+	page.AsOf, page.Match, page.HasMore = &found.AsOf, found.Match, found.HasMore
+	for _, e := range found.Results {
+		page.Results = append(page.Results, newMusicResult(e, ""))
+	}
+	return page, nil
 }
 
 // liveMusic fails only if MusicBrainz answered nothing at all. One kind is
@@ -182,41 +185,43 @@ func (h *CatalogHandlers) liveMusic(ctx context.Context, user uuid.UUID, s catal
 	key := textfold.Words(s.Text)
 	if s.Text == "" {
 		slices.SortStableFunc(hits, func(a, b catalog.Hit) int {
-			return cmp.Or(cmp.Compare(b.Record.Weight, a.Record.Weight), cmp.Compare(b.Entry.ReleaseDate, a.Entry.ReleaseDate), cmp.Compare(a.Entry.MBID, b.Entry.MBID))
+			return cmp.Or(cmp.Compare(b.Record.Weight, a.Record.Weight), cmp.Compare(b.Entry.ReleaseDate, a.Entry.ReleaseDate),
+				cmp.Compare(a.Entry.Title, b.Entry.Title), cmp.Compare(a.Entry.MBID, b.Entry.MBID))
 		})
 	} else {
 		key = cmp.Or(key, textfold.Fold(s.Text))
 		catalog.Rank(hits, key)
 	}
 	ranked, match := catalog.Leading(hits, s.Kind, key)
-	var rows []catalog.Record
 	end := min(s.Offset+s.Limit, len(ranked))
-	for _, h := range ranked[min(s.Offset, end):end] {
-		rows = append(rows, h.Record)
+	shown := ranked[min(s.Offset, end):end]
+	entries := make([]catalog.Entry, len(shown))
+	for i, hit := range shown {
+		entries[i] = hit.Entry
 	}
-	page := musicPage{Source: "musicbrainz", Match: match, Partial: answered < len(kinds)}
+	if err := h.markOwned(ctx, user, entries); err != nil {
+		return musicPage{}, err
+	}
+	page := musicPage{Source: "musicbrainz", Match: match, Partial: answered < len(kinds), Results: make([]musicResult, len(shown))}
+	for i, hit := range shown {
+		page.Results[i] = newMusicResult(entries[i], hit.Record.ReleaseType)
+	}
 	// Every page is cut from the same cached first pages. If one is missing
 	// now and arrives later, the next page would be cut from another list.
 	page.HasMore = end < len(ranked) && end <= catalog.MaxOffset && !page.Partial
-	var err error
-	page.Results, err = h.musicResults(ctx, user, rows)
-	return page, err
+	return page, nil
 }
 
-func (h *CatalogHandlers) musicResults(ctx context.Context, user uuid.UUID, rows []catalog.Record) ([]musicResult, error) {
+func (h *CatalogHandlers) markOwned(ctx context.Context, user uuid.UUID, entries []catalog.Entry) error {
 	var songs []string
-	for _, row := range rows {
-		if row.Kind == catalog.Song {
-			songs = append(songs, row.MBID)
+	for _, e := range entries {
+		if e.Kind == catalog.Song {
+			songs = append(songs, e.MBID)
 		}
 	}
 	owned, err := h.Repository.Owned(ctx, user, songs)
-	if err != nil {
-		return nil, err
+	for i := range entries {
+		entries[i].TrackID = owned[entries[i].MBID]
 	}
-	results := make([]musicResult, len(rows))
-	for i, row := range rows {
-		results[i] = newMusicResult(row.Identity, owned[row.MBID])
-	}
-	return results, nil
+	return err
 }

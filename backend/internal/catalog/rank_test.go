@@ -211,7 +211,10 @@ func TestRankForListeners(t *testing.T) {
 		{"more of the artist before a stranger's title", "the lanterns", []Hit{
 			band, hit, record,
 			named(Song, "s2", "Undertow", "The Lanterns", 80, "band"), named(Song, "s3", "Gull", "The Lanterns", 70, "band"),
-			named(Song, "stranger", "The Lanterns", "Somebody", 2, "x"),
+			named(Song, "s4", "Kelp", "The Lanterns", 60, "band"), named(Song, "s5", "Rope", "The Lanterns", 50, "band"), named(Song, "s6", "Mast", "The Lanterns", 40, "band"),
+			named(Artist, "namesake", "The Lanterns", "", 3),
+			named(Song, "s7", "Oar", "The Lanterns", 1, "band"), named(Song, "s7live", "Oar", "The Lanterns", 9, "band").note("live"),
+			named(Song, "stranger", "The Lanterns", "Somebody", 70, "x"), named(Song, "contains", "Meet The Lanterns", "Somebody", 5, "x"),
 		}},
 		{"without the article", "lanterns", []Hit{band, hit, named(Song, "stranger", "Lanterns", "Somebody", 20, "x")}},
 		{"a name still being typed", "the lant", []Hit{band, hit, record, named(Song, "mashup", "The Lanterns: Megamix", "DJ & The Lanterns", 0, "dj", "band")}},
@@ -275,6 +278,12 @@ func TestLeadingListsRepeatsLast(t *testing.T) {
 	first, second := named(Album, "one", "Creek", "Act", 2, "act"), named(Album, "two", "Creek", "Act", 1, "act")
 	rows, _ := Leading([]Hit{a, copyA, first, second, live, other}, "all", "creek")
 	if want := []string{"a", "one", "two", "live", "other", "copy"}; !slices.Equal(order(rows), want) {
+		t.Fatalf("got %v; want %v", order(rows), want)
+	}
+	// After the artist's own name they still come before a stranger's title.
+	act, about := named(Artist, "act", "Act", "", 9), named(Song, "about", "My Act", "Cover", 1, "cover")
+	rows, _ = Leading([]Hit{act, a, copyA, live, about}, "", "act")
+	if want := []string{"act", "a", "live", "copy", "about"}; !slices.Equal(order(rows), want) {
 		t.Fatalf("got %v; want %v", order(rows), want)
 	}
 }

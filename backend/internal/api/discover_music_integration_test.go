@@ -80,12 +80,18 @@ func TestDiscoverMusicLooksLocallyFirst(t *testing.T) {
 	w := f.send(f.account, "discover/music?q=copper+sky", nil)
 	want := `{"source":"index","asOf":"2026-01-01T08:00:00Z","match":"strong","liveAvailable":true,"partial":false,"hasMore":false,"results":[{"kind":"song","mbid":"` + song.MBID +
 		`","title":"Copper Sky","artist":"Fixture Artist","artistMbids":["` + act.MBID + `"],"album":"Harbour","albumMbid":"` + album.MBID +
-		`","durationMs":36000,"releaseDate":"2026-08-10","version":"","coverGroupMbid":"` + album.MBID + `","trackId":`
-	if body := w.Body.String(); !strings.HasPrefix(body, want) || !strings.HasPrefix(body[len(want):], jsonNumber(mine)+"}]}") {
-		t.Fatalf("unexpected body:\n%s\nwant\n%s%d}]}", body, want, mine)
+		`","durationMs":36000,"releaseDate":"2026-08-10","version":"","coverGroupMbid":"` + album.MBID + `","trackId":` + jsonNumber(mine) + `,"indexRef":"`
+	if body := w.Body.String(); !strings.HasPrefix(body, want) || !strings.HasSuffix(strings.TrimSpace(body), `"}]}`) {
+		t.Fatalf("unexpected body:\n%s\nwant\n%s…", body, want)
+	}
+	var sources catalog.Sources
+	f.request(f.account, "recordings/"+song.MBID+"/sources?indexRef="+f.music(f.account, "q=copper+sky", 200).Results[0].IndexRef, nil, 200, &sources)
+	if sources.Recording.MBID != song.MBID {
+		t.Fatalf("the reference opened %+v", sources.Recording)
 	}
 	page = f.music(f.account, "q=fixture+artist&kind=all", 200)
-	if !slices.Equal(musicIDs(page), []string{act.MBID, song.MBID, album.MBID}) || page.Results[0].CoverGroupMBID != "" || page.Results[2].CoverGroupMBID != album.MBID {
+	if !slices.Equal(musicIDs(page), []string{act.MBID, song.MBID, album.MBID}) || page.Results[0].CoverGroupMBID != "" ||
+		page.Results[2].CoverGroupMBID != album.MBID || page.Results[2].IndexRef != "" || page.Results[2].ReleaseType != "" {
 		t.Fatalf("all kinds: %+v", page.Results)
 	}
 	for query, id := range map[string]string{
@@ -121,11 +127,23 @@ func TestDiscoverMusicLooksLocallyFirst(t *testing.T) {
 	}
 
 	// Once published, the catalog answers, and the index isn't consulted.
-	newer := catalogSong(act.MBID, "Tin Roof")
-	f.importRows(0, 9, act, newer)
+	newer, wide := catalogSong(act.MBID, "Tin Roof"), catalogSong(act.MBID, "Zinc")
+	newer.ReleaseDate, wide.ReleaseDate, wide.Weight = "2026-01-01", "2001", 30
+	same := catalogSong(act.MBID, "Alloy")
+	same.ReleaseDate = newer.ReleaseDate
+	f.importRows(0, 9, act, newer, wide, same)
+	grant := f.grant(newer, true)
 	page = f.music(f.account, "q=tin+roof", 200)
-	if page.Source != "catalog" || page.Match != "strong" || !slices.Equal(musicIDs(page), []string{newer.MBID}) {
+	if page.Source != "catalog" || page.Match != "strong" || !slices.Equal(musicIDs(page), []string{newer.MBID}) || page.Results[0].IndexRef != "" ||
+		page.Results[0].SourceID != grant.SourceID || !page.Results[0].CanSave {
 		t.Fatalf("published: %+v", page)
+	}
+	if page = f.music(f.account, "kind=song&artistMbid="+act.MBID, 200); !slices.Equal(musicIDs(page), []string{wide.MBID, same.MBID, newer.MBID}) {
+		t.Fatalf("widest, then newest, then title: %+v", page.Results)
+	}
+	var list catalog.Page
+	if f.request(f.account, "search?kind=song&artistMbid="+act.MBID, nil, 200, &list); list.Results[2].MBID != wide.MBID {
+		t.Fatalf("catalog search stopped listing newest first: %+v", list.Results)
 	}
 	if page = f.music(f.account, "q=copper+sky", 200); page.Source != "musicbrainz" || page.Match != "none" || !slices.Equal(live.calls, []string{"song", "artist", "album"}) {
 		t.Fatalf("read the index behind a publication: %+v, asked %v", page, live.calls)
@@ -145,7 +163,8 @@ func jsonNumber(n int64) string { b, _ := json.Marshal(n); return string(b) }
 func TestDiscoverMusicAsksMusicBrainzOnlyForMisses(t *testing.T) {
 	local, fresh := catalogSong(uuid.NewString(), "Copper Sky"), catalogSong(uuid.NewString(), "Brand New")
 	act := catalog.Record{Identity: catalog.Identity{Kind: catalog.Artist, MBID: fresh.ArtistMBIDs[0], Title: "Brand"}, Weight: 100}
-	live := &fakeLive{rows: map[string][]catalog.Record{"song": {fresh}, "artist": {act}}, fail: map[string]error{}}
+	release := catalog.Record{Identity: catalog.Identity{Kind: catalog.Album, MBID: uuid.NewString(), Title: "Brand New", Artist: "Somebody", ArtistMBIDs: []string{uuid.NewString()}}, ReleaseType: "EP"}
+	live := &fakeLive{rows: map[string][]catalog.Record{"song": {fresh}, "artist": {act}, "album": {release}}, fail: map[string]error{}}
 	f := newCatalogFixture(t, CatalogOptions{MetadataIndex: sourceIndex(t, local), LiveMusic: live.search})
 	track := f.owned(fresh)
 	asked := func(want ...string) {
@@ -163,7 +182,10 @@ func TestDiscoverMusicAsksMusicBrainzOnlyForMisses(t *testing.T) {
 	asked("song", "artist", "album")
 
 	// Later pages are cut from the same list.
-	first, second := f.music(f.account, "q=brand+new&limit=1", 200), f.music(f.account, "q=brand+new&limit=1&offset=1", 200)
+	if i := slices.Index(musicIDs(page), release.MBID); i < 0 || page.Results[i].ReleaseType != "EP" {
+		t.Fatalf("release type: %+v", page.Results)
+	}
+	first, second := f.music(f.account, "q=brand+new&limit=1", 200), f.music(f.account, "q=brand+new&limit=2&offset=1", 200)
 	if !first.HasMore || second.HasMore || !slices.Equal(append(musicIDs(first), musicIDs(second)...), musicIDs(page)) {
 		t.Fatalf("pages %v then %v of %v", musicIDs(first), musicIDs(second), musicIDs(page))
 	}

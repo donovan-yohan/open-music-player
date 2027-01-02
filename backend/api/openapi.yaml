@@ -116,6 +116,48 @@ paths:
           description: Lookup unavailable or provider response invalid.
         '504':
           description: MusicBrainz lookup deadline exceeded.
+  /discover/music:
+    get:
+      tags: [Browse]
+      operationId: discoverMusic
+      summary: Search songs, albums and artists, wherever their metadata is
+      description: |
+        The server reads the published catalog, or the metadata index when nothing was ever
+        published, and asks MusicBrainz only when neither has a match or live=1. Never returns
+        uploads. Later pages continue the same ranked list. A publication that can't be read is a
+        503, not a search of older metadata.
+      parameters:
+        - { name: q, in: query, description: Required unless artistMbid is present., schema: { type: string, minLength: 1, maxLength: 160 } }
+        - { name: kind, in: query, schema: { type: string, enum: [all, song, album, artist], default: all } }
+        - name: artistMbid
+          in: query
+          description: |
+            Only work credited to this artist. kind must be song or album. Without q this is the
+            artist's list, most widely issued first, then newest, then by title.
+          schema: { $ref: '#/components/schemas/CatalogId' }
+        - $ref: '#/components/parameters/CatalogLimit'
+        - $ref: '#/components/parameters/CatalogOffset'
+        - { name: live, in: query, description: Ask MusicBrainz only. First page only., schema: { type: string, enum: ['1'] } }
+      responses:
+        '200':
+          description: One page. No match is an empty list, not an error.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [source, match, liveAvailable, partial, hasMore, results]
+                properties:
+                  source: { type: string, enum: [catalog, index, musicbrainz] }
+                  asOf: { type: string, format: date-time, description: Date of a local copy. Absent for MusicBrainz. }
+                  match: { type: string, enum: [strong, weak, none], description: How well the first result of the whole search fits the words typed. }
+                  liveAvailable: { type: boolean, description: live=1 could still add to this answer. }
+                  partial: { type: boolean, description: Something that was asked didn't answer. }
+                  hasMore: { type: boolean }
+                  results: { type: array, items: { $ref: '#/components/schemas/DiscoverMusic' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
   /catalog/search:
     get:
       tags: [Browse]
@@ -2461,6 +2503,26 @@ components:
         sourceId: { $ref: '#/components/schemas/CatalogId' }
         canSave: { type: boolean }
         reason: { type: string }
+    DiscoverMusic:
+      type: object
+      required: [kind, mbid, title, version]
+      properties:
+        kind: { type: string, enum: [song, album, artist] }
+        mbid: { $ref: '#/components/schemas/CatalogId' }
+        title: { type: string, minLength: 1 }
+        artist: { type: string }
+        artistMbids: { type: array, items: { $ref: '#/components/schemas/CatalogId' } }
+        album: { type: string }
+        albumMbid: { $ref: '#/components/schemas/CatalogId' }
+        version: { type: string, description: 'What tells recordings or artists of one name apart, or empty.' }
+        durationMs: { type: integer, minimum: 1 }
+        releaseDate: { type: string, description: 'Year, year-month or full release date.' }
+        releaseType: { type: string, enum: [Album, EP, Single, Broadcast, Other], description: Absent when not known. }
+        coverGroupMbid: { $ref: '#/components/schemas/CatalogId' }
+        trackId: { type: integer, minimum: 1, format: int64, description: This account's own copy. }
+        indexRef: { $ref: '#/components/schemas/IndexRef' }
+        sourceId: { $ref: '#/components/schemas/CatalogId' }
+        canSave: { type: boolean, default: false, description: Published catalog only. }
     CopyAudio:
       type: object
       description: Facts about this Library or catalog copy only. Unknown values are omitted.

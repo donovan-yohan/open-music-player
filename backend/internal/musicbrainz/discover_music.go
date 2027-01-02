@@ -26,7 +26,8 @@ type discoverMusicRow struct {
 	Aliases          []struct {
 		Name string `json:"name"`
 	} `json:"aliases"`
-	Releases []discoverMusicRelease `json:"releases"`
+	PrimaryType string                 `json:"primary-type"`
+	Releases    []discoverMusicRelease `json:"releases"`
 }
 
 type discoverMusicRelease struct {
@@ -115,6 +116,7 @@ func (row discoverMusicRow) record(kind, artist string) (*catalog.Record, error)
 	if len(row.ArtistCredit) == 0 || artist != "" && !discoverHasCredit(row.ArtistCredit, id) {
 		return nil, errInvalidDiscoverResponse
 	}
+	r.ReleaseType = knownReleaseType(row.PrimaryType)
 	r.Artist, _, _ = projectDiscoverCredits(row.ArtistCredit)
 	for _, credit := range row.ArtistCredit[:min(len(row.ArtistCredit), maxArtistCredits)] {
 		if !validDiscoverID(credit.Artist.ID) {
@@ -132,6 +134,15 @@ func (row discoverMusicRow) record(kind, artist string) (*catalog.Record, error)
 		}
 	}
 	return r, nil
+}
+
+// knownReleaseType keeps only the types clients have a word for.
+func knownReleaseType(s string) string {
+	switch s {
+	case "Album", "EP", "Single", "Broadcast", "Other":
+		return s
+	}
+	return ""
 }
 
 // firstAlbum prefers the earliest official release that isn't a compilation
