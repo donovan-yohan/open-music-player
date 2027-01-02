@@ -33,7 +33,7 @@ func (s *Selections) RecordingsByArtist(ctx context.Context, artist string, limi
 
 // The builder orders row IDs by decreasing evidence, then input position.
 func (idx *Index) postings(ctx context.Context, token string, limit int, ids map[string]int64) ([]catalog.Record, error) {
-	rows, err := idx.db.QueryContext(ctx, `SELECT `+fields+` FROM entity e WHERE e.id IN
+	rows, err := idx.db.QueryContext(ctx, `SELECT `+idx.columns+` FROM entity e WHERE e.id IN
  (SELECT rowid FROM terms WHERE terms MATCH ? ORDER BY rowid LIMIT ?) ORDER BY e.id`, `"`+token+`"`, limit)
 	if err != nil {
 		return nil, err

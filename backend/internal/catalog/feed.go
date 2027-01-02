@@ -18,8 +18,10 @@ import (
 
 const (
 	FeedFormat        = "soundq-catalog-v1"
+	TracklistFormat   = "soundq-tracklists-v1"
 	MusicBrainzSchema = 31
 	maxLine           = 1 << 20
+	maxTracklistLine  = 16 << 20 // a whole box set
 )
 
 type Header struct {
@@ -34,16 +36,29 @@ type Header struct {
 // The consumer stages records privately until Read verifies the final receipt.
 type Feed struct {
 	Header
-	Count  int64
-	Digest string
-	reader *bufio.Reader
-	hash   hash.Hash
+	Count   int64
+	Digest  string
+	reader  *bufio.Reader
+	hash    hash.Hash
+	maxLine int
 }
 
-func NewFeed(r io.Reader) (*Feed, error) {
-	f := &Feed{reader: bufio.NewReaderSize(r, maxLine+1), hash: sha256.New()}
+func NewFeed(r io.Reader) (*Feed, error) { return newFeed(r, FeedFormat, maxLine) }
+
+// NewTracklistFeed reads editions and their tracks, exported from the same
+// mirror as a catalog snapshot. Read its rows with Lines.
+func NewTracklistFeed(r io.Reader) (*Feed, error) {
+	f, err := newFeed(r, TracklistFormat, maxTracklistLine)
+	if err == nil && f.Kind != "snapshot" {
+		err = errors.New("tracklists come only as a complete snapshot")
+	}
+	return f, err
+}
+
+func newFeed(r io.Reader, format string, maxLine int) (*Feed, error) {
+	f := &Feed{reader: bufio.NewReaderSize(r, maxLine+1), hash: sha256.New(), maxLine: maxLine}
 	b, err := f.line()
-	if err != nil || decodeLine(b, &f.Header) != nil || f.Format != FeedFormat || f.Schema != MusicBrainzSchema || f.AsOf.IsZero() || f.Sequence <= 0 ||
+	if err != nil || decodeLine(b, &f.Header) != nil || f.Format != format || f.Schema != MusicBrainzSchema || f.AsOf.IsZero() || f.Sequence <= 0 ||
 		!(f.Kind == "snapshot" && f.From == 0 || f.Kind == "delta" && f.From > 0 && f.From < f.Sequence) {
 		return nil, errors.New("invalid catalog publication header")
 	}
@@ -53,7 +68,7 @@ func NewFeed(r io.Reader) (*Feed, error) {
 
 func (f *Feed) line() ([]byte, error) {
 	b, err := f.reader.ReadSlice('\n')
-	if err != nil || len(b) > maxLine || !utf8.Valid(b) {
+	if err != nil || len(b) > f.maxLine || !utf8.Valid(b) {
 		return nil, errors.New("missing, truncated or oversized catalog line")
 	}
 	return b, nil
@@ -72,6 +87,20 @@ func decodeLine(b []byte, v any) error {
 }
 
 func (f *Feed) Read(stage func(Record) error) error {
+	return f.Lines(func(b []byte) error {
+		var row Record
+		if decodeLine(b, &row) != nil || !row.valid(f.Kind == "delta") {
+			return fmt.Errorf("invalid catalog row %d", f.Count+1)
+		}
+		if err := stage(row); err != nil {
+			return fmt.Errorf("stage catalog row %d: %w", f.Count+1, err)
+		}
+		return nil
+	})
+}
+
+// Lines passes on each row as written. A row is only valid until the next one.
+func (f *Feed) Lines(stage func([]byte) error) error {
 	for {
 		b, err := f.line()
 		if err != nil {
@@ -92,12 +121,8 @@ func (f *Feed) Read(stage func(Record) error) error {
 				return nil
 			}
 		}
-		var row Record
-		if decodeLine(b, &row) != nil || !row.valid(f.Kind == "delta") {
-			return fmt.Errorf("invalid catalog row %d", f.Count+1)
-		}
-		if err := stage(row); err != nil {
-			return fmt.Errorf("stage catalog row %d: %w", f.Count+1, err)
+		if err := stage(b); err != nil {
+			return err
 		}
 		f.hash.Write(b)
 		f.Count++

@@ -20,7 +20,10 @@ import (
 	"github.com/openmusicplayer/backend/internal/catalog"
 )
 
-const format = "soundq-metadata-v1"
+const (
+	format          = "soundq-metadata-v1"
+	tracklistFormat = "soundq-tracklists-v1"
+)
 
 var errInvalid = errors.New("invalid SoundQ metadata index")
 
@@ -31,6 +34,11 @@ type Info struct {
 	Albums     int64  `json:"albums"`
 	Songs      int64  `json:"songs"`
 	FeedSHA256 string `json:"feedSha256"`
+
+	// All zero in a file without tracklists.
+	Editions         int64  `json:"editions,omitempty"`
+	Tracks           int64  `json:"tracks,omitempty"`
+	TracklistsSHA256 string `json:"tracklistsSha256,omitempty"`
 }
 
 type Receipt struct {
@@ -40,8 +48,9 @@ type Receipt struct {
 }
 
 type Index struct {
-	db   *sql.DB
-	info Info
+	db      *sql.DB
+	info    Info
+	columns string // what a search reads of each row
 }
 
 func (idx *Index) Close() error { return idx.db.Close() }
@@ -95,7 +104,31 @@ func Open(ctx context.Context, path string) (*Index, error) {
 		return nil, errInvalid
 	}
 	m.AsOf = asOf.UTC()
-	return &Index{db: db, info: m}, nil
+	idx := &Index{db: db, info: m, columns: fields + ",NULL"}
+	if err := idx.openTracklists(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return idx, nil
+}
+
+// openTracklists leaves out a part this reader doesn't know. The rest of the
+// file is still good, and MusicBrainz can answer for the editions.
+func (idx *Index) openTracklists(ctx context.Context) error {
+	var known bool
+	if err := idx.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='tracklist_manifest')`).Scan(&known); err != nil || !known {
+		return err
+	}
+	var version, feed string
+	var editions, tracks int64
+	if err := idx.db.QueryRowContext(ctx, `SELECT format,editions,tracks,feed FROM tracklist_manifest WHERE id=1`).Scan(&version, &editions, &tracks, &feed); err != nil {
+		return fmt.Errorf("read tracklist manifest: %w", err)
+	}
+	if version == tracklistFormat {
+		idx.info.Editions, idx.info.Tracks, idx.info.TracklistsSHA256 = editions, tracks, feed
+		idx.columns = fields + ",e.release_type"
+	}
+	return nil
 }
 
 func checksum(ctx context.Context, path string) (string, int64, error) {

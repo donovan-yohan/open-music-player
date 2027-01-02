@@ -27,7 +27,7 @@ import (
 	"github.com/openmusicplayer/backend/internal/storage"
 )
 
-const usage = "catalog-admin status | build-index -file SNAPSHOT -sha256 HEX -out NEW_FILE | verify-index -file INDEX -sha256 HEX | refresh [-bootstrap] | neighbors -mbid UUID | import (-file PATH | -file - -sha256 HEX) [-replace-at SEQUENCE] | prepare -file LIST.tsv -root DIR -out NEW_DIR | publish-set -file REVIEW -sha256 HEX -rights REF -expires RFC3339 [-allow-save] | publish -file MP3 -mbid UUID -source-id UUID -sha256 HEX -rights REF -expires RFC3339 [-allow-save] | revoke -mbid UUID -source-id UUID"
+const usage = "catalog-admin status | build-index -file SNAPSHOT -sha256 HEX [-tracklists FILE -tracklists-sha256 HEX] -out NEW_FILE | verify-index -file INDEX -sha256 HEX | refresh [-bootstrap] | neighbors -mbid UUID | import (-file PATH | -file - -sha256 HEX) [-replace-at SEQUENCE] | prepare -file LIST.tsv -root DIR -out NEW_DIR | publish-set -file REVIEW -sha256 HEX -rights REF -expires RFC3339 [-allow-save] | publish -file MP3 -mbid UUID -source-id UUID -sha256 HEX -rights REF -expires RFC3339 [-allow-save] | revoke -mbid UUID -source-id UUID"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -45,7 +45,7 @@ func run(ctx context.Context, args []string, env func(string) string, in io.Read
 		fmt.Fprintln(out, radioUsage)
 		return nil
 	}
-	var path, mbid, id, digest, rights, expiry, root, output string
+	var path, mbid, id, digest, rights, expiry, root, output, tracklists, tracklistsDigest string
 	var replace int64
 	var save, bootstrap bool
 	flags := flag.NewFlagSet("catalog-admin", flag.ContinueOnError)
@@ -60,6 +60,8 @@ func run(ctx context.Context, args []string, env func(string) string, in io.Read
 		flags.StringVar(&digest, "sha256", "", "independent lower-case SHA-256 of the input file")
 		if command == "build-index" {
 			flags.StringVar(&output, "out", "", "new metadata index, outside the serving path")
+			flags.StringVar(&tracklists, "tracklists", "", "absolute path to the editions and tracks exported from the same mirror")
+			flags.StringVar(&tracklistsDigest, "tracklists-sha256", "", "independent lower-case SHA-256 of the tracklists file")
 		}
 	case "refresh":
 		flags.BoolVar(&bootstrap, "bootstrap", false, "initialize an empty catalog from a verified mirror")
@@ -108,8 +110,8 @@ func run(ctx context.Context, args []string, env func(string) string, in io.Read
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	if command == "build-index" || command == "verify-index" {
-		if !validPin(digest) {
-			return errors.New("expected -sha256 for the complete input file")
+		if !validPin(digest) || tracklists != "" && !validPin(tracklistsDigest) || tracklists == "" && tracklistsDigest != "" {
+			return errors.New("expected a -sha256 for each complete input file")
 		}
 		file, err := regularInput(path, false)
 		if err != nil {
@@ -118,7 +120,16 @@ func run(ctx context.Context, args []string, env func(string) string, in io.Read
 		defer file.Close()
 		var receipt metadataindex.Receipt
 		if command == "build-index" {
-			receipt, err = metadataindex.Build(ctx, output, pinExport(file, digest))
+			var editions io.Reader
+			if tracklists != "" {
+				input, err := regularInput(tracklists, false)
+				if err != nil {
+					return err
+				}
+				defer input.Close()
+				editions = pinExport(input, tracklistsDigest)
+			}
+			receipt, err = metadataindex.BuildWithTracklists(ctx, output, pinExport(file, digest), editions)
 		} else {
 			receipt, err = metadataindex.Verify(ctx, path, digest)
 		}

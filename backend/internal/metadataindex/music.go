@@ -52,7 +52,7 @@ func (idx *Index) Music(ctx context.Context, s catalog.Search) (catalog.Page, er
 const artistList = 2000
 
 func (s *Selections) byArtist(ctx context.Context, kind, artist string, limit int) ([]catalog.Hit, error) {
-	rows, err := s.index.db.QueryContext(ctx, `SELECT `+fields+` FROM entity e WHERE e.id IN
+	rows, err := s.index.db.QueryContext(ctx, `SELECT `+s.index.columns+` FROM entity e WHERE e.id IN
  (SELECT rowid FROM terms WHERE terms MATCH ? ORDER BY rowid LIMIT ?)
  ORDER BY e.weight DESC,e.released DESC,e.title,e.mbid LIMIT ?`, `"`+artistToken(prefix(kind), artist)+`"`, artistList, limit)
 	if err != nil {

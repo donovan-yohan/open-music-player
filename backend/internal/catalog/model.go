@@ -54,7 +54,7 @@ type Record struct {
 	SourceURLs   []string `json:"sourceUrls,omitempty"`
 	Weight       int      `json:"weight,omitempty"`
 	Deleted      bool     `json:"deleted,omitempty"`
-	ReleaseType  string   `json:"-"` // of an album, when a provider said so in passing
+	ReleaseType  string   `json:"-"` // of an album, when the provider or the metadata file said so in passing
 }
 
 type Entry struct {
@@ -64,6 +64,8 @@ type Entry struct {
 	SourceID string `json:"sourceId,omitempty"` // an authorized full stream, never an upload match
 	CanSave  bool   `json:"canSave"`
 	Reason   string `json:"reason,omitempty"`
+
+	ReleaseType string `json:"-"` // of an album, when it came with the row
 }
 
 type Revision struct {

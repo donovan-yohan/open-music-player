@@ -88,14 +88,15 @@ func scan(rows interface{ Scan(...any) error }, ids map[string]int64) (catalog.R
 	var id int64
 	var mbid, credits, group []byte
 	var aliases string
+	var releaseType sql.NullString
 	if err := rows.Scan(&id, &r.Kind, &mbid, &r.Title, &r.Artist, &credits, &r.Album, &group, &r.Version, &r.DurationMS,
-		&r.ReleaseDate, &r.Weight, &aliases); err != nil {
+		&r.ReleaseDate, &r.Weight, &aliases, &releaseType); err != nil {
 		return r, err
 	}
 	if len(mbid) != 16 || len(credits)%16 != 0 || len(credits) > 128*16 || len(group) != 0 && len(group) != 16 {
 		return r, errInvalid
 	}
-	r.MBID = uuid.UUID(mbid).String()
+	r.MBID, r.ReleaseType = uuid.UUID(mbid).String(), releaseType.String
 	if ids != nil {
 		ids[r.MBID] = id
 	}
@@ -217,7 +218,7 @@ func (idx *Index) lanes(ctx context.Context, ids map[string]int64, lanes ...lane
 		args = append(args, l.match, l.limit)
 	}
 	rows, err := idx.db.QueryContext(ctx, `WITH candidates(rowid) AS (`+strings.Join(parts, " UNION ")+`)
-SELECT `+fields+` FROM candidates c JOIN entity e ON e.id=c.rowid`, args...)
+SELECT `+idx.columns+` FROM candidates c JOIN entity e ON e.id=c.rowid`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +233,7 @@ func readHits(rows *sql.Rows, ids map[string]int64) ([]catalog.Hit, error) {
 		if err != nil {
 			return nil, err
 		}
-		hits = append(hits, catalog.Hit{Record: r, Entry: catalog.Entry{Identity: r.Identity}})
+		hits = append(hits, catalog.Hit{Record: r, Entry: catalog.Entry{Identity: r.Identity, ReleaseType: r.ReleaseType}})
 	}
 	return hits, rows.Err()
 }
@@ -261,7 +262,7 @@ func (s *Selections) Recent(ctx context.Context, artists []string, from, through
 		args = append(args, u[:], start, end, limit+1)
 	}
 	rows, err := idx.db.QueryContext(ctx, `WITH found AS (`+strings.Join(parts, " UNION ")+`)
-SELECT `+fields+` FROM found f JOIN entity e ON e.id=f.entity ORDER BY f.day DESC,f.entity LIMIT ?`, append(args, limit+1)...)
+SELECT `+idx.columns+` FROM found f JOIN entity e ON e.id=f.entity ORDER BY f.day DESC,f.entity LIMIT ?`, append(args, limit+1)...)
 	if err != nil {
 		return Page{}, err
 	}

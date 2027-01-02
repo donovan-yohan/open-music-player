@@ -64,7 +64,7 @@ func (idx *Index) SourceRecord(ctx context.Context, kind, mbid, ref string) (cat
 	if digest != idx.info.FeedSHA256 {
 		return catalog.Record{}, catalog.ErrChanged
 	}
-	row := idx.db.QueryRowContext(ctx, `SELECT `+fields+` FROM entity e WHERE e.id=?`, id)
+	row := idx.db.QueryRowContext(ctx, `SELECT `+idx.columns+` FROM entity e WHERE e.id=?`, id)
 	record, err := scan(row, nil)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && (record.Kind != kind || record.MBID != mbid) {
 		return catalog.Record{}, catalog.ErrChanged
