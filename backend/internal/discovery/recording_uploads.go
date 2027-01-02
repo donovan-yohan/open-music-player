@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/text/unicode/norm"
 
+	"github.com/openmusicplayer/backend/internal/download"
 	"github.com/openmusicplayer/backend/internal/preview"
 )
 
@@ -54,7 +55,8 @@ type RecordingUpload struct {
 	score int
 }
 
-// UploadProvider reports whether one provider answered.
+// UploadProvider reports whether one provider answered. One that refused part of
+// a search as a bot has failed, though what it did return is still listed.
 type UploadProvider struct {
 	Provider string `json:"provider"`
 	Status   string `json:"status"` // "ok" or "failed"
@@ -79,70 +81,100 @@ func UploadQuery(facts RecordingFacts) string {
 	return strings.TrimSpace(facts.Artists[0] + " " + facts.Title)
 }
 
+// SettledFacts returns what is known about the recording once the providers have
+// answered: its facts, and the one upload MusicBrainz ties to it, if any.
+type SettledFacts func() (facts RecordingFacts, link string)
+
 // SearchUploads looks for uploads of one recording. An empty provider asks both.
-// Automatic marks the upload the server would pick itself, which it can only
-// know from its own query across both providers, or from link: the one upload
-// MusicBrainz ties to this recording.
-func (s *Service) SearchUploads(ctx context.Context, facts RecordingFacts, query, provider, link string) RecordingUploads {
+// It starts from facts and compares with settled, so a caller can begin before a
+// slow catalog answers. Copy-protected uploads are left out. Automatic marks the
+// upload the server would pick itself. It knows that only from its own query
+// across both providers, or from MusicBrainz's link.
+func (s *Service) SearchUploads(ctx context.Context, facts RecordingFacts, query, provider string, settled SettledFacts) RecordingUploads {
 	providers := []string{"youtube", "soundcloud"}
 	if provider != "" {
 		providers = []string{provider}
 	}
-	found := s.SearchSources(ctx, query, providers, recordingUploadLimit)
-	result := RecordingUploads{Uploads: compareUploads(facts, link, found.Results)}
+	found, known := s.searchUploads(ctx, query, providers, recordingUploadLimit, worthReading(facts))
+	facts, link := settled()
+	s.checkUploads(ctx, known, found.Results, worthReading(facts))
+	if onSoundCloud(link) {
+		if _, read := known[link]; !read {
+			known[link] = s.UploadAccess(ctx, link)
+		}
+	}
+	if !known.open(link) {
+		link = ""
+	}
+	result := RecordingUploads{Uploads: compareUploads(facts, link, found.Results, known)}
 	for _, name := range providers {
 		status := ProviderStatusFailed
 		for _, summary := range found.Providers {
-			if summary.Provider == name && summary.Status == ProviderStatusOK {
+			if summary.Provider == name && summary.Status == ProviderStatusOK && !summary.refused {
 				status = ProviderStatusOK
 			}
 		}
 		result.Providers = append(result.Providers, UploadProvider{Provider: name, Status: status})
 	}
-	if link == "" && provider == "" && query == UploadQuery(facts) && len(result.Uploads) > 0 {
-		result.Uploads[0].Automatic = result.Uploads[0].Fit == FitLikely
+	if link == "" && provider == "" && matchText(query) == matchText(UploadQuery(facts)) {
+		for i, upload := range result.Uploads {
+			if upload.Fit == FitLikely && known.open(upload.URL) {
+				result.Uploads[i].Automatic = true
+				break
+			}
+		}
 	}
 	return result
 }
 
-// ReadUpload describes the one upload behind a link the listener pasted.
-func (s *Service) ReadUpload(ctx context.Context, facts RecordingFacts, provider, sourceURL, link string) RecordingUploads {
-	result := RecordingUploads{Providers: []UploadProvider{{Provider: provider, Status: ProviderStatusFailed}}, Uploads: []RecordingUpload{}}
-	reader := uploadReader(s.providers[provider])
-	if reader == nil {
-		return result
+// worthReading picks the uploads a listener may well choose.
+func worthReading(facts RecordingFacts) func(Candidate) bool {
+	return func(candidate Candidate) bool {
+		return automaticallyMatchable(facts) && recordingMatchRank(facts, candidate) > 0 ||
+			describeUpload(facts, candidate, uploadAddress(candidate)).Fit != FitOther
 	}
+}
+
+// ReadUpload describes the one upload behind a link the listener pasted. The
+// error is download.ErrProtectedSource for one that can't be downloaded.
+func (s *Service) ReadUpload(ctx context.Context, provider, sourceURL string, settled SettledFacts) (RecordingUploads, error) {
+	result := RecordingUploads{Providers: []UploadProvider{{Provider: provider, Status: ProviderStatusFailed}}, Uploads: []RecordingUpload{}}
 	timeout := s.perProviderTimeout
 	if provider == "soundcloud" {
 		timeout = s.soundCloudTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	candidate, err := reader.readUpload(ctx, sourceURL)
+	candidate, err := s.readTrack(ctx, provider, sourceURL)
+	if errors.Is(err, download.ErrProtectedSource) {
+		return result, download.ErrProtectedSource
+	}
 	if err != nil {
-		return result
+		return result, nil
 	}
 	// A short or shared link resolves to its own address. Keep what was read.
-	if uploadKey(candidate) == "" {
+	if uploadAddress(candidate) == "" {
 		candidate.SourceURL = sourceURL
 	}
-	result.Uploads = compareUploads(facts, link, []Candidate{candidate})
+	facts, link := settled()
+	result.Uploads = compareUploads(facts, link, []Candidate{candidate}, nil)
 	if len(result.Uploads) > 0 {
 		result.Providers[0].Status = ProviderStatusOK
 	}
-	return result
+	return result, nil
 }
 
 // compareUploads labels and orders provider results. It drops only results that
-// are not one upload, such as a channel, and repeats of the same upload.
-func compareUploads(facts RecordingFacts, link string, candidates []Candidate) []RecordingUpload {
+// are not one upload, such as a channel, repeats, and uploads known to be
+// protected.
+func compareUploads(facts RecordingFacts, link string, candidates []Candidate, known uploadAccess) []RecordingUpload {
 	searchable := automaticallyMatchable(facts)
 	uploads := []RecordingUpload{}
 	at := make(map[string]int)
 	ruledOut := make(map[string]bool)
 	for _, candidate := range candidates {
-		key := uploadKey(candidate)
-		if key == "" {
+		key := uploadAddress(candidate)
+		if key == "" || known[key] == AccessProtected {
 			continue
 		}
 		upload := describeUpload(facts, candidate, key)
@@ -188,14 +220,6 @@ func fitOrder(fit UploadFit) int {
 func automaticallyMatchable(facts RecordingFacts) bool {
 	return facts.Version == "" && facts.LengthMs > 0 && len(facts.Artists) > 0 && matchText(facts.Artists[0]) != "" &&
 		recordingTitle(facts.Title, creditedNames(facts.Artists)) != "" && !versionLabel.MatchString(norm.NFKC.String(facts.Title))
-}
-
-func uploadKey(candidate Candidate) string {
-	key := preview.SourceKey(candidate.Provider, candidate.SourceURL)
-	if canonical, ok := canonicalEvidenceURL(key); ok {
-		return canonical
-	}
-	return key
 }
 
 func describeUpload(facts RecordingFacts, candidate Candidate, key string) RecordingUpload {
@@ -289,37 +313,4 @@ func firstMissing(words, known []string) string {
 		}
 	}
 	return ""
-}
-
-// linkReader is a provider that can describe one upload by its address.
-type linkReader interface {
-	readUpload(ctx context.Context, sourceURL string) (Candidate, error)
-}
-
-func uploadReader(provider Provider) linkReader {
-	switch p := provider.(type) {
-	case *combinedProvider:
-		for _, surface := range p.providers {
-			if reader := uploadReader(surface); reader != nil {
-				return reader
-			}
-		}
-	case *romajiProvider:
-		return uploadReader(p.Provider)
-	case linkReader:
-		return p
-	}
-	return nil
-}
-
-func (p *YTDLPProvider) readUpload(ctx context.Context, sourceURL string) (Candidate, error) {
-	out, err := p.runCommand(ctx, p.metadataCommandArgs(sourceURL))
-	if err != nil {
-		return Candidate{}, err
-	}
-	found := p.candidatesFromOutput(string(out), 1)
-	if len(found) == 0 {
-		return Candidate{}, errors.New("yt-dlp returned no upload")
-	}
-	return found[0], nil
 }

@@ -13,6 +13,21 @@ const (
 // before it counts as another take.
 const RecordingLengthToleranceMs = 3000
 
+// ErrReplaced ends a download that a newer choice for the same song replaced.
+var ErrReplaced error = replacedError{}
+
+type replacedError struct{}
+
+func (replacedError) Error() string   { return "a newer choice for this song replaced this download" }
+func (replacedError) Retryable() bool { return false }
+
+// UploadUsedError refuses an upload that the account's Library already has as
+// another song. One upload is one track, so the new song would replace the old.
+type UploadUsedError struct{ RecordingMBID, Title string }
+
+func (e *UploadUsedError) Error() string { return `this upload is already saved as "` + e.Title + `"` }
+func (*UploadUsedError) Retryable() bool { return false }
+
 // Recording is the catalog song a job was asked for. The server resolves it when
 // the job is created and it travels with the job, so a retry, a restart or the
 // provider's own title cannot change what is saved.

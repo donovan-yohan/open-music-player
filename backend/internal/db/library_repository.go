@@ -266,6 +266,10 @@ func (r *LibraryRepository) GetUserLibrary(ctx context.Context, userID uuid.UUID
 // AddTrackToLibrary adds a visible track to a user's library. Unknown and
 // foreign IDs are indistinguishable, including if a stale membership exists.
 func (r *LibraryRepository) AddTrackToLibrary(ctx context.Context, userID uuid.UUID, trackID int64) (*LibraryEntry, error) {
+	return addTrackToLibrary(ctx, r.db, userID, trackID)
+}
+
+func addTrackToLibrary(ctx context.Context, q trackQueryRower, userID uuid.UUID, trackID int64) (*LibraryEntry, error) {
 	const query = `
 		WITH visible_track AS (
 			SELECT id FROM tracks WHERE id = $2 AND (private_owner_id IS NULL OR private_owner_id = $1)
@@ -279,7 +283,7 @@ func (r *LibraryRepository) AddTrackToLibrary(ctx context.Context, userID uuid.U
 		SELECT added.added_at FROM visible_track LEFT JOIN added ON TRUE
 	`
 	var addedAt sql.NullTime
-	err := r.db.QueryRowContext(ctx, query, userID, trackID).Scan(&addedAt)
+	err := q.QueryRowContext(ctx, query, userID, trackID).Scan(&addedAt)
 	if err != nil {
 		var pgErr *pq.Error
 		if errors.Is(err, sql.ErrNoRows) ||

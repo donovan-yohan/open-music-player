@@ -217,13 +217,15 @@ func (wp *WorkerPool) processJob(ctx context.Context, workerID int, job *Downloa
 
 	progressFn := func(progress int) {
 		job.Progress = progress
-		if err := wp.queue.UpdateStatus(ctx, job.ID, job.Status, progress, ""); err != nil {
-			log.Printf("Worker %d: failed to update progress: %v", workerID, err)
-		}
 		if wp.lifecycle != nil {
-			if err := wp.lifecycle.Sync(ctx, job); err != nil {
+			if err := wp.lifecycle.Sync(ctx, job); errors.Is(err, ErrReplaced) {
+				return // The queue already shows it as ended.
+			} else if err != nil {
 				log.Printf("Worker %d: failed to mirror progress for job %s: %v", workerID, job.ID, err)
 			}
+		}
+		if err := wp.queue.UpdateStatus(ctx, job.ID, job.Status, progress, ""); err != nil {
+			log.Printf("Worker %d: failed to update progress: %v", workerID, err)
 		}
 	}
 

@@ -78,10 +78,13 @@ func TestDefaultRelease(t *testing.T) {
 		release("album-late", "g-album", "Album", "2004-01-01", false),
 		release("album", "g-album", "Album", "2003-01-01", false),
 	}}
-	for group, want := range map[string]string{"": "album", "g-album": "album", "g-single": "single", "g-hits": "hits", "gone": "album"} {
+	for group, want := range map[string]string{"": "album", "g-album": "album", "g-single": "single", "g-hits": "hits"} {
 		if got := song.DefaultRelease(group); got == nil || got.ReleaseMBID != want {
 			t.Errorf("DefaultRelease(%q) = %+v, want %s", group, got, want)
 		}
+	}
+	if got := song.DefaultRelease("another album"); got != nil {
+		t.Errorf("the song moved to %+v", got)
 	}
 	if got := (&RecordingIdentity{}).DefaultRelease(""); got != nil {
 		t.Errorf("a recording on no release got %+v", got)

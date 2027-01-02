@@ -44,17 +44,20 @@ var (
 )
 
 type recordingUploadFinder interface {
-	SearchUploads(ctx context.Context, facts discovery.RecordingFacts, query, provider, link string) discovery.RecordingUploads
-	ReadUpload(ctx context.Context, facts discovery.RecordingFacts, provider, sourceURL, link string) discovery.RecordingUploads
+	SearchUploads(ctx context.Context, facts discovery.RecordingFacts, query, provider string, settled discovery.SettledFacts) discovery.RecordingUploads
+	ReadUpload(ctx context.Context, provider, sourceURL string, settled discovery.SettledFacts) (discovery.RecordingUploads, error)
+	UploadAccess(ctx context.Context, sourceURL string) discovery.UploadAccess
 }
 
 type recordingDownloads interface {
 	FindRecordingDownload(ctx context.Context, userID uuid.UUID, mbid, sourceURL string) (db.RecordingDownload, error)
 	CreateRecordingDownload(ctx context.Context, userID uuid.UUID, candidate download.SourceCandidate, reason string) (db.RecordingDownload, error)
+	EndRecordingDownload(ctx context.Context, userID uuid.UUID, jobID, reason string) error
 }
 
 type recordingEnqueuer interface {
 	EnsureSourceCandidateWithID(ctx context.Context, jobID, userID string, candidate download.SourceCandidate, mbRecordingID *string) (*download.DownloadJob, error)
+	EndJob(ctx context.Context, jobID string, cause error) error
 }
 
 // RecordingAddHandlers lets a listener find and add audio for a known song. The
@@ -125,7 +128,7 @@ func (h *RecordingAddHandlers) GetUploads(w http.ResponseWriter, r *http.Request
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), recordingSourceBudget)
 	defer cancel()
-	song, err := h.song(ctx, id, uuid.Nil, query.Get("indexRef"), true)
+	song, settled, err := h.songForUploads(ctx, id, query.Get("indexRef"))
 	if err != nil {
 		writeRecordingAddError(w, r, err)
 		return
@@ -133,15 +136,53 @@ func (h *RecordingAddHandlers) GetUploads(w http.ResponseWriter, r *http.Request
 	var found discovery.RecordingUploads
 	if pasted.SourceURL != "" {
 		text = pasted.SourceURL
-		found = h.Uploads.ReadUpload(ctx, song.facts, pasted.Provider, pasted.SourceURL, song.link)
+		if found, err = h.Uploads.ReadUpload(ctx, pasted.Provider, pasted.SourceURL, settled); err != nil {
+			writeRecordingAddError(w, r, err)
+			return
+		}
 	} else {
 		text = cmp.Or(text, discovery.UploadQuery(song.facts))
-		found = h.Uploads.SearchUploads(ctx, song.facts, text, provider, song.link)
+		found = h.Uploads.SearchUploads(ctx, song.facts, text, provider, settled)
 	}
 	writeRecordingAddJSON(w, http.StatusOK, recordingUploadsResponse{
 		Recording: recordingFactsResponse{MBID: song.MBID, Title: song.Title, Artist: song.Artist, DurationMs: song.LengthMs},
 		Query:     text, Providers: found.Providers, Uploads: found.Uploads,
 	})
+}
+
+// songForUploads returns as soon as the song's title, artist and length are
+// known. If the metadata index has them, a busy MusicBrainz delays nothing:
+// settled updates song with its answer, and its upload link, if that has arrived.
+func (h *RecordingAddHandlers) songForUploads(ctx context.Context, id uuid.UUID, indexRef string) (*recordingSong, discovery.SettledFacts, error) {
+	row := h.indexed(ctx, id, indexRef)
+	type answer struct {
+		song recordingSong
+		err  error
+	}
+	music := make(chan answer, 1)
+	go func() {
+		song, err := h.song(ctx, id, uuid.Nil, row, true)
+		music <- answer{song, err}
+	}()
+	song := indexedSong(h.Music, row)
+	known := song.Title != "" && len(song.facts.Artists) > 0 && song.LengthMs > 0
+	if !known {
+		got := <-music
+		if got.err != nil {
+			return nil, nil, got.err
+		}
+		song = got.song
+	}
+	return &song, func() (discovery.RecordingFacts, string) {
+		select {
+		case got := <-music:
+			if got.err == nil {
+				song = got.song
+			}
+		default:
+		}
+		return song.facts, song.link
+	}, nil
 }
 
 // uploadsQuery takes each parameter once. A blank one is the same as none.
@@ -194,11 +235,13 @@ func (h *RecordingAddHandlers) Add(w http.ResponseWriter, r *http.Request) {
 		writeErrorResponse(w, http.StatusServiceUnavailable, "DOWNLOAD_UNAVAILABLE", "download processing is unavailable")
 		return
 	}
-	ctx := r.Context()
-	// Answer a repeat before asking anyone else. It must work while they are down.
-	state, err := h.Downloads.FindRecordingDownload(ctx, user, id.String(), picked.SourceURL)
-	if err == nil && state == (db.RecordingDownload{}) {
-		state, err = h.create(ctx, user, id, picked, editionRaw, indexRef)
+	state, job, err := h.start(r.Context(), user, id, picked, editionRaw, indexRef)
+	if err == nil && state.TrackID == 0 && job.Status == download.StatusFailed {
+		// The worker's last write reached the queue and not the row. Settle the row
+		// and start again.
+		if err = h.Downloads.EndRecordingDownload(r.Context(), user, job.ID, job.Error); err == nil {
+			state, job, err = h.start(r.Context(), user, id, picked, editionRaw, indexRef)
+		}
 	}
 	if err != nil {
 		writeRecordingAddError(w, r, err)
@@ -208,28 +251,51 @@ func (h *RecordingAddHandlers) Add(w http.ResponseWriter, r *http.Request) {
 		writeRecordingAddJSON(w, http.StatusOK, recordingAddResponse{TrackID: state.TrackID, RecordingMBID: id.String()})
 		return
 	}
-	// The row is durable, so a failure here leaves a job that a repeat or a restart
-	// picks up. Ensure is atomic: it never queues one job twice.
 	saved := state.Download
-	job, err := h.Queue.EnsureSourceCandidateWithID(ctx, saved.Job.ID, user.String(), saved.Candidate, nil)
-	if err != nil {
-		writeRecordingAddError(w, r, err)
-		return
-	}
 	writeRecordingAddJSON(w, http.StatusCreated, recordingAddResponse{
 		JobID: job.ID, Status: job.Status, RecordingMBID: id.String(),
 		Chosen: saved.Candidate.Recording.Chosen, Missing: saved.Candidate.Recording.Missing(),
 	})
 }
 
+// start finds the song in the Library, or its download, or creates one.
+func (h *RecordingAddHandlers) start(ctx context.Context, user, id uuid.UUID, picked download.SourceCandidate, editionRaw, indexRef string) (db.RecordingDownload, *download.DownloadJob, error) {
+	// Answer a repeat before asking anyone else. It must work while they are down.
+	state, err := h.Downloads.FindRecordingDownload(ctx, user, id.String(), picked.SourceURL)
+	if err == nil && !state.Found() {
+		state, err = h.create(ctx, user, id, picked, editionRaw, indexRef)
+	}
+	if err != nil || state.TrackID != 0 {
+		return state, nil, err
+	}
+	for _, old := range state.Replaced {
+		if err := h.Queue.EndJob(ctx, old, download.ErrReplaced); err != nil {
+			// The row has ended, so the worker will refuse the job and say why.
+			logger.Default().WithComponent("recording_add").Error(ctx, "End a replaced download failed", nil, err)
+		}
+	}
+	// The row is durable, so a failure here leaves a job that a repeat or a restart
+	// picks up. Ensure is atomic: it never queues one job twice.
+	job, err := h.Queue.EnsureSourceCandidateWithID(ctx, state.Download.Job.ID, user.String(), state.Download.Candidate, nil)
+	return state, job, err
+}
+
 func (h *RecordingAddHandlers) create(ctx context.Context, user, id uuid.UUID, picked download.SourceCandidate, editionRaw, indexRef string) (db.RecordingDownload, error) {
 	// A provider may use up the whole lookup. Saving has its own time.
 	lookup, cancel := context.WithTimeout(ctx, recordingSourceBudget)
 	defer cancel()
+	access := make(chan discovery.UploadAccess, 1)
+	if picked.SourceURL != "" {
+		go func() { access <- h.Uploads.UploadAccess(lookup, picked.SourceURL) }()
+	}
 	edition, _ := uuid.Parse(editionRaw)
-	song, err := h.song(lookup, id, edition, indexRef, picked.SourceURL == "")
+	song, err := h.song(lookup, id, edition, h.indexed(lookup, id, indexRef), picked.SourceURL == "")
 	if err != nil {
 		return db.RecordingDownload{}, err
+	}
+	// The listener may still try an upload that nobody could check.
+	if picked.SourceURL != "" && <-access == discovery.AccessProtected {
+		return db.RecordingDownload{}, download.ErrProtectedSource
 	}
 	reason := "upload chosen by the listener for a catalog recording"
 	song.Chosen = download.ChosenListener
@@ -245,15 +311,18 @@ func (h *RecordingAddHandlers) create(ctx context.Context, user, id uuid.UUID, p
 	return h.Downloads.CreateRecordingDownload(ctx, user, picked, reason)
 }
 
-// match picks what GetUploads marks automatic for the same song.
+// match picks what GetUploads marks automatic for the same song: the first match
+// that can be downloaded.
 func (h *RecordingAddHandlers) match(ctx context.Context, song recordingSong) (download.SourceCandidate, error) {
 	if song.video {
 		return download.SourceCandidate{}, errNoSource
 	}
-	if song.link != "" {
+	if song.link != "" && h.Uploads.UploadAccess(ctx, song.link) == discovery.AccessOpen {
 		return chosenUpload(song.link)
 	}
-	found := h.Uploads.SearchUploads(ctx, song.facts, discovery.UploadQuery(song.facts), "", "")
+	found := h.Uploads.SearchUploads(ctx, song.facts, discovery.UploadQuery(song.facts), "", func() (discovery.RecordingFacts, string) {
+		return song.facts, ""
+	})
 	at := slices.IndexFunc(found.Uploads, func(u discovery.RecordingUpload) bool { return u.Automatic })
 	switch {
 	case at >= 0:
@@ -266,18 +335,22 @@ func (h *RecordingAddHandlers) match(ctx context.Context, song recordingSong) (d
 	return download.SourceCandidate{}, errNoSource
 }
 
-// song resolves a recording's facts: the named release's tracklist, then the
-// recording itself, each from cache when it can, then the row of the metadata
-// index the client came from. A fact nobody could confirm stays empty. linked
-// asks for MusicBrainz's own upload link, which a tracklist does not carry.
-func (h *RecordingAddHandlers) song(ctx context.Context, id, edition uuid.UUID, indexRef string, linked bool) (recordingSong, error) {
-	var indexed catalog.Record
+// indexed reads the metadata index row the client came from. A stale or foreign
+// reference is only a lost hint.
+func (h *RecordingAddHandlers) indexed(ctx context.Context, id uuid.UUID, indexRef string) catalog.Record {
 	if h.Index != nil && indexRef != "" {
-		// A stale or foreign reference is only a lost hint.
 		if row, err := h.Index.SourceRecord(ctx, catalog.Song, id.String(), indexRef); err == nil {
-			indexed = row
+			return row
 		}
 	}
+	return catalog.Record{}
+}
+
+// song resolves a recording's facts: the named release's tracklist, then the
+// recording itself, each from cache when it can, then the indexed row. A fact
+// nobody could confirm stays empty. linked asks for MusicBrainz's own upload
+// link, which a tracklist does not carry.
+func (h *RecordingAddHandlers) song(ctx context.Context, id, edition uuid.UUID, indexed catalog.Record, linked bool) (recordingSong, error) {
 	music, cancel := context.WithTimeout(ctx, recordingIdentityBudget)
 	defer cancel()
 	var onEdition, recording *musicbrainz.RecordingIdentity
@@ -421,7 +494,23 @@ func writeRecordingAddJSON(w http.ResponseWriter, status int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
+type uploadUsedResponse struct {
+	Code    string        `json:"code"`
+	Message string        `json:"message"`
+	UsedBy  usedRecording `json:"usedBy"`
+}
+
+type usedRecording struct {
+	RecordingMBID string `json:"recordingMbid"`
+	Title         string `json:"title"`
+}
+
 func writeRecordingAddError(w http.ResponseWriter, r *http.Request, err error) {
+	var used *download.UploadUsedError
+	if errors.As(err, &used) {
+		writeRecordingAddJSON(w, http.StatusConflict, uploadUsedResponse{"UPLOAD_ALREADY_USED", used.Error(), usedRecording{used.RecordingMBID, used.Title}})
+		return
+	}
 	for _, known := range []struct {
 		err    error
 		status int
@@ -431,6 +520,7 @@ func writeRecordingAddError(w http.ResponseWriter, r *http.Request, err error) {
 		{errSourcesUnavailable, http.StatusServiceUnavailable, "SOURCES_UNAVAILABLE"},
 		{errNoSource, http.StatusConflict, "NO_SOURCE_FOUND"},
 		{errEditionMismatch, http.StatusBadRequest, "EDITION_MISMATCH"},
+		{download.ErrProtectedSource, http.StatusBadRequest, "PROTECTED_LINK"},
 		{errRecordingNotFound, http.StatusNotFound, "RECORDING_NOT_FOUND"},
 	} {
 		if errors.Is(err, known.err) {

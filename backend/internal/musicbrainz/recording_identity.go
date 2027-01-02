@@ -158,15 +158,16 @@ func (r *RecordingIdentity) Release(edition string) *RecordingRelease {
 }
 
 // DefaultRelease picks the placement to save when the listener named none. group
-// is the album they saw, if known. Within one album DefaultEdition decides, so a
-// song is saved from the edition its release page opens.
+// is the album they saw, if known: a song is never moved to another one, and the
+// list may be cut before that album. Within one album DefaultEdition decides, so
+// a song is saved from the edition its release page opens.
 func (r *RecordingIdentity) DefaultRelease(group string) *RecordingRelease {
 	groups := make(map[string][]DiscoverEdition)
 	for _, release := range r.Releases {
 		groups[release.ReleaseGroupMBID] = append(groups[release.ReleaseGroupMBID], release.DiscoverEdition)
 	}
-	if seen, ok := groups[group]; ok {
-		groups = map[string][]DiscoverEdition{group: seen}
+	if group != "" {
+		groups = map[string][]DiscoverEdition{group: groups[group]}
 	}
 	rank := func(release *RecordingRelease) int {
 		switch {
