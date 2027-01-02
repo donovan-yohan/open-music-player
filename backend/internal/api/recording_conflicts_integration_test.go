@@ -3,11 +3,13 @@ package api
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,10 +19,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 
+	"github.com/openmusicplayer/backend/internal/auth"
 	"github.com/openmusicplayer/backend/internal/db"
 	"github.com/openmusicplayer/backend/internal/download"
 	"github.com/openmusicplayer/backend/internal/musicbrainz"
+	"github.com/openmusicplayer/backend/internal/storage"
 )
 
 // Another song on the fixture release.
@@ -189,7 +194,7 @@ func TestAPickReplacesTheSavedCopy(t *testing.T) {
 			f.mustExec(`WITH p AS (INSERT INTO playlists(user_id, name) VALUES ($1, 'mine') RETURNING id)
 				INSERT INTO playlist_tracks(playlist_id, track_id, position) SELECT id, $2, 7 FROM p`, user, old)
 		}
-		// This one mirrors a playlist elsewhere, and its next sync would put the old upload back.
+		// This one mirrors a playlist elsewhere.
 		f.mustExec(`WITH p AS (INSERT INTO playlists(user_id, name) VALUES ($1, 'followed') RETURNING id),
 			t AS (INSERT INTO playlist_tracks(playlist_id, track_id, position) SELECT id, $2, 0 FROM p),
 			b AS (INSERT INTO playlist_source_bindings(playlist_id, user_id, provider, provider_playlist_id, canonical_url) SELECT id, $1, 'youtube', 'list', 'https://example.test/list' FROM p RETURNING id)
@@ -201,7 +206,6 @@ func TestAPickReplacesTheSavedCopy(t *testing.T) {
 		if before.playlist != "followed0 mine7" {
 			t.Fatalf("playlists = %q", before.playlist)
 		}
-		before.playlist = "mine7"
 
 		job := hold(f, right)
 		if f.owned(f.account) != old || f.audio(old) != wrong {
@@ -216,7 +220,7 @@ func TestAPickReplacesTheSavedCopy(t *testing.T) {
 		if after := where(f, f.account, track); after != before || !after.liked {
 			t.Errorf("place = %+v, was %+v", after, before)
 		}
-		f.count(`playlist_tracks t JOIN playlists p ON p.id = t.playlist_id WHERE p.name = 'followed' AND t.track_id = $1`, 1, old)
+		f.count(`playlist_source_entries WHERE track_id = $1`, 1, track)
 		if now := where(f, f.other, old); now != others || f.owned(f.other) != old {
 			t.Errorf("another account's copy changed: %+v, was %+v", now, others)
 		}
@@ -251,6 +255,223 @@ func TestAPickReplacesTheSavedCopy(t *testing.T) {
 			t.Errorf("trackId %d, want %d", f.owned(f.account), old)
 		}
 	})
+}
+
+// play asks for audio the way a player does. Every stored object is there, so a
+// refusal is about the account.
+func (f *addFixture) play(user uuid.UUID, tracks ...int64) int {
+	f.t.Helper()
+	body, err := json.Marshal(map[string]any{"trackIds": tracks})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/playback/urls", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	NewPlaybackHandlers(db.NewTrackRepository(f.db), db.NewLibraryRepository(f.db), everyObject{}).
+		CreatePlaybackURLs(w, r.WithContext(context.WithValue(r.Context(), auth.UserContextKey, &auth.UserContext{UserID: user})))
+	return w.Code
+}
+
+type everyObject struct{}
+
+func (everyObject) StatObject(context.Context, string) (*storage.ObjectInfo, error) {
+	return &storage.ObjectInfo{Size: 1, ContentType: "audio/mpeg"}, nil
+}
+
+func (everyObject) PresignGetObject(_ context.Context, key string, _ time.Duration) (string, error) {
+	return "https://objects.invalid/" + key, nil
+}
+
+// Whatever held the old copy has to play afterwards.
+func TestAReplacedCopyLeavesNothingSilent(t *testing.T) {
+	library := func(f *addFixture) *db.LibraryRepository { return db.NewLibraryRepository(f.db) }
+	track := func(f *addFixture, verified bool) (id int64) {
+		t.Helper()
+		if err := f.db.QueryRow(`INSERT INTO tracks(identity_hash, title, storage_key, mb_recording_id, mb_verified) VALUES ($1, 'upload', 'key', CASE WHEN $3 THEN $2::uuid END, $3) RETURNING id`,
+			uuid.NewString(), popOff, verified).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	save := func(f *addFixture, id int64) {
+		t.Helper()
+		if _, err := library(f).AddTrackToLibrary(t.Context(), f.account, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pick := func(f *addFixture, id int64) {
+		t.Helper()
+		song := download.Recording{MBID: popOff, Title: "Pop Off Pop Off", Artist: "KiiiKiii", Chosen: download.ChosenListener}
+		if err := library(f).SaveRecording(t.Context(), f.account, "", id, song); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.owned(f.account); got != id {
+			t.Fatalf("the song is track %d, want the pick %d", got, id)
+		}
+	}
+	rows := func(f *addFixture, list int64) (ids []int64) {
+		t.Helper()
+		var places string
+		if err := f.db.QueryRow(`SELECT array_agg(track_id ORDER BY position), string_agg(position::text, ',' ORDER BY position) FROM playlist_tracks WHERE playlist_id = $1`, list).
+			Scan(pq.Array(&ids), &places); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix("0,1,2,3,4,5", places) {
+			t.Errorf("positions = %s", places)
+		}
+		if code := f.play(f.account, ids...); code != http.StatusOK {
+			t.Errorf("playlist %v does not play: %d", ids, code)
+		}
+		return ids
+	}
+	entries := func(f *addFixture, binding int64) (ids []int64) {
+		t.Helper()
+		if err := f.db.QueryRow(`SELECT array_agg(track_id ORDER BY source_order) FROM playlist_source_entries WHERE source_binding_id = $1`, binding).Scan(pq.Array(&ids)); err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+
+	t.Run("a playlist from elsewhere, also after its next sync", func(t *testing.T) {
+		f := newAddFixture(t)
+		other, old, next := track(f, false), track(f, false), track(f, false)
+		save(f, other)
+		pick(f, old)
+		list := f.playlist(other, old)
+		var job string
+		var binding, entry, item int64
+		if err := f.db.QueryRow(`INSERT INTO playlist_source_bindings(playlist_id, user_id, provider, provider_playlist_id, canonical_url) VALUES ($1, $2, 'youtube', 'list', 'https://example.test/list') RETURNING id`,
+			list, f.account).Scan(&binding); err != nil {
+			t.Fatal(err)
+		}
+		f.mustExec(`INSERT INTO playlist_source_entries(source_binding_id, provider_entry_id, track_id, source_order) VALUES ($1, 'first', $2, 0), ($1, 'second', $3, 1)`, binding, other, old)
+		if err := f.db.QueryRow(`SELECT id FROM playlist_source_entries WHERE provider_entry_id = 'second'`).Scan(&entry); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.QueryRow(`INSERT INTO playlist_import_jobs(id, user_id, playlist_id, source_url, status, max_items) VALUES ($1, $2, $3, 'https://example.test/list', 'complete', 10) RETURNING id`,
+			uuid.NewString(), f.account, list).Scan(&job); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.QueryRow(`INSERT INTO playlist_import_items(import_job_id, source_index, playlist_position, source_id, source_url, title, status, track_id, playlist_source_entry_id, source_bound)
+			VALUES ($1, 2, 1, 'second', 'https://example.test/second', 'upload', 'imported', $2, $3, TRUE) RETURNING id`, job, old, entry).Scan(&item); err != nil {
+			t.Fatal(err)
+		}
+
+		pick(f, next)
+		if got := rows(f, list); !slices.Equal(got, []int64{other, next}) {
+			t.Errorf("playlist = %v, want %v", got, []int64{other, next})
+		}
+		f.count(`user_library WHERE user_id = $1`, 2, f.account)
+		f.count(`playlist_import_items WHERE id = $1 AND track_id = $2`, 1, item, next)
+
+		// Sync now sends each entry back with the track it had.
+		had := entries(f, binding)
+		if err := db.NewPlaylistSourceRepository(f.db).ApplyResolvedMapping(t.Context(), &db.PlaylistSourceBinding{
+			PlaylistID: list, UserID: f.account, Provider: "youtube", ProviderPlaylistID: "list", CanonicalURL: "https://example.test/list",
+		}, []db.ResolvedPlaylistSourceEntry{{ProviderEntryID: "second", TrackID: had[1], SourceOrder: 0}, {ProviderEntryID: "first", TrackID: had[0], SourceOrder: 1}}); err != nil {
+			t.Fatal(err)
+		}
+		if got := rows(f, list); !slices.Equal(got, []int64{next, other}) {
+			t.Errorf("playlist after a sync = %v, want %v", got, []int64{next, other})
+		}
+
+		// Importing that link once more brings the old upload back as what it is, and the pick stays the song.
+		save(f, old)
+		if got := f.owned(f.account); got != next {
+			t.Errorf("after another import the song is track %d, want %d", got, next)
+		}
+	})
+	t.Run("their own playlist that has both", func(t *testing.T) {
+		f := newAddFixture(t)
+		old, next, other := track(f, false), track(f, false), track(f, false)
+		pick(f, old)
+		save(f, next)
+		save(f, other)
+		list := f.playlist(old, other, next)
+		pick(f, next)
+		if got := rows(f, list); !slices.Equal(got, []int64{other, next}) {
+			t.Errorf("playlist = %v, want %v", got, []int64{other, next})
+		}
+	})
+	t.Run("two verified copies", func(t *testing.T) {
+		f := newAddFixture(t)
+		one, two, next := track(f, true), track(f, true), track(f, false)
+		save(f, one)
+		save(f, two)
+		list := f.playlist(one, two)
+		pick(f, next)
+		if got := rows(f, list); !slices.Equal(got, []int64{next}) {
+			t.Errorf("playlist = %v, want %v", got, []int64{next})
+		}
+	})
+	// A mix is cut to one file's exact sound, so that file stays for it.
+	for _, verified := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a saved mix, verified=%t", verified), func(t *testing.T) {
+			f := newAddFixture(t)
+			old, next, third := track(f, verified), track(f, false), track(f, false)
+			save(f, old)
+			if !verified {
+				pick(f, old)
+			}
+			list := f.playlist(old)
+			mixes := NewMixPlanHandlers(db.NewMixPlanRepository(f.db))
+			plan := func(user uuid.UUID) int {
+				r := httptest.NewRequest(http.MethodPost, "/api/v1/mix-plans", strings.NewReader(fmt.Sprintf(
+					`{"schemaVersion":1,"name":"Mine","clips":[{"clipId":"c","queueItemId":"q","trackId":%d,"sourceStartMs":0,"sourceEndMs":60000,"timelineStartMs":0,"gainDb":0}]}`, old)))
+				w := httptest.NewRecorder()
+				mixes.CreateMixPlan(w, r.WithContext(context.WithValue(r.Context(), auth.UserContextKey, &auth.UserContext{UserID: user})))
+				return w.Code
+			}
+			if code := plan(f.account); code != http.StatusCreated {
+				t.Fatalf("save the mix = %d", code)
+			}
+			for _, id := range []int64{next, third, next} {
+				pick(f, id)
+				if got := rows(f, list); !slices.Equal(got, []int64{id}) {
+					t.Errorf("playlist = %v, want %v", got, []int64{id})
+				}
+				if play, again := f.play(f.account, old), plan(f.account); play != http.StatusOK || again != http.StatusCreated {
+					t.Errorf("the mix's audio = %d, saving it again = %d", play, again)
+				}
+				f.count(`user_library WHERE user_id = $1`, 2, f.account)
+			}
+			pick(f, old)
+			f.count(`user_library WHERE user_id = $1`, 1, f.account)
+		})
+	}
+	t.Run("only their own mix", func(t *testing.T) {
+		f := newAddFixture(t)
+		old, next := track(f, false), track(f, false)
+		pick(f, old)
+		f.mustExec(`INSERT INTO mix_plans(id, user_id, name, payload) VALUES ($1, $2, 'Theirs', jsonb_build_object('clips', jsonb_build_array(jsonb_build_object('trackId', $3::bigint))))`, uuid.NewString(), f.other, old)
+		pick(f, next)
+		f.count(`user_library WHERE user_id = $1`, 1, f.account)
+	})
+}
+
+// Going back to an earlier upload keeps the names typed last.
+func TestAPickKeepsTheNamesTypedLast(t *testing.T) {
+	f := newAddFixture(t)
+	wrong, right := f.upload("WrongPick01", 120, nil), f.upload("RightPick01", 141.3, nil)
+	f.run()
+	swap := func(link string) int64 {
+		t.Helper()
+		return f.wait(f.account, f.request(f.account, map[string]any{"url": link}, http.StatusCreated).JobID)
+	}
+	edit := func(track int64, title string) {
+		t.Helper()
+		if w := f.put(f.account, fmt.Sprintf("tracks/%d/metadata-override", track), `{"title":`+title+`,"artist":null,"album":null}`); w.Code != http.StatusOK {
+			t.Fatalf("edit = %d %s", w.Code, w.Body)
+		}
+	}
+	edit(swap(wrong), `"First Words"`)
+	edit(swap(right), `"Newest Words"`)
+	swap(wrong)
+	wantFields(t, f.song(f.account), map[string]any{"title": "Newest Words", "artist": "KiiiKiii", "source_url": wrong})
+	edit(f.owned(f.account), `null`)
+	swap(right)
+	wantFields(t, f.song(f.account), map[string]any{"title": "Pop Off Pop Off", "source_url": right})
+	f.count(`track_metadata_overrides WHERE user_id = $1`, 1, f.account)
 }
 
 // After a restart a client knows a download only from these answers.

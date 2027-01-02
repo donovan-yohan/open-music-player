@@ -179,42 +179,89 @@ func (r *LibraryRepository) SaveRecording(ctx context.Context, userID uuid.UUID,
 
 // replaceCopies puts a track where the account has other copies of a song: in the
 // Library since the same day, with its like and the names they typed, and in their
-// own playlists. A playlist that follows one elsewhere keeps that one's upload.
+// playlists. One from elsewhere takes the pick too, and its next sync keeps it. A
+// copy that a saved mix uses stays in the Library, because a mix is cut to one
+// file's exact sound.
 func replaceCopies(ctx context.Context, tx *sql.Tx, userID uuid.UUID, mbid string, trackID int64) error {
-	for {
-		owned, err := ownedRecordings(ctx, tx, userID, []string{mbid})
-		old := owned[mbid]
-		if err != nil || old == 0 || old == trackID {
-			return err
-		}
-		for _, statement := range []string{
-			`INSERT INTO track_metadata_overrides (user_id, track_id, title, artist, album, recording)
-				SELECT user_id, $3, title, artist, album, recording FROM track_metadata_overrides WHERE user_id = $1 AND track_id = $2
-				ON CONFLICT (user_id, track_id) DO NOTHING`,
-			`WITH old AS (DELETE FROM track_favorites WHERE user_id = $1 AND track_id = $2 RETURNING created_at)
-				INSERT INTO track_favorites (user_id, track_id, created_at) SELECT $1, $3, created_at FROM old
-				ON CONFLICT (user_id, track_id) DO NOTHING`,
-			// Other playlist writers lock the playlist first.
-			`WITH mine AS MATERIALIZED (
-				SELECT p.id FROM playlists p WHERE p.user_id = $1
-				  AND EXISTS (SELECT 1 FROM playlist_tracks t WHERE t.playlist_id = p.id AND t.track_id = $2)
-				  AND NOT EXISTS (SELECT 1 FROM playlist_tracks t WHERE t.playlist_id = p.id AND t.track_id = $3)
-				  AND NOT EXISTS (SELECT 1 FROM playlist_source_bindings b JOIN playlist_source_entries e ON e.source_binding_id = b.id
-					WHERE b.playlist_id = p.id AND e.track_id = $2)
-				ORDER BY p.id FOR UPDATE
-			), swapped AS (
-				UPDATE playlist_tracks t SET track_id = $3 FROM mine WHERE t.playlist_id = mine.id AND t.track_id = $2 RETURNING t.playlist_id
-			)
-			UPDATE playlists SET updated_at = NOW() WHERE id IN (SELECT playlist_id FROM swapped)`,
-			`WITH old AS (DELETE FROM user_library WHERE user_id = $1 AND track_id = $2 RETURNING added_at)
-				INSERT INTO user_library (user_id, track_id, added_at) SELECT $1, $3, added_at FROM old
-				ON CONFLICT (user_id, track_id) DO NOTHING`,
-		} {
-			if _, err := tx.ExecContext(ctx, statement, userID, old, trackID); err != nil {
-				return fmt.Errorf("replace track %d by %d: %w", old, trackID, err)
-			}
+	var copies []int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT array_agg(t.id ORDER BY o.recording IS NULL, t.id)
+		FROM user_library l
+		JOIN tracks t ON t.id = l.track_id AND t.private_owner_id IS NULL
+		LEFT JOIN track_metadata_overrides o ON o.user_id = l.user_id AND o.track_id = l.track_id
+		WHERE l.user_id = $1 AND t.id <> $3
+		  AND COALESCE(o.recording->>'mbid', CASE WHEN t.mb_verified THEN t.mb_recording_id::text END) = $2`, userID, mbid, trackID).Scan(pq.Array(&copies)); err != nil {
+		return fmt.Errorf("find copies to replace: %w", err)
+	}
+	for _, old := range copies {
+		if err := replaceCopy(ctx, tx, userID, old, trackID); err != nil {
+			return fmt.Errorf("replace track %d by %d: %w", old, trackID, err)
 		}
 	}
+	return nil
+}
+
+func replaceCopy(ctx context.Context, tx *sql.Tx, userID uuid.UUID, old, trackID int64) error {
+	for _, statement := range []string{
+		// Names left on a track that is not in the Library are older than these.
+		`WITH old AS (DELETE FROM track_metadata_overrides WHERE user_id = $1 AND track_id = $2 RETURNING title, artist, album, recording)
+			INSERT INTO track_metadata_overrides (user_id, track_id, title, artist, album, recording)
+			SELECT $1, $3, title, artist, album, recording FROM old
+			ON CONFLICT (user_id, track_id) DO UPDATE SET title = EXCLUDED.title, artist = EXCLUDED.artist, album = EXCLUDED.album, recording = EXCLUDED.recording
+			WHERE NOT EXISTS (SELECT 1 FROM user_library WHERE user_id = $1 AND track_id = $3)`,
+		`WITH old AS (DELETE FROM track_favorites WHERE user_id = $1 AND track_id = $2 RETURNING created_at)
+			INSERT INTO track_favorites (user_id, track_id, created_at) SELECT $1, $3, created_at FROM old
+			ON CONFLICT (user_id, track_id) DO NOTHING`,
+	} {
+		if _, err := tx.ExecContext(ctx, statement, userID, old, trackID); err != nil {
+			return err
+		}
+	}
+
+	// Other playlist writers lock the playlist first, then import items, then entries.
+	var playlists []int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT array_agg(id) FROM (
+			SELECT p.id FROM playlists p WHERE p.user_id = $1
+			  AND (EXISTS (SELECT 1 FROM playlist_tracks t WHERE t.playlist_id = p.id AND t.track_id = $2)
+			    OR EXISTS (SELECT 1 FROM playlist_source_bindings b JOIN playlist_source_entries e ON e.source_binding_id = b.id
+					WHERE b.playlist_id = p.id AND e.track_id = $2))
+			ORDER BY p.id FOR UPDATE) mine`, userID, old).Scan(pq.Array(&playlists)); err != nil {
+		return fmt.Errorf("lock playlists: %w", err)
+	}
+	if len(playlists) > 0 {
+		for _, statement := range []string{
+			`UPDATE playlist_import_items i SET track_id = $3, updated_at = NOW()
+				FROM playlist_source_entries e JOIN playlist_source_bindings b ON b.id = e.source_binding_id
+				WHERE b.playlist_id = ANY($1) AND e.track_id = $2 AND i.playlist_source_entry_id = e.id AND i.track_id = $2`,
+			`UPDATE playlist_source_entries e SET track_id = $3, updated_at = NOW()
+				FROM playlist_source_bindings b WHERE b.id = e.source_binding_id AND b.playlist_id = ANY($1) AND e.track_id = $2`,
+			// A playlist has a track once. Where the new one is already in, the old one leaves.
+			`WITH gone AS (
+				DELETE FROM playlist_tracks t WHERE t.playlist_id = ANY($1) AND t.track_id = $2
+				  AND EXISTS (SELECT 1 FROM playlist_tracks n WHERE n.playlist_id = t.playlist_id AND n.track_id = $3)
+				RETURNING t.playlist_id, t.position
+			) UPDATE playlist_tracks t SET position = t.position - 1 FROM gone WHERE t.playlist_id = gone.playlist_id AND t.position > gone.position`,
+			`UPDATE playlist_tracks SET track_id = $3 WHERE playlist_id = ANY($1) AND track_id = $2`,
+		} {
+			if _, err := tx.ExecContext(ctx, statement, pq.Array(playlists), old, trackID); err != nil {
+				return fmt.Errorf("update playlists: %w", err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE playlists SET updated_at = NOW() WHERE id = ANY($1)`, pq.Array(playlists)); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO user_library (user_id, track_id, added_at) SELECT user_id, $3, added_at FROM user_library WHERE user_id = $1 AND track_id = $2
+		ON CONFLICT (user_id, track_id) DO NOTHING`, userID, old, trackID); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `
+		DELETE FROM user_library WHERE user_id = $1 AND track_id = $2 AND NOT EXISTS (SELECT 1 FROM mix_plans m
+			WHERE m.user_id = $1 AND m.payload @> jsonb_build_object('clips', jsonb_build_array(jsonb_build_object('trackId', $2::bigint))))`, userID, old)
+	return err
 }
 
 // setTrackRecording keeps what the listener typed themselves, unless they typed
