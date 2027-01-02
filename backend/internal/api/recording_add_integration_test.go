@@ -631,10 +631,7 @@ func TestChosenSourceStaysWithItsAccount(t *testing.T) {
 	}
 	wantFields(t, f.song(f.other), savedPopOff)
 
-	// Having the song, another source changes nothing until it is removed.
-	if again := f.request(f.account, map[string]any{"url": third}, http.StatusOK); again.TrackID != mine {
-		t.Fatalf("already saved = %+v, want track %d", again, mine)
-	}
+	// Once it is removed, a song starts from nothing.
 	if w := f.delete(f.account, fmt.Sprintf("library/tracks/%d", mine)); w.Code >= 400 {
 		t.Fatalf("remove = %d %s", w.Code, w.Body)
 	}

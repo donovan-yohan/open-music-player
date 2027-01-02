@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -84,6 +85,47 @@ type GetJobResponse struct {
 	CreatedAt   string  `json:"created_at"`
 	StartedAt   *string `json:"started_at,omitempty"`
 	CompletedAt *string `json:"completed_at,omitempty"`
+	// Recording is the catalog song that the download was asked for. Without it a
+	// client that has restarted could only show a link.
+	Recording *jobRecording `json:"recording,omitempty"`
+}
+
+type jobRecording struct {
+	MBID        string `json:"mbid"`
+	Title       string `json:"title"`
+	Artist      string `json:"artist,omitempty"`
+	Album       string `json:"album,omitempty"`
+	EditionMBID string `json:"editionMbid,omitempty"`
+	CoverArtURL string `json:"coverArtUrl,omitempty"`
+	DurationMs  int    `json:"durationMs,omitempty"`
+	Chosen      string `json:"chosen"`
+}
+
+func jobResponse(job *download.DownloadJob) GetJobResponse {
+	stamp := func(at *time.Time) *string {
+		if at == nil {
+			return nil
+		}
+		text := at.Format("2006-01-02T15:04:05Z")
+		return &text
+	}
+	resp := GetJobResponse{
+		JobID:       job.ID,
+		Status:      job.Status,
+		Progress:    job.Progress,
+		Error:       job.Error,
+		URL:         job.URL,
+		SourceType:  job.SourceType,
+		TrackID:     job.TrackID,
+		CreatedAt:   *stamp(&job.CreatedAt),
+		StartedAt:   stamp(job.StartedAt),
+		CompletedAt: stamp(job.CompletedAt),
+	}
+	if r := job.Recording; r != nil {
+		resp.Recording = &jobRecording{MBID: r.MBID, Title: r.Title, Artist: r.Artist, Album: r.Album,
+			EditionMBID: r.EditionMBID, CoverArtURL: r.CoverArtURL, DurationMs: r.LengthMs, Chosen: r.Chosen}
+	}
+	return resp
 }
 
 // CreateDownload handles POST /api/v1/downloads
@@ -196,27 +238,7 @@ func (h *DownloadHandlers) GetJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := GetJobResponse{
-		JobID:      job.ID,
-		Status:     job.Status,
-		Progress:   job.Progress,
-		Error:      job.Error,
-		URL:        job.URL,
-		SourceType: job.SourceType,
-		TrackID:    job.TrackID,
-		CreatedAt:  job.CreatedAt.Format("2006-01-02T15:04:05Z"),
-	}
-
-	if job.StartedAt != nil {
-		startedAt := job.StartedAt.Format("2006-01-02T15:04:05Z")
-		resp.StartedAt = &startedAt
-	}
-	if job.CompletedAt != nil {
-		completedAt := job.CompletedAt.Format("2006-01-02T15:04:05Z")
-		resp.CompletedAt = &completedAt
-	}
-
-	writeDownloadJSON(w, http.StatusOK, resp)
+	writeDownloadJSON(w, http.StatusOK, jobResponse(job))
 }
 
 // GetUserJobs handles GET /api/v1/downloads
@@ -238,25 +260,7 @@ func (h *DownloadHandlers) GetUserJobs(w http.ResponseWriter, r *http.Request) {
 		if job.Replaced() {
 			continue // the listener picked another upload; only that one is theirs to follow
 		}
-		resp := GetJobResponse{
-			JobID:      job.ID,
-			Status:     job.Status,
-			Progress:   job.Progress,
-			Error:      job.Error,
-			URL:        job.URL,
-			SourceType: job.SourceType,
-			TrackID:    job.TrackID,
-			CreatedAt:  job.CreatedAt.Format("2006-01-02T15:04:05Z"),
-		}
-		if job.StartedAt != nil {
-			startedAt := job.StartedAt.Format("2006-01-02T15:04:05Z")
-			resp.StartedAt = &startedAt
-		}
-		if job.CompletedAt != nil {
-			completedAt := job.CompletedAt.Format("2006-01-02T15:04:05Z")
-			resp.CompletedAt = &completedAt
-		}
-		responses = append(responses, resp)
+		responses = append(responses, jobResponse(job))
 	}
 
 	writeDownloadJSON(w, http.StatusOK, map[string]interface{}{

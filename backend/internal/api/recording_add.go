@@ -275,7 +275,7 @@ func (h *RecordingAddHandlers) start(ctx context.Context, user, id uuid.UUID, pi
 	if err == nil && !state.Found() {
 		state, err = h.create(ctx, user, id, picked, editionRaw, indexRef)
 	}
-	if err != nil || state.TrackID != 0 {
+	if err != nil {
 		return state, nil, err
 	}
 	for _, old := range state.Replaced {
@@ -283,6 +283,9 @@ func (h *RecordingAddHandlers) start(ctx context.Context, user, id uuid.UUID, pi
 			// The row has ended, so the worker will refuse the job and say why.
 			logger.Default().WithComponent("recording_add").Error(ctx, "End a replaced download failed", nil, err)
 		}
+	}
+	if state.TrackID != 0 {
+		return state, nil, nil
 	}
 	// The row is durable, so a failure here leaves a job that a repeat or a restart
 	// picks up. Ensure is atomic: it never queues one job twice.

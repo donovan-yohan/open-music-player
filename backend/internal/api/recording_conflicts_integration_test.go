@@ -138,11 +138,135 @@ func TestNewestPickWins(t *testing.T) {
 			t.Fatal(err)
 		}
 		settle(t, f, old, latest, right)
-		// Once a pick is saved, another one changes nothing.
-		if again := f.request(f.account, map[string]any{"url": wrong}, http.StatusOK); again.TrackID != f.owned(f.account) {
-			t.Errorf("pick after saving = %+v", again)
+	})
+}
+
+// A listener fixes a bad recording by choosing another upload for the song.
+func TestAPickReplacesTheSavedCopy(t *testing.T) {
+	type place struct {
+		added    time.Time
+		liked    bool
+		playlist string
+	}
+	where := func(f *addFixture, user uuid.UUID, track int64) (p place) {
+		t.Helper()
+		if err := f.db.QueryRow(`SELECT l.added_at, EXISTS (SELECT 1 FROM track_favorites WHERE user_id = $1 AND track_id = $2),
+			(SELECT string_agg(p.name || p.position, ' ' ORDER BY p.name) FROM (SELECT l.name, t.position, t.track_id FROM playlists l
+				JOIN playlist_tracks t ON t.playlist_id = l.id WHERE l.user_id = $1) p WHERE p.track_id = $2)
+			FROM user_library l WHERE l.user_id = $1 AND l.track_id = $2`, user, track).Scan(&p.added, &p.liked, &p.playlist); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	start := func(t *testing.T) (f *addFixture, wrong, right string, track int64) {
+		f = newAddFixture(t)
+		wrong, right = f.upload("WrongPick01", 120, nil), f.upload("RightPick01", 141.3, nil)
+		f.run()
+		return f, wrong, right, f.wait(f.account, f.request(f.account, map[string]any{"url": wrong}, http.StatusCreated).JobID)
+	}
+	hold := func(f *addFixture, link string) recordingAddResponse {
+		t.Helper()
+		f.mark("RightPick01.held")
+		job := f.request(f.account, map[string]any{"url": link}, http.StatusCreated)
+		for deadline := time.Now().Add(10 * time.Second); len(f.recorded("attempts")) < 2 && time.Now().Before(deadline); {
+			time.Sleep(20 * time.Millisecond)
+		}
+		return job
+	}
+	release := func(f *addFixture) {
+		t.Helper()
+		if err := os.Remove(filepath.Join(f.dir, "RightPick01.held")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("in its place, once it is here", func(t *testing.T) {
+		f, wrong, right, old := start(t)
+		f.wait(f.other, f.request(f.other, map[string]any{"url": wrong}, http.StatusCreated).JobID)
+		for _, user := range []uuid.UUID{f.account, f.other} {
+			f.mustExec(`UPDATE user_library SET added_at = '2026-01-02T03:04:05Z' WHERE user_id = $1`, user)
+			f.mustExec(`INSERT INTO track_favorites(user_id, track_id) VALUES ($1, $2)`, user, old)
+			f.mustExec(`WITH p AS (INSERT INTO playlists(user_id, name) VALUES ($1, 'mine') RETURNING id)
+				INSERT INTO playlist_tracks(playlist_id, track_id, position) SELECT id, $2, 7 FROM p`, user, old)
+		}
+		// This one mirrors a playlist elsewhere, and its next sync would put the old upload back.
+		f.mustExec(`WITH p AS (INSERT INTO playlists(user_id, name) VALUES ($1, 'followed') RETURNING id),
+			t AS (INSERT INTO playlist_tracks(playlist_id, track_id, position) SELECT id, $2, 0 FROM p),
+			b AS (INSERT INTO playlist_source_bindings(playlist_id, user_id, provider, provider_playlist_id, canonical_url) SELECT id, $1, 'youtube', 'list', 'https://example.test/list' FROM p RETURNING id)
+			INSERT INTO playlist_source_entries(source_binding_id, provider_entry_id, track_id, source_order) SELECT id, 'entry', $2, 0 FROM b`, f.account, old)
+		if w := f.put(f.account, fmt.Sprintf("tracks/%d/metadata-override", old), `{"title":"My Title","artist":null,"album":null}`); w.Code != http.StatusOK {
+			t.Fatalf("edit = %d %s", w.Code, w.Body)
+		}
+		before, others := where(f, f.account, old), where(f, f.other, old)
+		if before.playlist != "followed0 mine7" {
+			t.Fatalf("playlists = %q", before.playlist)
+		}
+		before.playlist = "mine7"
+
+		job := hold(f, right)
+		if f.owned(f.account) != old || f.audio(old) != wrong {
+			t.Error("the old copy is gone before the new one is here")
+		}
+		release(f)
+		track := f.wait(f.account, job.JobID)
+		if track == old || f.owned(f.account) != track || f.audio(track) != right {
+			t.Fatalf("track %d plays %s; was %d", track, f.audio(track), old)
+		}
+		wantFields(t, f.song(f.account), map[string]any{"title": "My Title", "artist": "KiiiKiii", "source_url": right, "recording_mbid": popOff, "track_number": 3})
+		if after := where(f, f.account, track); after != before || !after.liked {
+			t.Errorf("place = %+v, was %+v", after, before)
+		}
+		f.count(`playlist_tracks t JOIN playlists p ON p.id = t.playlist_id WHERE p.name = 'followed' AND t.track_id = $1`, 1, old)
+		if now := where(f, f.other, old); now != others || f.owned(f.other) != old {
+			t.Errorf("another account's copy changed: %+v, was %+v", now, others)
+		}
+		for _, body := range []map[string]any{{}, {"url": right}} {
+			if again := f.request(f.account, body, http.StatusOK); again.TrackID != track {
+				t.Errorf("add %v = %+v, want track %d", body, again, track)
+			}
 		}
 	})
+	t.Run("not if it fails", func(t *testing.T) {
+		f, wrong, _, old := start(t)
+		job := f.request(f.account, map[string]any{"url": "https://www.youtube.com/watch?v=MissingPic1"}, http.StatusCreated)
+		if got := f.outcome(f.account, job.JobID); got.Status != download.StatusFailed {
+			t.Fatalf("job = %+v", got)
+		}
+		if f.owned(f.account) != old || f.audio(old) != wrong {
+			t.Error("the old copy is gone")
+		}
+		wantFields(t, f.song(f.account), savedPopOff)
+	})
+	t.Run("not if they pick the old one again", func(t *testing.T) {
+		f, wrong, right, old := start(t)
+		job := hold(f, right)
+		if back := f.request(f.account, map[string]any{"url": wrong}, http.StatusOK); back.TrackID != old {
+			t.Errorf("the saved pick = %+v, want track %d", back, old)
+		}
+		release(f)
+		if got := f.outcome(f.account, job.JobID); got.Status != download.StatusFailed || !strings.Contains(got.Error, "newer choice") {
+			t.Errorf("the pick they took back = %+v", got)
+		}
+		if f.owned(f.account) != old {
+			t.Errorf("trackId %d, want %d", f.owned(f.account), old)
+		}
+	})
+}
+
+// After a restart a client knows a download only from these answers.
+func TestDownloadsNameTheirSong(t *testing.T) {
+	f := newAddFixture(t)
+	job := f.request(f.account, map[string]any{"url": f.upload("PickedByMe1", 147, nil)}, http.StatusCreated)
+	if w := f.send(f.account, "downloads", map[string]any{"url": f.upload("PlainLink01", 147, nil)}); w.Code >= 300 {
+		t.Fatalf("plain link = %d %s", w.Code, w.Body)
+	}
+	const want = `"recording":{"mbid":"` + popOff + `","title":"Pop Off Pop Off","artist":"KiiiKiii","album":"WhyKiiiKiii","editionMbid":"` + digitalIssue +
+		`","coverArtUrl":"` + albumCover + `","durationMs":141285,"chosen":"listener"}`
+	for _, path := range []string{"downloads/" + job.JobID, "downloads"} {
+		if body := f.send(f.account, path, nil).Body.String(); strings.Count(body, `"recording"`) != 1 || !strings.Contains(body, want) {
+			t.Errorf("%s = %s", path, body)
+		}
+	}
 }
 
 // A download can arrive in the Library at the very moment of another request.
@@ -191,12 +315,20 @@ func TestArrivalsAndPicksTakeTurns(t *testing.T) {
 		}, func() {
 			state, pick = f.add.Downloads.CreateRecordingDownload(t.Context(), f.account, song(mbid, "RightPick01"), "test")
 		})
-		first := arrival == nil && state.TrackID == upload
-		replaced := errors.Is(arrival, download.ErrReplaced) && state.Download != nil && slices.Equal(state.Replaced, []string{old.Download.Job.ID})
-		if pick != nil || first == replaced {
+		if pick != nil || state.Download == nil || !slices.Equal(state.Replaced, []string{old.Download.Job.ID}) || arrival != nil && !errors.Is(arrival, download.ErrReplaced) {
 			t.Fatalf("round %d: arrival = %v; pick = %+v %v", round, arrival, state, pick)
 		}
-		saved[first]++
+		saved[arrival == nil]++
+		// Whichever came first, the pick is what stays.
+		right := track()
+		if err := library.SaveRecording(t.Context(), f.account, state.Download.Job.ID, right, *song(mbid, "RightPick01").Recording); err != nil {
+			t.Fatal(err)
+		}
+		owned, err := f.repo.Owned(t.Context(), f.account, []string{mbid})
+		if err != nil || owned[mbid] != right {
+			t.Fatalf("round %d: owned = %v %v, want %d", round, owned, err, right)
+		}
+		f.count(`user_library WHERE track_id = $1`, 0, upload)
 
 		one, two, shared := uuid.NewString(), uuid.NewString(), track()
 		var errs [2]error
