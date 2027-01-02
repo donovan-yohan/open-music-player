@@ -12,7 +12,11 @@ import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import com.soundq.android.data.ApiEndpoint
+import com.soundq.android.data.SecretTokens
+import com.soundq.android.data.SessionStore
 import com.soundq.android.playback.PlaybackSource
+import com.soundq.android.playback.SoundQLibraryService
 import com.soundq.android.product.ProductViewModel
 import mockwebserver3.Dispatcher
 import org.json.JSONArray
@@ -22,6 +26,8 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /** Discover through the product root, the signed-in client and loopback TLS. The ticket's examples, by number. */
 class DiscoverMusicJourneyTest {
@@ -858,6 +864,115 @@ class DiscoverMusicJourneyTest {
         capture("imports-after-retry")
     }
 
+    /** Nothing of the old screen is left but what it saved. [gone] is what else goes with it. */
+    private fun onceSaved(gone: () -> Unit, recreate: () -> Unit) {
+        val saved = object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
+            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityResumed(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
+            override fun onActivityPostSaveInstanceState(activity: Activity, state: Bundle) { (activity as MainActivity).viewModelStore.clear(); gone() }
+        }
+        app.registerActivityLifecycleCallbacks(saved)
+        try { recreate() } finally { app.unregisterActivityLifecycleCallbacks(saved) }
+    }
+    /**
+     * As after Android has killed the process: a new graph from what is on disk, a new playback service, and a new screen from
+     * what the old one saved. [meanwhile] happens with nothing of the app alive.
+     */
+    private fun restart(meanwhile: () -> Unit) {
+        val old = app.graph
+        val pool = Executors.newSingleThreadExecutor()
+        val next = try { pool.submit<AppGraph> { AppGraph(app, old.endpoint, app.fixtureClient, object : SessionStore {
+            private var kept: SecretTokens? = SecretTokens("synthetic-fixture-access", "synthetic-fixture-refresh", "fixture-account")
+            override fun load(endpoint: ApiEndpoint) = kept
+            override fun save(endpoint: ApiEndpoint, tokens: SecretTokens) { kept = tokens }
+            override fun clear() { kept = null }
+        }, app.fixtureClient) }.get(15, TimeUnit.SECONDS) } finally { pool.shutdown() }
+        val scenario = compose.activityRule.scenario
+        val service = android.content.Intent(app, SoundQLibraryService::class.java)
+        compose.runOnIdle { old.controller.close(); app.stopService(service) }
+        @Suppress("DEPRECATION") fun running() = (app.getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager)
+            .getRunningServices(20).any { it.service.className == SoundQLibraryService::class.java.name }
+        // A dead process has no audio output either. The old player closes its own a moment after the service has gone, and a
+        // process can have only one, so a new service that comes before that stays silent.
+        fun sounding() = Thread.getAllStackTraces().keys.any { it.name == "SoundQ-native-control" && it.isAlive }
+        val end = android.os.SystemClock.uptimeMillis() + 15_000
+        while (running() || sounding()) { check(android.os.SystemClock.uptimeMillis() < end) { "The old player is still there" }; Thread.sleep(50) }
+        // The screen is saved first. Everything else of the old app goes after that.
+        onceSaved({ old.close(); meanwhile(); app.graph = next; next.start() }) { scenario.recreate() }
+        until("signed in again", 20_000) { next.session.capture() != null }
+    }
+
+    /** A pick on another device finishes while this app is dead. What was queued goes on with the copy the Library has now. */
+    @Test fun aCopyReplacedWhileTheAppWasDeadStillPlaysFromTheSavedQueue() {
+        fun url(index: Int) = server.uploads().getJSONObject(index).getString("url")
+        fun recording(title: String) = server.rows("kiiikiii").let { rows -> (0 until rows.length()).map(rows::getJSONObject).first { it.optString("title") == title }.getString("mbid") }
+        // Both other songs have a finished download as well, and the one of Hey Hi that came first is still in the Library.
+        val before = server.savedElsewhere(recording("Hey Hi"), url(3))
+        val old = server.savedElsewhere(POP_OFF, url(0))
+        val last = server.savedElsewhere(recording("SWEET SOUR"), url(4))
+        server.fill(120)
+        libraryReads = 40 // Android's media browser takes seven small pages to walk through this many.
+        openWhyKiiiKiii()
+        var vm = model
+        fun queue() = vm.playback.value.queue.map { it.trackId }
+        // Songs another journey put in the queue by hand stay in it when an album starts.
+        compose.runOnIdle { vm.controller.clear() }
+        until("the queue is empty") { queue().isEmpty() }
+        tap(hasText("Play 3 songs") and hasClickAction())
+        until("three songs are queued", 20_000) { queue() == listOf(before, old, last) && vm.playback.value.isPlaying }
+        compose.runOnIdle { vm.controller.toggle() }
+        until("it is paused") { !vm.playback.value.isPlaying }
+        fun saved() = app.graph.directory.listFiles().orEmpty().filter { it.name.startsWith("queue-") }.flatMap { it.walk() }.filter { it.isFile }.joinToString { it.readText() }
+        until("the queue is on disk") { listOf("Hey Hi", "Pop Off Pop Off", "SWEET SOUR").all { it in saved() } }
+        Thread.sleep(1_000) // The pause is saved a moment later.
+
+        var new = 0L
+        var libraryBefore = 0; var urlsBefore = 0
+        // Tracks asked about one by one. Android's own media browser walks through the Library too, whenever it likes.
+        fun lookedUp() = server.sent("/library").drop(libraryBefore).mapNotNull { it.query["track_id"]?.toLong() }
+        restart {
+            new = server.savedElsewhere(POP_OFF, url(2)); assertNotEquals(old, new)
+            server.keepBoth(recording("Hey Hi"), url(5))
+            libraryBefore = server.sent("/library").size; urlsBefore = server.sent("/playback/urls").size
+        }
+        vm = model
+        until("the middle song is the new copy, in its own place", 20_000) { queue() == listOf(before, new, last) }
+        val state = vm.playback.value
+        assertEquals("The song that was paused is still the one", "Hey Hi", state.title); assertFalse(state.isPlaying)
+        waitFor(hasContentDescription("In Library: Pop Off Pop Off"), 20)
+        assertFalse("It was not removed", shown(popOffAdd))
+        assertFalse("Nobody here asked for it", shown(hasText("Replaced", substring = true)) || shown(hasText("Added", substring = true)))
+        assertTrue(app.graph.musicAdds.state.value.isEmpty())
+        Thread.sleep(1_500)
+        // Each is asked about once, or not at all when something else has shown the whole Library already.
+        assertTrue("${lookedUp()}", lookedUp().let { it.distinct() == it && (it - listOf(before, old, new)).isEmpty() })
+        assertTrue("No other read of the Library is ours", server.sent("/library").drop(libraryBefore).none { "has_metadata_override" in it.query.getValue("fields") && "track_id" !in it.query })
+        capture("queue-after-restart")
+        compose.runOnIdle { vm.controller.next() }
+        until("the middle song is next") { vm.playback.value.title == "Pop Off Pop Off" }
+        compose.runOnIdle { if (!vm.playback.value.playRequested) vm.controller.toggle() }
+        until("the new copy plays", 20_000) { vm.playback.value.let { it.isPlaying && it.title == "Pop Off Pop Off" } }
+        val asked = server.sent("/playback/urls").drop(urlsBefore).map { it.body!!.getJSONArray("trackIds").getLong(0) }
+        assertTrue("$asked", new in asked && old !in asked)
+        compose.runOnIdle { vm.controller.toggle() }
+        until("it is paused") { !vm.playback.value.isPlaying }
+        Thread.sleep(1_000)
+
+        // The queue was saved with the new copy, so the next start has nothing to find out.
+        restart { libraryBefore = server.sent("/library").size }
+        vm = model
+        until("the queue is back", 20_000) { queue() == listOf(before, new, last) }
+        waitFor(hasContentDescription("In Library: Pop Off Pop Off"), 20)
+        Thread.sleep(1_500)
+        // Only the song the account has twice is still a question.
+        assertTrue("${lookedUp()}", lookedUp() in listOf(emptyList(), listOf(before)))
+    }
+
     private val wordsField get() = hasContentDescription("Search uploads or paste a link") and hasSetTextAction()
     private val sixthTrack get() = hasContentDescription("Track 6, Blue Hour", substring = true) and hasClickAction()
     private fun pages() = server.sent.count { it.path.startsWith("/discover/") }
@@ -989,22 +1104,7 @@ class DiscoverMusicJourneyTest {
     @Test fun anAppTheSystemClosedComesBackToTheSamePlace() {
         val (_, far) = goDeep()
         val read = pages()
-        val gone = object : Application.ActivityLifecycleCallbacks {
-            override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
-            override fun onActivityStarted(activity: Activity) = Unit
-            override fun onActivityResumed(activity: Activity) = Unit
-            override fun onActivityPaused(activity: Activity) = Unit
-            override fun onActivityStopped(activity: Activity) = Unit
-            override fun onActivityDestroyed(activity: Activity) = Unit
-            override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
-            override fun onActivityPostSaveInstanceState(activity: Activity, state: Bundle) {
-                (activity as MainActivity).viewModelStore.clear()
-                app.graph.discovery.retire()
-                app.graph.musicAdds.retire()
-            }
-        }
-        app.registerActivityLifecycleCallbacks(gone)
-        try { compose.activityRule.scenario.recreate() } finally { app.unregisterActivityLifecycleCallbacks(gone) }
+        onceSaved({ app.graph.discovery.retire(); app.graph.musicAdds.retire() }) { compose.activityRule.scenario.recreate() }
         sheetStands()
         capture("restored-sheet")
         until("the album is read again") { server.sent.drop(0).count { it.path == "/discover/releases/$WHY_KIIIKIII" } == 2 }

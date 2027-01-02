@@ -44,6 +44,10 @@ class LibraryReadbackTest {
     @Volatile private var heldSearch: CountDownLatch? = null
     @Volatile private var total: (Int) -> Int = { library.size }
     private val asked = CopyOnWriteArrayList<String>()
+    /** Off is a server from before one track could be asked for. */
+    @Volatile private var filters = true
+    /** What GET /downloads answers, or nothing when it fails. */
+    @Volatile private var downloads: List<String>? = emptyList()
 
     private fun row(track: Int) = """{"id":$track,"title":"Song ${track - 70}","artist":"Beacon","album":"Hill","duration_ms":147000,"is_liked":false,"has_metadata_override":false,"mb_verified":false}"""
     private val app get() = RuntimeEnvironment.getApplication() as PreviewHandoffApplication
@@ -67,11 +71,13 @@ class LibraryReadbackTest {
                         try {
                             gate?.tryAcquire(10, TimeUnit.SECONDS)
                             val words = request.url.queryParameter("q").orEmpty()
-                            val rows = library.filter { words.isEmpty() || "Song ${it - 70}" == words }
+                            val one = request.url.queryParameter("track_id")?.toInt()?.takeIf { filters }
+                            val rows = library.filter { (words.isEmpty() || "Song ${it - 70}" == words) && (one == null || it == one) }
                             val offset = request.url.queryParameter("offset")!!.toInt(); val limit = request.url.queryParameter("limit")!!.toInt()
-                            json("""{"tracks":[${rows.drop(offset).take(limit).joinToString(",", transform = ::row)}],"total":${if (words.isEmpty()) total(offset) else rows.size},"limit":$limit,"offset":$offset}""")
+                            json("""{"tracks":[${rows.drop(offset).take(limit).joinToString(",", transform = ::row)}],"total":${if (words.isEmpty() && one == null) total(offset) else rows.size},"limit":$limit,"offset":$offset}""")
                         } finally { open.decrementAndGet() }
                     }
+                    path == "/downloads" -> downloads?.let { json("""{"jobs":[${it.joinToString(",")}]}""") } ?: json("{}", 503)
                     path == "/discover/music" -> {
                         val rows = (1..3).joinToString(",") { """{"kind":"song",${song(it, "mbid")}""" }
                         heldSearch?.await(10, TimeUnit.SECONDS)
@@ -142,6 +148,128 @@ class LibraryReadbackTest {
         assertEquals(1, after(1_000) { assertNull(readback(73)) })
         assertNull(phase(3)); assertEquals(AddPhase.Saved, phase(1))
         save(2, 3)
+    }
+
+    /** A finished download of song [n]. Without a song it is an ordinary link. */
+    private fun finished(job: Int, n: Int?, track: Int, created: Int, completed: Int?) = """{"job_id":"123e4567-e89b-12d3-a456-${"%012d".format(job)}","status":"complete","progress":100,"track_id":$track,
+        "source_type":"youtube","created_at":"2026-12-29T12:%02d:00Z","completed_at":${completed?.let { "\"2026-12-29T13:%02d:00Z\"".format(it) }}${n?.let { ""","recording":{"mbid":"${id(it)}","title":"Song $it","chosen":"listener"}""" }.orEmpty()}}""".format(created)
+    private fun start() { adds.resume(scope()) }
+    private fun readLibrary() = graph.api.library(scope(), LibraryQuery(), 0)
+    private fun now(track: Int) = adds.changes.value.copy(TrackId(track.toLong()))?.value?.toInt()
+
+    /** The app was closed when a newer pick took a copy's place. Only the server's list of downloads says which one it was. */
+    @Test fun aCopyReplacedWhileTheAppWasClosedIsFollowedOnceTheLibraryHasLetGoOfIt() = withGraph {
+        library += listOf(72, 76, 77)
+        downloads = listOf(
+            // The last one to finish counts, not the last one asked for.
+            finished(1, 2, 72, created = 1, completed = 9), finished(2, 2, 82, created = 5, completed = 6), finished(3, 2, 92, created = 3, completed = 4),
+            // The account put the first copy of this one back.
+            finished(4, 6, 76, created = 1, completed = 1), finished(5, 6, 86, created = 2, completed = 2),
+            // Neither names a song, so neither says anything.
+            finished(6, null, 83, created = 1, completed = 1), finished(7, null, 77, created = 2, completed = 2),
+            // One track under two songs could be either of them.
+            finished(8, 7, 84, created = 1, completed = 1), finished(9, 7, 77, created = 2, completed = 2), finished(10, 8, 84, created = 3, completed = 3),
+            // This song is gone altogether.
+            finished(11, 9, 85, created = 1, completed = 1), finished(12, 9, 89, created = 2, completed = 2))
+        assertEquals("The list of downloads asks the Library nothing", 0, after(800) { start() })
+        assertEquals("And alone it proves nothing", 82, now(82))
+        assertEquals(1, after(800) { readLibrary() })
+        assertEquals(listOf(72, 72), listOf(now(82), now(92)))
+        assertEquals("The account still has it", 76, now(76))
+        assertEquals("No other track is touched", listOf(72, 83, 84, 85, 86, 89), listOf(72, 83, 84, 85, 86, 89).map(::now))
+        assertTrue("Nothing was removed, added or announced", adds.changes.value.gone.isEmpty() && adds.state.value.isEmpty())
+
+        // Opening Imports reads the same list again. What is settled stays settled.
+        library -= 76
+        start(); adds.take(scope(), graph.api.recentImports(scope())); readLibrary()
+        assertEquals("It left the Library; nothing took its place", 76, now(76)); assertEquals(72, now(82))
+        // Put back later, by an ordinary link.
+        library += 82; readLibrary()
+        assertEquals("The account has it again", 82, now(82)); assertEquals(72, now(92))
+        graph.session.accept(graph.session.beginIntent(), SecretTokens("synthetic-fixture-access", "synthetic-fixture-refresh", "somebody-else"))
+        until("another account starts without any of it") { now(92) == 92 }
+    }
+
+    @Test fun aLibraryReadInPartSaysOnlyWhatItShows() = withGraph {
+        library += (200..260); library += 72
+        downloads = listOf(finished(1, 2, 82, created = 1, completed = 1), finished(2, 2, 72, created = 2, completed = 2))
+        start()
+        readLibrary() // Twenty of sixty-two.
+        assertEquals(82, now(82))
+        (20..60 step 20).forEach { graph.api.library(scope(), LibraryQuery(), it) }
+        assertEquals("The last page makes it whole", 72, now(82))
+    }
+
+    /** What the player does for a queued song, when nothing else has shown the whole Library. */
+    @Test fun oneTrackAskedForByItsIdSettlesItWithoutReadingTheLibrary() = withGraph {
+        library += (200..260); library += listOf(72, 76, 86)
+        downloads = listOf(finished(1, 2, 82, created = 1, completed = 1), finished(2, 2, 72, created = 2, completed = 2),
+            finished(3, 6, 76, created = 1, completed = 1), finished(4, 6, 86, created = 2, completed = 2))
+        start()
+        fun ask(track: Int) = graph.api.libraryTrack(scope(), TrackId(track.toLong())) { true }?.id?.value?.toInt()
+        filters = false
+        assertTrue("Other songs are no answer", runCatching { ask(82) }.isFailure)
+        filters = true
+        val before = reads.size
+        assertNull(ask(82)); assertEquals("It is gone, and what came after it is not known to be there", 82, now(82))
+        assertEquals(72, ask(72)); assertEquals(72, now(82))
+        assertEquals(76, ask(76)); assertEquals("Both are there", 76, now(76)); assertNull(adds.changes.value.unsure(TrackId(76)))
+        assertEquals(before + 3, reads.size); assertTrue(reads.drop(before).all { "track_id=" in it })
+
+        // The new copy went as well. That one was removed.
+        library -= 72
+        assertNull(ask(72)); assertNull(now(82)); assertEquals(setOf(TrackId(72)), adds.changes.value.gone)
+        library += 72
+        assertEquals(72, ask(72)); assertEquals(72, now(82))
+    }
+
+    /** A row on screen still names the old copy, and the player asks about that one first. */
+    @Test fun anOldCopyThatIsAskedAboutFirstIsNotARemovalEither() = withGraph {
+        library += listOf(71, 72)
+        val row = search()
+        val other = TrackId(71)
+        val gone = CopyOnWriteArrayList<TrackId>()
+        val tell = graph.api.presence.onGone; graph.api.presence.onGone = { scope, tracks -> gone += tracks; tell(scope, tracks) }
+        library -= setOf(71, 72); library += 82
+        downloads = listOf(finished(1, 2, 72, created = 1, completed = 1), finished(2, 2, 82, created = 2, completed = 2),
+            finished(3, 1, 71, created = 1, completed = 1), finished(4, 1, 81, created = 2, completed = 2))
+        start(); until("the list is read") { adds.changes.value.unsure(TrackId(72)) != null }
+        fun ask(track: Int) = graph.api.libraryTrack(scope(), TrackId(track.toLong())) { true }?.id?.value?.toInt()
+        assertNull(ask(72)); assertEquals("Not known yet", emptyList<TrackId>(), gone.toList()); assertEquals(72L, row.copy())
+        assertEquals(82, ask(82)); assertEquals(82L, row.copy()); assertEquals("It was replaced", emptyList<TrackId>(), gone.toList())
+        // Here the new copy is gone as well, so the song really was removed.
+        assertNull(ask(71)); assertEquals(emptyList<TrackId>(), gone.toList())
+        assertNull(ask(81)); assertEquals(listOf(other), gone.toList()); assertNull(adds.changes.value.copy(other))
+    }
+
+    @Test fun aWholeReadJustBeforeTheListIsEnough() = withGraph {
+        library += 72
+        downloads = listOf(finished(1, 2, 82, created = 1, completed = 1), finished(2, 2, 72, created = 2, completed = 2))
+        readLibrary()
+        assertEquals(0, after(500) { start() })
+        assertEquals(72, now(82))
+    }
+
+    @Test fun aReplacedCopyThatDiscoverKnewIsNotARemoval() = withGraph {
+        library += 72
+        val row = search()
+        assertEquals(72L, row.copy())
+        library -= 72; library += 82
+        downloads = listOf(finished(1, 2, 72, created = 1, completed = 1), finished(2, 2, 82, created = 2, completed = 2))
+        start(); readLibrary()
+        assertEquals("The row goes on with the new copy", 82L, row.copy()); assertTrue(adds.changes.value.gone.isEmpty())
+        // And when that one goes, the song can be added again.
+        library -= 82; readLibrary()
+        assertNull(row.copy())
+    }
+
+    @Test fun withoutTheListNothingIsGuessed() = withGraph {
+        library += 72; downloads = null
+        start(); readLibrary()
+        assertEquals(82, now(82)); assertTrue(adds.changes.value.gone.isEmpty())
+        downloads = listOf(finished(1, 2, 82, created = 1, completed = null), finished(2, 2, 72, created = 2, completed = null))
+        start(); readLibrary()
+        assertEquals("An answer without finishing times still has an order", 72, now(82))
     }
 
     private val actions by lazy { MusicSongActions(ProductViewModel(app), scope(), graph.io, RadarArtworkRoute()) }

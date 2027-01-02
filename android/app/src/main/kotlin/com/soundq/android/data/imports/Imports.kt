@@ -30,7 +30,7 @@ enum class ImportStatus(val wire: String) { Queued("queued"), Downloading("downl
 data class ImportAcknowledgement(val id: ImportJobId, val status: ImportStatus)
 data class ImportJob(val id: ImportJobId, val status: ImportStatus, val progress: Int, val track: TrackId?, val provider: String,
     val created: java.time.Instant = java.time.Instant.EPOCH, /** The catalog song it is for. An ordinary link, or an older server, names none. */
-    val song: ImportedRecording? = null)
+    val song: ImportedRecording? = null, val completed: java.time.Instant? = null)
 /** Only the recording and its title are certain. [picked] is the upload, when the listener chose it. */
 class ImportedRecording internal constructor(val mbid: String, val title: String, val artist: String, val album: String, val edition: String?,
     val cover: String?, val durationMs: Long?, val picked: ImportSource?) {

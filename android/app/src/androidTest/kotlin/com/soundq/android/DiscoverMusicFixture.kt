@@ -68,7 +68,8 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
     @Volatile var used: Map<String, String> = emptyMap()
     /** Recording to Library track. A chosen upload counts, because it is this account's. */
     val saved = ConcurrentHashMap<String, Long>()
-    private class Job(val recording: String, val body: JSONObject) { @Volatile var track: Long? = null }
+    private class Job(val recording: String, val body: JSONObject, /** Jobs are created a minute apart, and finish half a minute later. */
+        val minute: Int = 0) { @Volatile var track: Long? = null }
     /** The upload each saved song came from, which decides whether another pick replaces it. */
     private val uploadOf = ConcurrentHashMap<String, String>()
     /** Tracks a newer pick took the place of. Nothing plays them any more. */
@@ -81,6 +82,20 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
 
     /** Saved in an earlier session, as the server would hold it. */
     fun savedBefore(recording: String, track: Long) { saved[recording] = track; keep(Job(recording, JSONObject().put("editionMbid", WHY_EDITION)), track) }
+    /** A finished pick from another device, or from before this app started. Returns its track. */
+    fun savedElsewhere(recording: String, url: String): Long = state(begin(recording, JSONObject().put("url", url).put("editionMbid", WHY_EDITION))).getLong("track_id")
+    /** A second finished download of a song whose first copy the account has put back. The Library has both. */
+    fun keepBoth(recording: String, url: String) {
+        val first = saved.getValue(recording)
+        val row = library.first { it.getLong("id") == first }
+        savedElsewhere(recording, url)
+        superseded -= first; library += row
+    }
+    /** Older songs, so that no single page is the whole Library. */
+    fun fill(songs: Int) = repeat(songs) { n ->
+        library += JSONObject().put("id", 1000L + n).put("title", "Older song $n").put("artist", "Synthetic ensemble").put("album", "Shelf").put("duration_ms", 12_000L)
+            .put("is_liked", false).put("has_metadata_override", false).put("mb_verified", false)
+    }
     /** Gone from the Library, here or on another device. */
     fun removeTrack(track: Long) { library.removeAll { it.getLong("id") == track }; saved.values.removeAll { it == track } }
 
@@ -217,12 +232,15 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
         used[body.optString("url")]?.let { title ->
             return json(JSONObject().put("code", "UPLOAD_ALREADY_USED").put("message", "never shown").put("usedBy", JSONObject().put("recordingMbid", WHY_EDITION).put("title", title)), 409)
         }
-        // The newest pick wins, and the older download stops.
-        jobs.filterValues { it.recording == recording && it.body.optString("url") != body.optString("url") }.keys.forEach { replaced += it }
-        val id = java.util.UUID.nameUUIDFromBytes("$recording${body.optString("url")}".toByteArray()).toString()
-        jobs[id] = Job(recording, body)
+        val id = begin(recording, body)
         return json(JSONObject().put("jobId", id).put("status", "queued").put("recordingMbid", recording)
             .put("chosen", if (body.has("url")) "listener" else "automatic").put("missing", JSONArray().put("trackPosition")), 201)
+    }
+
+    /** The newest pick wins, and an older download that still runs stops. A finished one stays in the list. */
+    private fun begin(recording: String, body: JSONObject): String {
+        jobs.filterValues { it.recording == recording && it.track == null && it.body.optString("url") != body.optString("url") }.keys.forEach { replaced += it }
+        return java.util.UUID.nameUUIDFromBytes("$recording${body.optString("url")}".toByteArray()).toString().also { jobs[it] = Job(recording, body, jobs.size) }
     }
 
     private fun candidate(provider: String, index: Int, row: JSONObject) = JSONObject().put("candidateId", "$provider-$index").put("provider", provider)
@@ -256,7 +274,8 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
         val status = if (done) "complete" else if (failed) "failed" else "downloading"
         val song = listOf("kiiikiii", "love", "sabbath", "nirvana", "weak").flatMap { rows(it).objects() }.first { it.optString("mbid") == job.recording }
         return JSONObject().put("job_id", id).put("status", status).put("progress", if (done) 100 else 40)
-            .put("track_id", if (done) job.track else JSONObject.NULL).put("source_type", "youtube").put("created_at", "2026-12-29T12:00:00Z")
+            .put("track_id", if (done) job.track else JSONObject.NULL).put("source_type", "youtube").put("created_at", "2026-12-29T12:%02d:00Z".format(job.minute))
+            .put("completed_at", if (done) "2026-12-29T12:%02d:30Z".format(job.minute) else JSONObject.NULL)
             .put("url", job.body.optString("url").ifEmpty { automatic ?: uploads().getJSONObject(0).getString("url") })
             .put("recording", JSONObject().put("mbid", job.recording).put("title", song.getString("title")).put("artist", song.getString("artist")).put("album", song.getString("album"))
                 .put("editionMbid", job.body.optString("editionMbid").ifEmpty { null }).put("durationMs", song.getLong("durationMs")).put("chosen", if (job.body.has("url")) "listener" else "automatic")
@@ -285,9 +304,9 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
     }
     private fun library(query: Map<String, String>): MockResponse {
         val words = query["q"].orEmpty()
-        val rows = library.filter { words.isEmpty() || it.getString("title").contains(words, true) }
-        val offset = query["offset"]?.toInt() ?: 0
-        return json(JSONObject().put("tracks", rows.drop(offset).json()).put("total", rows.size).put("limit", query["limit"]?.toInt() ?: 20).put("offset", offset))
+        val rows = library.filter { (words.isEmpty() || it.getString("title").contains(words, true)) && query["track_id"].let { id -> id == null || it.getLong("id") == id.toLong() } }
+        val offset = query["offset"]?.toInt() ?: 0; val limit = query["limit"]?.toInt() ?: 20
+        return json(JSONObject().put("tracks", rows.drop(offset).take(limit).json()).put("total", rows.size).put("limit", limit).put("offset", offset))
     }
 
     /** The Uploads tab's existing search. Each provider answers for itself. */
