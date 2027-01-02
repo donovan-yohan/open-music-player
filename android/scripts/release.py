@@ -101,18 +101,30 @@ def certificate(apk, release=False):
 
 
 def preview_signer(apk, signer):
-    lineage = os.environ.get('OMP_RELEASE_LINEAGE')
-    if not lineage:
-        return None
     def proof(path):
         return output(tool('apksigner'), 'lineage', '--in', path, '--print-certs')
-    actual = proof(apk)
+
+    lineage = os.environ.get('OMP_RELEASE_LINEAGE')
+    try:
+        actual = proof(apk)
+    except subprocess.CalledProcessError as error:
+        # Build Tools 37 reports absence separately from verification failure.
+        if not lineage and error.returncode == 1 and (error.stderr or '').strip() == (
+                'The provided APK does not contain a valid lineage.'):
+            return None
+        raise
+    require(lineage, 'APK carries an unrequested signing history.')
     require(actual == proof(lineage), 'APK does not carry the approved signing history.')
     certs = re.findall(r'^Signer #\d+ in lineage certificate SHA-256 digest: ([a-f0-9]{64})$', actual, re.MULTILINE)
     first = actual.partition('Signer #2 in lineage')[0]
-    require(len(certs) == 2 and certs[1] == signer and 'Has installed data capability: true' in first.splitlines()
-            and re.search(r'^Has rollback capability\s*: false$', first, re.MULTILINE),
-            'Expected an installed-data transition without rollback.')
+    # AndroidX declares a package-scoped signature permission. Android checks
+    # both its ownership and the installed data when the preview key rotates.
+    capabilities = re.findall(r'^Has (.+?) capability *: (true|false)$', first, re.MULTILINE)
+    expected = {'installed data': 'true', 'permission': 'true', 'shared UID': 'false',
+                'rollback': 'false', 'auth': 'false'}
+    require(len(certs) == 2 and certs[0] != signer and certs[1] == signer
+            and len(capabilities) == len(expected) and dict(capabilities) == expected,
+            'Expected only installed-data and signature-permission continuity.')
     return certs[0]
 
 
@@ -164,6 +176,25 @@ def device(*args, check=True):
     return proc.stdout.strip()
 
 
+def check_fresh_inventory(user):
+    packages = device('shell', 'pm', 'list', 'packages', '-u', '--user', user).splitlines()
+    require(packages and all(re.fullmatch(r'package:[\w.]+', row) for row in packages),
+            'Cannot confirm package inventory.')
+    related = [row.removeprefix('package:') for row in packages
+               if row.startswith(('package:com.soundq.', 'package:com.openmusicplayer.'))]
+    if not related:
+        return
+    # A test APK can outlive its target. A suffix alone is not evidence: the
+    # package manager must recognize instrumentation and find no launcher.
+    runners = device('shell', 'pm', 'list', 'instrumentation')
+    tests = re.findall(r'^instrumentation:([\w.]+\.test)/\S+ \(target=[\w.]+\)$', runners, re.MULTILINE)
+    for name in related:
+        require(name in tests and device('shell', 'cmd', 'package', 'query-activities', '--components',
+                                         '--user', user, '-a', 'android.intent.action.MAIN',
+                                         '-c', 'android.intent.category.LAUNCHER', '-p', name) == 'No activities found',
+                'A related app already exists; do not install a second one.')
+
+
 def installed_path(user):
     rows = [line.split() for line in device('devices', '-l').splitlines()]
     states = [row[1] for row in rows if len(row) > 1 and row[0] == setting('ANDROID_SERIAL')]
@@ -178,10 +209,7 @@ def installed_path(user):
         require(metadata == 'Unable to find package: ' + PACKAGE,
                 'Existing package is not readable; preserving it.')
         require(os.environ.get('OMP_ALLOW_ANDROID_FRESH') == '1', 'Authorize a first install separately.')
-        packages = device('shell', 'pm', 'list', 'packages', '-u', '--user', user).splitlines()
-        require(packages and all(row.startswith('package:') for row in packages), 'Cannot confirm package inventory.')
-        require(not any(row.startswith(('package:com.soundq.', 'package:com.openmusicplayer.')) for row in packages),
-                'A related app already exists; do not install a second one.')
+        check_fresh_inventory(user)
         return None
     # A package update replaces the binary for every installed Android profile.
     users = re.findall(r'^\s*User (\d+):[^\n]*\binstalled=true\b', metadata, re.MULTILINE)
@@ -203,6 +231,7 @@ def install(apk, expected):
         code, signer, previous = verify(candidate)
         path = installed_path(user)
         status = 'Fresh install'
+        require(path or previous is None, 'A first install needs a release without a signing history.')
         if path:
             before = Path(temp) / 'before.apk'
             device('pull', path, str(before))
@@ -219,7 +248,14 @@ def install(apk, expected):
         require(evidence.is_dir() and not evidence.stat().st_mode & 0o077, 'Use a private evidence directory (0700).')
         if status != 'Already installed':
             require(installed_path(user) == path, 'Package changed during admission.')
-            result = device('install', '-r', '--user', user, str(candidate))
+            try:
+                result = device('install', '-r', '--user', user, str(candidate))
+            except subprocess.CalledProcessError as error:
+                # Keep the platform reason but not paths, device IDs or other device output.
+                reason = re.search(r'\bINSTALL_(?:PARSE_)?FAILED_[A-Z_]+\b', (error.stderr or '') + (error.stdout or ''))
+                if reason:
+                    raise SystemExit(reason.group() + ': inspect the installed state before retrying.')
+                raise
             require('Success' in result.splitlines(), 'Installation not confirmed. Inspect before retrying.')
         received = installed_path(user)
         require(received, 'Installed APK is missing.')

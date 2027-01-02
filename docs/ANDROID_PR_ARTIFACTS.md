@@ -59,15 +59,21 @@ recovery copy outside Git. Use the same key and pinned fingerprint on every
 release. `apksigner` reads the keystore password from stdin, not a Gradle
 property or command-line argument. Use one password for the key and store.
 
-For a planned transition from the original code-1 preview, first verify that
-its installed signing certificate is the operator's original signer. Use Android
-Build Tools 37 `apksigner rotate` with that key and the dedicated release key,
-allowing **installed data** on the old signer but not rollback, shared UID,
-permission or auth. Preserve the validated binary lineage outside the repo and
-set `OMP_RELEASE_LINEAGE` to its absolute path on this and subsequent builds
-and installs. This path uses the release key alone, with v3 signing on Android 9+
-(API 28). An independent install without a previous signer can omit the lineage
-and still supports API 26. Never introduce a second signer to get around a refusal.
+For a **fresh install**, leave `OMP_RELEASE_LINEAGE` unset. Only the dedicated
+release key is needed. This avoids trusting the preview key and supports API 26.
+
+For a **preview upgrade** only, verify the existing code-1 preview's certificate
+and trust boundary first. AndroidX declares a signature-protected receiver
+permission for this package. Android rejects a rotation that preserves installed
+data but cannot retain ownership of that permission. If the original key is
+trusted to hold signature permissions, use Build Tools 37 `apksigner rotate`
+with that key and the dedicated key. Grant the previous signer only installed
+data and permission, not shared UID, rollback or auth. This lets apps signed
+with the previous key request signature permissions, so do not use an unknown,
+shared or compromised preview key. Preserve the verified binary signing history
+outside Git. Set `OMP_RELEASE_LINEAGE` to its absolute path for that upgrade's
+build, verification and installation. This uses v3 signing on Android 9+ (API 28).
+If the transition is not trusted, stop and keep the original installation.
 
 ```sh
 # Use a new private path outside the checkout for each release.
@@ -100,7 +106,9 @@ OMP_ALLOW_ANDROID_INSTALL=1 scripts/dogfood-android install
 ```
 
 If the package is truly absent, a separately approved first install also needs
-`OMP_ALLOW_ANDROID_FRESH=1`. The combined `all` command builds and installs the
+`OMP_ALLOW_ANDROID_FRESH=1`. An existing related app blocks a first install.
+The only exception is a `.test` package registered as instrumentation with no
+launcher. Leave those test packages alone. The combined `all` command builds and installs the
 just-verified bytes under the same device authorization. Neither command chooses
 a device by default. A matching APK is a no-op. Different bytes must have a
 higher code and compatible signing identity. Only `adb install -r` is used;

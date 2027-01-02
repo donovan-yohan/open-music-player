@@ -305,7 +305,13 @@ class NativePublicationTest(unittest.TestCase):
                 ('upgrade', 'stable', 999999, None),
                 ('fresh', None, 0, None),
                 ('fresh not approved', None, 0, 'first install'),
+                ('fresh with legacy trust', None, 0, 'without a signing history'),
                 ('competing app', None, 0, 'already exists'),
+                ('only instrumentation', None, 0, None),
+                ('test suffix alone', None, 0, 'already exists'),
+                ('instrumentation with launcher', None, 0, 'already exists'),
+                ('unknown launcher state', None, 0, 'already exists'),
+                ('app alongside tests', None, 0, 'already exists'),
                 ('another profile', 'stable', 1, 'other profiles'),
             ]:
                 with self.subTest(scenario=scenario):
@@ -333,7 +339,22 @@ class NativePublicationTest(unittest.TestCase):
                             if scenario == 'another profile': return 'User 0: installed=true\nUser 10: installed=true'
                             return 'User 0: installed=true hidden=false'
                         if args == ('shell', 'pm', 'list', 'packages', '-u', '--user', '0'):
-                            return 'package:com.soundq.nativepreview' if scenario == 'competing app' else 'package:other.app'
+                            if scenario == 'competing app': return 'package:com.soundq.nativepreview'
+                            if scenario in ('fresh', 'fresh not approved', 'fresh with legacy trust'): return 'package:other.app'
+                            inventory = 'package:com.soundq.android.dev.test\npackage:com.soundq.designsystem.test'
+                            if scenario == 'app alongside tests': inventory += '\npackage:com.openmusicplayer.app'
+                            return inventory
+                        if args == ('shell', 'pm', 'list', 'instrumentation'):
+                            if scenario == 'test suffix alone': return ''
+                            return ('instrumentation:com.soundq.android.dev.test/androidx.test.runner.AndroidJUnitRunner '
+                                    '(target=com.soundq.android.dev)\n'
+                                    'instrumentation:com.soundq.designsystem.test/androidx.test.runner.AndroidJUnitRunner '
+                                    '(target=com.soundq.designsystem.test)')
+                        if args[:-1] == ('shell', 'cmd', 'package', 'query-activities', '--components', '--user', '0',
+                                        '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', '-p'):
+                            if scenario == 'unknown launcher state': return ''
+                            if scenario == 'instrumentation with launcher': return args[-1] + '/.MainActivity'
+                            return 'No activities found'
                         if args[:2] == ('pull', '/fixture/base.apk'):
                             Path(args[2]).write_bytes(device_bytes[0])
                             return ''
@@ -344,9 +365,10 @@ class NativePublicationTest(unittest.TestCase):
                             return 'Success'
                         self.fail(f'unexpected device operation {args}')
                     xml = ElementTree.Element('manifest', {release['ANDROID'] + 'versionCode': str(code)})
+                    previous = 'old' if cert or scenario == 'fresh with legacy trust' else None
                     with patch('builtins.print'), patch.dict(os.environ, env, clear=True), patch.dict(install.__globals__,
                             device=device, certificate=lambda _: cert, manifest=lambda _: xml,
-                            verify=lambda _: (1000000, 'stable', 'old')):
+                            verify=lambda _: (1000000, 'stable', previous)):
                         if expected:
                             with self.assertRaisesRegex(SystemExit, expected):
                                 install(new, '0' * 64 if scenario == 'wrong digest' else digest)
@@ -354,12 +376,27 @@ class NativePublicationTest(unittest.TestCase):
                             install(new, digest)
                             self.assertIn('APK SHA256: ' + digest, (root / 'receipts/evidence.md').read_text())
                             self.assertEqual(new.read_bytes(), device_bytes[0])
-                    if scenario in ('fresh', 'upgrade', 'rotation', 'readback mismatch'):
+                    if scenario in ('fresh', 'only instrumentation', 'upgrade', 'rotation', 'readback mismatch'):
                         self.assertEqual([new.read_bytes()], installs)
                     else:
                         self.assertFalse(installs)
                         self.assertEqual(before, device_bytes[0])
                     if scenario == 'wrong digest': self.assertFalse(calls)
+
+    def test_release_does_not_inherit_unrequested_preview_trust(self):
+        import subprocess
+        history = runpy.run_path(str(ROOT / 'android/scripts/release.py'))['preview_signer']
+        with patch.dict(os.environ, {'ANDROID_HOME': 'test-sdk'}, clear=True):
+            with patch.dict(history.__globals__, output=lambda *_: 'signing history'), self.assertRaises(SystemExit):
+                history('apk', 'new')
+            for error in ('The provided APK does not contain a valid lineage.', 'unrelated tool failure'):
+                def failed(*args):
+                    raise subprocess.CalledProcessError(1, args, stderr=error + '\n')
+                with patch.dict(history.__globals__, output=failed):
+                    if error.startswith('The provided APK'):
+                        self.assertIsNone(history('apk', 'new'))
+                    else:
+                        with self.assertRaises(subprocess.CalledProcessError): history('apk', 'new')
 
     def test_verified_signer_formats_and_pinned_lineage(self):
         release = runpy.run_path(str(ROOT / 'android/scripts/release.py'))
@@ -367,7 +404,9 @@ class NativePublicationTest(unittest.TestCase):
         old, new = 'a' * 64, 'b' * 64
         env = dict(ANDROID_HOME='test-sdk', OMP_RELEASE_CERT_SHA256=new, OMP_RELEASE_LINEAGE='approved')
         lineage = (f'Signer #1 in lineage certificate SHA-256 digest: {old}\n'
-                   'Has installed data capability: true\nHas rollback capability      : false\n'
+                   'Has installed data capability: true\nHas shared UID capability    : false\n'
+                   'Has permission capability    : true\nHas rollback capability      : false\n'
+                   'Has auth capability          : false\n'
                    f'Signer #2 in lineage certificate SHA-256 digest: {new}\n')
         with patch.dict(os.environ, env, clear=True):
             for heading in ('Signer #1', 'V2 Signer:', 'V3.0 Signer:'):
@@ -380,6 +419,9 @@ class NativePublicationTest(unittest.TestCase):
                     with patch.dict(cert.__globals__, output=lambda *_: bad), self.assertRaises(SystemExit):
                         cert('apk', release=True)
             for value in (lineage, lineage.replace('true', 'false'), lineage.replace('false', 'true'),
+                          lineage.replace('permission capability    : true', 'permission capability    : false'),
+                          lineage.replace('auth capability          : false', 'auth capability          : true'),
+                          lineage.replace('shared UID capability    : false', 'shared UID capability    : true'),
                           lineage.replace(new, old)):
                 with patch.dict(previous.__globals__, output=lambda *_: value):
                     if value == lineage:
