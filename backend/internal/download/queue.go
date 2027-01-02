@@ -45,6 +45,7 @@ type SourceCandidate struct {
 	DurationMs   int
 	ThumbnailURL string
 	Metadata     map[string]interface{}
+	Recording    *Recording // the catalog song this source was picked for, if any
 }
 
 // NewQueue creates a new job queue with the given Redis URL
@@ -121,6 +122,7 @@ func (q *Queue) EnqueueCandidateForPlaylistWithID(ctx context.Context, jobID, us
 		DurationMs:    candidate.DurationMs,
 		ThumbnailURL:  candidate.ThumbnailURL,
 		Metadata:      candidate.Metadata,
+		Recording:     candidate.Recording,
 		PlaylistID:    targetPlaylistID,
 	})
 }

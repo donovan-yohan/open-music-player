@@ -197,7 +197,7 @@ func (r *LibraryRepository) GetUserLibrary(ctx context.Context, userID uuid.UUID
 			   t.codec, t.bitrate_kbps, t.sample_rate_hz, t.channels, t.content_type,
 			   t.metadata_json, t.metadata_status, t.metadata_confidence, t.metadata_provenance,
 			   t.cover_art_url, t.metadata_user_edited,
-			   (tmo.track_id IS NOT NULL) AS has_metadata_override,
+			   ` + overrideEdited + ` AS has_metadata_override, tmo.recording,
 			   t.created_at, t.updated_at, ul.added_at, t.private_owner_id IS NOT NULL, t.source_file_hash, ul.xmin::text, t.xmin::text,
 			   ta.status, COALESCE(` + analysisCompactSummaryExpression + `, '{}'::jsonb) AS analysis_summary,
 			   COALESCE(` + analysisCompactOverridesExpression + `, '{}'::jsonb) AS analysis_overrides,
@@ -229,6 +229,7 @@ func (r *LibraryRepository) GetUserLibrary(ctx context.Context, userID uuid.UUID
 	for rows.Next() {
 		var lt LibraryTrack
 		var analysisOverrides json.RawMessage
+		var recording []byte
 		var metadataJSON, metadataProvenance sql.NullString
 		err := rows.Scan(
 			&lt.ID, &lt.IdentityHash, &lt.Title, &lt.Artist, &lt.Album, &lt.DurationMs, &lt.Version,
@@ -236,11 +237,14 @@ func (r *LibraryRepository) GetUserLibrary(ctx context.Context, userID uuid.UUID
 			&lt.SourceURL, &lt.SourceType, &lt.StorageKey, &lt.FileSizeBytes,
 			&lt.Codec, &lt.BitrateKbps, &lt.SampleRateHz, &lt.Channels, &lt.ContentType,
 			&metadataJSON, &lt.MetadataStatus, &lt.MetadataConfidence, &metadataProvenance,
-			&lt.CoverArtURL, &lt.MetadataUserEdited, &lt.HasMetadataOverride, &lt.CreatedAt, &lt.UpdatedAt, &lt.AddedAt, &lt.Private, &lt.StoredSourceSHA256, &lt.MembershipIncarnation, &lt.SourceIncarnation,
+			&lt.CoverArtURL, &lt.MetadataUserEdited, &lt.HasMetadataOverride, &recording, &lt.CreatedAt, &lt.UpdatedAt, &lt.AddedAt, &lt.Private, &lt.StoredSourceSHA256, &lt.MembershipIncarnation, &lt.SourceIncarnation,
 			&lt.AnalysisStatus, &lt.AnalysisSummary, &analysisOverrides, &lt.AnalysisUpdatedAt, &lt.IsLiked, &lt.Genre, &total,
 		)
 		if err != nil {
 			return nil, 0, err
+		}
+		if lt.Recording, err = parseRecording(recording); err != nil {
+			return nil, 0, fmt.Errorf("read the song track %d was added as: %w", lt.ID, err)
 		}
 		lt.MetadataJSON = rawJSONFromNullString(metadataJSON)
 		lt.MetadataProvenance = rawJSONFromNullString(metadataProvenance)

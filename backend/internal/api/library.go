@@ -13,6 +13,7 @@ import (
 
 	"github.com/openmusicplayer/backend/internal/auth"
 	"github.com/openmusicplayer/backend/internal/db"
+	"github.com/openmusicplayer/backend/internal/download"
 	"github.com/openmusicplayer/backend/internal/matcher"
 )
 
@@ -102,7 +103,7 @@ func (s *FieldSelector) Include(field string) bool {
 // artist (exact match, local artist listing), album (exact match, local album listing),
 // track_id (one positive Library track ID; malformed queries fail closed),
 // fields (comma-separated field selection).
-// Available fields: id, title, artist, album, duration_ms, mb_verified, genre, added_at, cover_art_url, artwork_url, artwork_kind, source_url, file_size_bytes, codec, bitrate_kbps, sample_rate_hz, channels, content_type, metadata_status, metadata_confidence, metadata_provenance, mb_recording_id, mb_suggestions, is_liked, has_metadata_override, analysis_status, analysis_summary, analysis_updated_at
+// Available fields: id, title, artist, album, duration_ms, mb_verified, genre, added_at, cover_art_url, artwork_url, artwork_kind, source_url, file_size_bytes, codec, bitrate_kbps, sample_rate_hz, channels, content_type, metadata_status, metadata_confidence, metadata_provenance, mb_recording_id, recording_mbid, release_group_mbid, release_mbid, disc_number, track_number, mb_suggestions, is_liked, has_metadata_override, analysis_status, analysis_summary, analysis_updated_at
 //
 // title/artist/album are the effective values for the requesting user: the library
 // query merges that user's row in track_metadata_overrides (issue #344) over the
@@ -274,6 +275,7 @@ func (h *LibraryHandlers) GetLibrary(w http.ResponseWriter, r *http.Request) {
 		if fields.Include("mb_recording_id") && t.MBRecordingID != nil {
 			track["mb_recording_id"] = t.MBRecordingID.String()
 		}
+		projectLibraryRecording(track, t.Recording, fields)
 		if fields.Include("is_liked") {
 			track["is_liked"] = t.IsLiked
 		}
@@ -313,6 +315,32 @@ func (h *LibraryHandlers) GetLibrary(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeLibraryJSON(w, http.StatusOK, response)
+}
+
+// projectLibraryRecording shows the catalog song this account added a track as.
+// It is this account's own statement: mb_recording_id and mb_verified stay the
+// shared evidence. A fact the server could not find is absent.
+func projectLibraryRecording(track map[string]interface{}, recording *download.Recording, fields *FieldSelector) {
+	if recording == nil {
+		return
+	}
+	for _, id := range []struct{ field, value string }{
+		{"recording_mbid", recording.MBID},
+		{"release_group_mbid", recording.ReleaseGroupMBID},
+		{"release_mbid", recording.EditionMBID},
+	} {
+		if id.value != "" && fields.Include(id.field) {
+			track[id.field] = id.value
+		}
+	}
+	if recording.Track > 0 {
+		if fields.Include("disc_number") {
+			track["disc_number"] = recording.Disc
+		}
+		if fields.Include("track_number") {
+			track["track_number"] = recording.Track
+		}
+	}
 }
 
 func projectLibraryArtwork(track map[string]interface{}, libraryTrack db.LibraryTrack, fields *FieldSelector) {

@@ -1,0 +1,244 @@
+{
+ "id": "2025d2a5-4cc6-4f17-aedf-39a8823cb398",
+ "title": "WhyKiiiKiii",
+ "status": "Official",
+ "date": "2026-08-10",
+ "country": "XW",
+ "disambiguation": "",
+ "cover-art-archive": {
+  "artwork": true,
+  "front": true,
+  "count": 1
+ },
+ "release-group": {
+  "id": "6555cfde-b3c4-45f9-9c9c-3e7dffe3eff6",
+  "title": "WhyKiiiKiii",
+  "primary-type": "EP",
+  "secondary-types": [],
+  "first-release-date": "2026-08-10"
+ },
+ "artist-credit": [
+  {
+   "name": "KiiiKiii",
+   "joinphrase": "",
+   "artist": {
+    "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+    "name": "KiiiKiii"
+   }
+  }
+ ],
+ "media": [
+  {
+   "position": 1,
+   "format": "Digital Media",
+   "track-count": 6,
+   "track-offset": 0,
+   "tracks": [
+    {
+     "id": "05896135-d2f2-4566-961f-0a9bdd7ab6df",
+     "position": 1,
+     "number": "1",
+     "title": "Ever2Late!",
+     "length": 152597,
+     "artist-credit": [
+      {
+       "name": "KiiiKiii",
+       "joinphrase": "",
+       "artist": {
+        "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+        "name": "KiiiKiii"
+       }
+      }
+     ],
+     "recording": {
+      "id": "a62c6981-a72a-4eea-b81d-b3b082eed48c",
+      "title": "Ever2Late!",
+      "length": 152597,
+      "disambiguation": "",
+      "video": false,
+      "artist-credit": [
+       {
+        "name": "KiiiKiii",
+        "joinphrase": "",
+        "artist": {
+         "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+         "name": "KiiiKiii"
+        }
+       }
+      ]
+     }
+    },
+    {
+     "id": "a1e0bf36-89d6-49c9-affe-82560ed47adb",
+     "position": 2,
+     "number": "2",
+     "title": "Hey Hi",
+     "length": 170654,
+     "artist-credit": [
+      {
+       "name": "KiiiKiii",
+       "joinphrase": "",
+       "artist": {
+        "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+        "name": "KiiiKiii"
+       }
+      }
+     ],
+     "recording": {
+      "id": "6b40f472-325f-4f6b-ae5a-43e010866c21",
+      "title": "Hey Hi",
+      "length": 170654,
+      "disambiguation": "",
+      "video": false,
+      "artist-credit": [
+       {
+        "name": "KiiiKiii",
+        "joinphrase": "",
+        "artist": {
+         "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+         "name": "KiiiKiii"
+        }
+       }
+      ]
+     }
+    },
+    {
+     "id": "79cc00e8-628a-452a-8010-8104f459d707",
+     "position": 3,
+     "number": "3",
+     "title": "Pop Off Pop Off",
+     "length": 141285,
+     "artist-credit": [
+      {
+       "name": "KiiiKiii",
+       "joinphrase": "",
+       "artist": {
+        "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+        "name": "KiiiKiii"
+       }
+      }
+     ],
+     "recording": {
+      "id": "04894c82-6127-463c-85d2-e3ef9965c513",
+      "title": "Pop Off Pop Off",
+      "length": 141285,
+      "disambiguation": "",
+      "video": false,
+      "artist-credit": [
+       {
+        "name": "KiiiKiii",
+        "joinphrase": "",
+        "artist": {
+         "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+         "name": "KiiiKiii"
+        }
+       }
+      ]
+     }
+    },
+    {
+     "id": "906e17fd-a6f3-456e-b60a-9eb21c019d90",
+     "position": 4,
+     "number": "4",
+     "title": "SWEET SOUR",
+     "length": 177396,
+     "artist-credit": [
+      {
+       "name": "KiiiKiii",
+       "joinphrase": "",
+       "artist": {
+        "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+        "name": "KiiiKiii"
+       }
+      }
+     ],
+     "recording": {
+      "id": "0bb3a5d7-d0da-4062-af6c-43d6caedf805",
+      "title": "SWEET SOUR",
+      "length": 177396,
+      "disambiguation": "",
+      "video": false,
+      "artist-credit": [
+       {
+        "name": "KiiiKiii",
+        "joinphrase": "",
+        "artist": {
+         "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+         "name": "KiiiKiii"
+        }
+       }
+      ]
+     }
+    },
+    {
+     "id": "99535417-6971-473c-bd01-b1526a8f94ef",
+     "position": 5,
+     "number": "5",
+     "title": "Candy Pink Magic Hole Flip Phone",
+     "length": 166150,
+     "artist-credit": [
+      {
+       "name": "KiiiKiii",
+       "joinphrase": "",
+       "artist": {
+        "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+        "name": "KiiiKiii"
+       }
+      }
+     ],
+     "recording": {
+      "id": "0d67f132-8d04-4f92-9883-bca891eca3f8",
+      "title": "Candy Pink Magic Hole Flip Phone",
+      "length": 166150,
+      "disambiguation": "",
+      "video": false,
+      "artist-credit": [
+       {
+        "name": "KiiiKiii",
+        "joinphrase": "",
+        "artist": {
+         "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+         "name": "KiiiKiii"
+        }
+       }
+      ]
+     }
+    },
+    {
+     "id": "f70a0ed9-df12-48fb-9d2c-c493516629fc",
+     "position": 6,
+     "number": "6",
+     "title": "Blue Hour",
+     "length": 129605,
+     "artist-credit": [
+      {
+       "name": "KiiiKiii",
+       "joinphrase": "",
+       "artist": {
+        "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+        "name": "KiiiKiii"
+       }
+      }
+     ],
+     "recording": {
+      "id": "5dc1e2b7-2d62-45d8-9442-5fa07f777572",
+      "title": "Blue Hour",
+      "length": 129605,
+      "disambiguation": "",
+      "video": false,
+      "artist-credit": [
+       {
+        "name": "KiiiKiii",
+        "joinphrase": "",
+        "artist": {
+         "id": "bdbc7927-6ff5-4a64-a2dd-9756323008e1",
+         "name": "KiiiKiii"
+        }
+       }
+      ]
+     }
+    }
+   ]
+  }
+ ]
+}

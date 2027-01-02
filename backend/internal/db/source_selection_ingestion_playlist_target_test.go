@@ -33,8 +33,8 @@ func TestSourceSelectionDownloadInsertBindsEveryColumn(t *testing.T) {
 	if len(columns) != len(values) {
 		t.Fatalf("insert lists %d columns but %d values:\n%s", len(columns), len(values), sourceSelectionDownloadJobInsert)
 	}
-	if len(columns) != 14 {
-		t.Fatalf("insert writes %d columns, want the 14 this path persists: %v", len(columns), columns)
+	if len(columns) != 15 {
+		t.Fatalf("insert writes %d columns, want the 15 this path persists: %v", len(columns), columns)
 	}
 }
 

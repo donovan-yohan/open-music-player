@@ -1103,6 +1103,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	// Initialize Redis-backed download and playback queue services only when enabled.
 	var downloadService *download.Service
 	var downloadHandlers *api.DownloadHandlers
+	recordingAdd := &api.RecordingAddHandlers{Music: mbClient, Index: metadata, Uploads: discoveryService}
 	var queueHandlers *queue.Handlers
 	var playlistImportHandlers *api.PlaylistImportHandlers
 
@@ -1136,6 +1137,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 			"workers": cfg.WorkerCount,
 		})
 		downloadHandlers = api.NewDownloadHandlers(downloadService, sourceSelectionIngestion)
+		recordingAdd.Downloads, recordingAdd.Queue = sourceSelectionIngestion, downloadService
 		ytdlpEnumerator := playlistimport.NewYTDLPEnumerator()
 		playlistImportService := playlistimport.NewService(playlistimport.Config{
 			Store:          playlistImportRepo,
@@ -1240,6 +1242,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		QueueHandlers:           queueHandlers,
 		DiscoveryHandlers:       discoveryHandlers,
 		Catalog:                 catalogHandlers,
+		RecordingAdd:            recordingAdd,
 		Podcasts:                podcasts,
 		RecordingSources:        discoveryService,
 		DiscoveryPreview:        discoveryPreview,

@@ -35,6 +35,7 @@ type DownloadJob struct {
 	DurationMs           int                    `json:"duration_ms,omitempty"`
 	ThumbnailURL         string                 `json:"thumbnail_url,omitempty"`
 	Metadata             map[string]interface{} `json:"metadata,omitempty"`
+	Recording            *Recording             `json:"recording,omitempty"` // server-resolved, never read from Metadata
 	PlaylistImportJobID  string                 `json:"playlist_import_job_id,omitempty"`
 	PlaylistImportItemID int64                  `json:"playlist_import_item_id,omitempty"`
 	PlaylistID           int64                  `json:"playlist_id,omitempty"`

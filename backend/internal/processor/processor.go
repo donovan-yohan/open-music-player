@@ -254,7 +254,7 @@ func (p *Processor) Process(ctx context.Context, job *download.DownloadJob, prog
 
 	log.Printf("Processing job %s: adding to library", job.ID)
 	job.Status = download.StatusUploading
-	if err := p.addToLibrary(ctx, job.UserID, track.ID); err != nil {
+	if err := p.addToLibrary(ctx, job, track.ID); err != nil {
 		return fmt.Errorf("library insertion failed: %w", err)
 	}
 	if err := p.attachTrackToPlaylistIntent(ctx, job, track.ID); err != nil {
@@ -307,6 +307,13 @@ func (p *Processor) downloadAndStore(ctx context.Context, job *download.Download
 }
 
 func downloadMetadata(job *download.DownloadJob) *TrackMetadata {
+	if job.Recording != nil {
+		// The catalog's facts belong to this listener's copy, not to the upload.
+		// Mixed in here they would become evidence on the shared track.
+		upload := *job
+		upload.Title, upload.Artist, upload.Album = "", "", ""
+		job = &upload
+	}
 	metadata := &TrackMetadata{
 		Title:      firstNonEmpty(job.Title, job.URL),
 		Artist:     firstNonEmpty(job.Artist, job.Uploader),
@@ -884,12 +891,65 @@ func (p *Processor) createTrack(ctx context.Context, job *download.DownloadJob, 
 	cleanup := applyDeterministicCleanup(metadata)
 	metadata.Cleanup = cleanup
 	provenance := metadataProvenance(metadata, cleanup)
+	if recording := job.Recording; recording != nil && recording.Verifies(metadata.measuredMs()) {
+		return p.createVerifiedTrack(ctx, job, metadata, *recording)
+	}
 	status := "provider"
 	var confidence *float64
 	if cleanup.Applied {
 		status = "cleaned"
 		confidence = &cleanup.Confidence
 	}
+	opts := append(p.storedAudio(job, metadata),
+		db.WithMetadata(provenance),
+		db.WithMetadataEnrichment(status, confidence, provenance, ""),
+		db.WithVersion(metadata.Version),
+	)
+	if metadata.PreselectedMBID != "" {
+		mbid, err := uuid.Parse(metadata.PreselectedMBID)
+		if err == nil {
+			opts = append(opts, db.WithMusicBrainzIDs(&mbid, nil, nil))
+		}
+	}
+
+	return p.trackRepo.CreateTrackFromMetadata(ctx, metadata.Artist, metadata.Title, metadata.Album, metadata.DurationMs, opts...)
+}
+
+// createVerifiedTrack names a new shared track after the recording the server's
+// own matcher accepted and the transferred audio confirmed. A track that already
+// exists is returned as it is: other accounts may have it.
+func (p *Processor) createVerifiedTrack(ctx context.Context, job *download.DownloadJob, metadata *TrackMetadata, recording download.Recording) (*db.Track, bool, error) {
+	id := func(raw string) *uuid.UUID {
+		if value, err := uuid.Parse(raw); err == nil {
+			return &value
+		}
+		return nil
+	}
+	provenance, err := json.Marshal(map[string]any{
+		"raw_provider": providerMetadata(metadata), "deterministic": metadata.Cleanup, "recording": recording,
+	})
+	if err != nil {
+		return nil, false, fmt.Errorf("encode track provenance: %w", err)
+	}
+	opts := append(p.storedAudio(job, metadata),
+		db.WithMetadata(provenance),
+		db.WithMetadataEnrichment("enriched", nil, provenance, recording.CoverArtURL),
+		db.WithMusicBrainzIDs(id(recording.MBID), id(recording.EditionMBID), id(recording.ArtistMBID)),
+	)
+	return p.trackRepo.CreateTrackFromMetadata(ctx, recording.Artist, recording.Title, recording.Album, metadata.DurationMs, opts...)
+}
+
+// measuredMs is the length of the transferred audio, or what the provider said
+// when the file does not carry one.
+func (m *TrackMetadata) measuredMs() int {
+	if m.AudioQuality.streamDurationMS > 0 {
+		return m.AudioQuality.streamDurationMS
+	}
+	return m.DurationMs
+}
+
+// storedAudio describes the stored file and where it came from.
+func (p *Processor) storedAudio(job *download.DownloadJob, metadata *TrackMetadata) []db.TrackOption {
 	opts := []db.TrackOption{
 		db.WithSource(metadata.SourceURL, metadata.SourceType),
 		db.WithDownloadStorage(metadata.StorageKey, metadata.SourceFileHash, metadata.FileSizeBytes),
@@ -900,9 +960,6 @@ func (p *Processor) createTrack(ctx context.Context, job *download.DownloadJob, 
 			metadata.AudioQuality.Channels,
 			metadata.AudioQuality.ContentType,
 		),
-		db.WithMetadata(provenance),
-		db.WithMetadataEnrichment(status, confidence, provenance, ""),
-		db.WithVersion(metadata.Version),
 	}
 	if metadata.pendingImport {
 		opts = append(opts, db.WithPendingImport(metadata.shared))
@@ -915,19 +972,7 @@ func (p *Processor) createTrack(ctx context.Context, job *download.DownloadJob, 
 	if evidence, ok := metadata.committedLyricEvidence(); ok {
 		opts = append(opts, db.WithPublicYouTubeLyricSource(evidence))
 	}
-
-	if metadata.PreselectedMBID != "" {
-		mbid, err := uuid.Parse(metadata.PreselectedMBID)
-		if err == nil {
-			opts = append(opts, db.WithMusicBrainzIDs(&mbid, nil, nil))
-		}
-	}
-
-	track, isNew, err := p.trackRepo.CreateTrackFromMetadata(ctx, metadata.Artist, metadata.Title, metadata.Album, metadata.DurationMs, opts...)
-	if err != nil {
-		return nil, false, err
-	}
-	return track, isNew, nil
+	return opts
 }
 
 // AudioQualityRepairResult reports one idempotent stored-artifact probe.
@@ -1192,14 +1237,20 @@ func automaticMBMatchUpdate(output *matcher.MatchOutput) *db.MBMatchUpdate {
 	return update
 }
 
-// addToLibrary adds the track to the user's library
-func (p *Processor) addToLibrary(ctx context.Context, userID string, trackID int64) error {
+// addToLibrary adds the track to the user's library, named first if they added
+// it as a catalog song, so it never appears under the upload's title.
+func (p *Processor) addToLibrary(ctx context.Context, job *download.DownloadJob, trackID int64) error {
 	if p.libraryRepo == nil {
 		return nil
 	}
-	userUUID, err := uuid.Parse(userID)
+	userUUID, err := uuid.Parse(job.UserID)
 	if err != nil {
 		return fmt.Errorf("invalid user ID: %w", err)
+	}
+	if job.Recording != nil {
+		if err := p.libraryRepo.SetTrackRecording(ctx, userUUID, trackID, *job.Recording); err != nil {
+			return err
+		}
 	}
 	_, err = p.libraryRepo.AddTrackToLibrary(ctx, userUUID, trackID)
 	if err != nil {
