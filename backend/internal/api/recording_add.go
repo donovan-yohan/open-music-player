@@ -30,6 +30,7 @@ import (
 const (
 	// A busy MusicBrainz must leave time to ask the upload providers.
 	recordingIdentityBudget = 3500 * time.Millisecond
+	recordingAddBudget      = 30 * time.Second
 	recordingQueryLimit     = 512
 	// download_jobs and track_metadata_overrides hold names in VARCHAR(500).
 	recordingNameLimit = db.TrackMetadataFieldMaxLen
@@ -128,7 +129,7 @@ func (h *RecordingAddHandlers) GetUploads(w http.ResponseWriter, r *http.Request
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), recordingSourceBudget)
 	defer cancel()
-	song, settled, err := h.songForUploads(ctx, id, query.Get("indexRef"))
+	song, settled, err := h.songForUploads(ctx, id, query.Get("editionMbid"), query.Get("indexRef"))
 	if err != nil {
 		writeRecordingAddError(w, r, err)
 		return
@@ -153,7 +154,7 @@ func (h *RecordingAddHandlers) GetUploads(w http.ResponseWriter, r *http.Request
 // songForUploads returns as soon as the song's title, artist and length are
 // known. If the metadata index has them, a busy MusicBrainz delays nothing:
 // settled updates song with its answer, and its upload link, if that has arrived.
-func (h *RecordingAddHandlers) songForUploads(ctx context.Context, id uuid.UUID, indexRef string) (*recordingSong, discovery.SettledFacts, error) {
+func (h *RecordingAddHandlers) songForUploads(ctx context.Context, id uuid.UUID, editionRaw, indexRef string) (*recordingSong, discovery.SettledFacts, error) {
 	row := h.indexed(ctx, id, indexRef)
 	type answer struct {
 		song recordingSong
@@ -165,6 +166,9 @@ func (h *RecordingAddHandlers) songForUploads(ctx context.Context, id uuid.UUID,
 		music <- answer{song, err}
 	}()
 	song := indexedSong(h.Music, row)
+	if edition, err := uuid.Parse(editionRaw); err == nil && row.Title == "" {
+		song, _ = h.stored(ctx, id, edition, row)
+	}
 	known := song.Title != "" && len(song.facts.Artists) > 0 && song.LengthMs > 0
 	if !known {
 		got := <-music
@@ -189,9 +193,12 @@ func (h *RecordingAddHandlers) songForUploads(ctx context.Context, id uuid.UUID,
 func uploadsQuery(r *http.Request) (url.Values, error) {
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	for key, values := range query {
-		if !slices.Contains([]string{"q", "provider", "indexRef"}, key) || len(values) != 1 {
+		if !slices.Contains([]string{"q", "provider", "editionMbid", "indexRef"}, key) || len(values) != 1 {
 			return nil, catalog.ErrInvalid
 		}
+	}
+	if query.Has("editionMbid") && !catalog.ValidID(query.Get("editionMbid")) {
+		return nil, catalog.ErrInvalid
 	}
 	return query, err
 }
@@ -235,12 +242,15 @@ func (h *RecordingAddHandlers) Add(w http.ResponseWriter, r *http.Request) {
 		writeErrorResponse(w, http.StatusServiceUnavailable, "DOWNLOAD_UNAVAILABLE", "download processing is unavailable")
 		return
 	}
-	state, job, err := h.start(r.Context(), user, id, picked, editionRaw, indexRef)
+	// Closing the app right after tapping Add must not lose the song.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), recordingAddBudget)
+	defer cancel()
+	state, job, err := h.start(ctx, user, id, picked, editionRaw, indexRef)
 	if err == nil && state.TrackID == 0 && job.Status == download.StatusFailed {
 		// The worker's last write reached the queue and not the row. Settle the row
 		// and start again.
-		if err = h.Downloads.EndRecordingDownload(r.Context(), user, job.ID, job.Error); err == nil {
-			state, job, err = h.start(r.Context(), user, id, picked, editionRaw, indexRef)
+		if err = h.Downloads.EndRecordingDownload(ctx, user, job.ID, job.Error); err == nil {
+			state, job, err = h.start(ctx, user, id, picked, editionRaw, indexRef)
 		}
 	}
 	if err != nil {
@@ -359,6 +369,10 @@ func (h *RecordingAddHandlers) song(ctx context.Context, id, edition uuid.UUID, 
 		if edition != uuid.Nil {
 			onEdition, err = h.Music.GetEditionRecording(music, edition, id)
 			if errors.Is(err, musicbrainz.ErrNotOnEdition) || errors.Is(err, musicbrainz.ErrNotFound) {
+				// The file still lists a song under the ID it had before a merge.
+				if song, err := h.stored(ctx, id, edition, indexed); err != nil || song.EditionMBID != "" {
+					return song, err
+				}
 				return recordingSong{}, errEditionMismatch
 			}
 		}

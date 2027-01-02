@@ -40,7 +40,7 @@ Use the existing authenticated API under `/api/v1`. Keep normal Discover, upload
 
 A listener who knows the song but has no copy can let SoundQ pick an upload or choose one. Both routes are under `/api/v1`, need a signed-in account and work without a published catalog.
 
-`GET /catalog/recordings/{mbid}/uploads?q=&provider=&indexRef=` searches YouTube and SoundCloud and compares each upload with the song.
+`GET /catalog/recordings/{mbid}/uploads?q=&provider=&editionMbid=&indexRef=` searches YouTube and SoundCloud and compares each upload with the song.
 
 * `q` defaults to the first credited artist and the title. It can also be one YouTube or SoundCloud link, which returns just that upload. Another link is `400 UNSUPPORTED_LINK`. The server never logs `q`.
 * `fit` is `likely` when automatic matching accepts the upload, `possible` when it names the song or the artist and its length is plausible, and `other` for the rest. Poor matches stay in the list, last.
@@ -52,10 +52,11 @@ A listener who knows the song but has no copy can let SoundQ pick an upload or c
 
 * Without `url` the server matches. No match is `409 NO_SOURCE_FOUND`; no provider answering is `503 SOURCES_UNAVAILABLE`. With `url` it uses that upload even if the length or title differs. The link rules are those of `POST /downloads`, and a protected upload is `400 PROTECTED_LINK`. A download that turns out to be protected fails at once, without retries.
 * Success is `201` with a `jobId` for the usual download routes. Asking again returns the same job. If the account already has the song, the answer is `200` with its `trackId`. To change the upload, remove the song and add it again.
+* An add finishes even if the app closes before the answer. Ask again to get its `jobId`.
 * Until the song is saved, the listener's newest choice wins. It ends their older downloads of that song, which then read as failed with the reason. An automatic add never replaces a choice; it returns the download already under way.
 * One upload is one song in a Library. If the account saved it as another song, the answer is `409 UPLOAD_ALREADY_USED` with that song in `usedBy`, and nothing is queued. If two such adds race, the later download fails and names the song that has it.
-* The title, artist, album, cover, disc and track number come from MusicBrainz, never from the client or the upload. `editionMbid` must hold the recording, or the answer is `400 EDITION_MISMATCH`. Without it the server takes the edition the album opens with. If `indexRef` names an album that MusicBrainz's answer does not list, the song keeps that album and its cover, and `missing` names the track number.
-* When MusicBrainz is busy, `indexRef` identifies the song from the [metadata index](metadata-index.md). The index has no editions or track numbers, so those stay empty and `missing` names them. With neither, the answer is `503 MUSIC_UNAVAILABLE`.
+* The title, artist, album, cover, disc and track number come from MusicBrainz, never from the client or the upload. `editionMbid` must hold the recording, in MusicBrainz or in the metadata index, or the answer is `400 EDITION_MISMATCH`. Without it the server takes the edition the album opens with. If `indexRef` names an album that MusicBrainz's answer does not list, the song keeps that album and its cover, and `missing` names the track number.
+* When MusicBrainz is busy, `editionMbid` or `indexRef` identifies the song from the [metadata index](metadata-index.md), for both routes. An index without [tracklists](metadata-index.md#release-pages) has no editions or track numbers, so those stay empty and `missing` names them. With neither, the answer is `503 MUSIC_UNAVAILABLE`.
 
 The facts are saved with the download job, so a retry or a restart keeps them. What the upload called itself stays in `metadata_provenance.raw_provider`.
 

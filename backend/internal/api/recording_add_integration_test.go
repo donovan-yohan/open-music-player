@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -821,6 +822,74 @@ func TestAddRecordingFromTheStoredAlbum(t *testing.T) {
 			f.wait(f.account, job.JobID)
 			wantFields(t, f.song(f.account), savedPopOff)
 		})
+	}
+}
+
+// MusicBrainz gave the song a new ID after the file was made. The album page
+// still shows the old one, so it must still work.
+func TestAddRecordingUnderAnIDMergedSince(t *testing.T) {
+	f := newAddFixture(t)
+	link := f.upload("PickedByMe1", 147, nil)
+	f.storeAlbum(uuid.NewString())
+	f.add.Music = musicbrainz.NewClientWithTransport(nil, addTransport(func(r *http.Request) (*http.Response, error) {
+		body, err := os.ReadFile("../musicbrainz/testdata/release-whykiiikiii.json")
+		if err != nil || !strings.HasSuffix(r.URL.Path, digitalIssue) {
+			return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("{}")), Request: r}, err
+		}
+		body = bytes.ReplaceAll(body, []byte(popOff), []byte("11111111-2222-4333-8444-555555555555"))
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(body)), Request: r}, nil
+	}))
+	f.refuse(map[string]any{"url": link, "editionMbid": uuid.NewString()}, http.StatusBadRequest, "EDITION_MISMATCH")
+	f.run()
+	f.wait(f.account, f.request(f.account, map[string]any{"url": link, "editionMbid": digitalIssue}, http.StatusCreated).JobID)
+	wantFields(t, f.song(f.account), savedPopOff)
+}
+
+// An album page has no row of the file to name, but it knows its edition.
+func TestUploadsFromTheStoredAlbumWhileMusicBrainzIsBusy(t *testing.T) {
+	f := newAddFixture(t)
+	f.storeAlbum(uuid.NewString())
+	f.busy.Store(true)
+	path := "catalog/recordings/" + popOff + "/uploads"
+	if w := f.send(f.account, path+"?editionMbid="+digitalIssue, nil); w.Code != http.StatusOK ||
+		!strings.Contains(w.Body.String(), `"title":"Pop Off Pop Off","artist":"KiiiKiii","durationMs":141285`) {
+		t.Fatalf("uploads = %d %s", w.Code, w.Body)
+	}
+	for query, status := range map[string]int{"?editionMbid=nonsense": http.StatusBadRequest, "": http.StatusServiceUnavailable, "?editionMbid=" + uuid.NewString(): http.StatusServiceUnavailable} {
+		if w := f.send(f.account, path+query, nil); w.Code != status {
+			t.Fatalf("uploads%s = %d %s, want %d", query, w.Code, w.Body, status)
+		}
+	}
+}
+
+type hangUp struct {
+	recordingUploadFinder
+	now func()
+}
+
+func (h hangUp) SearchUploads(ctx context.Context, facts discovery.RecordingFacts, query, provider string, settled discovery.SettledFacts) discovery.RecordingUploads {
+	h.now()
+	return h.recordingUploadFinder.SearchUploads(ctx, facts, query, provider, settled)
+}
+
+// Closing the app right after tapping Add must not lose the song.
+func TestAddOutlivesItsRequest(t *testing.T) {
+	f := newAddFixture(t)
+	f.upload("TopicUpload", 141.3, map[string]any{"title": "KiiiKiii - Pop Off Pop Off (Official Audio)", "artist": nil, "uploader": "KiiiKiii - Topic"})
+	f.surface("youtube", "TopicUpload")
+	ctx, cancel := context.WithCancel(t.Context())
+	f.add.Uploads = hangUp{f.add.Uploads, cancel}
+	f.router.ServeHTTP(httptest.NewRecorder(), f.signed(http.MethodPost, f.account, "catalog/recordings/"+popOff+"/add", map[string]any{}).WithContext(ctx))
+	if ctx.Err() == nil || f.jobs() != 1 {
+		t.Fatalf("hung up = %v, jobs = %d", ctx.Err(), f.jobs())
+	}
+	f.run()
+	// Opening the app again and tapping Add joins the same download.
+	again := f.request(f.account, map[string]any{}, http.StatusCreated)
+	f.wait(f.account, again.JobID)
+	wantFields(t, f.song(f.account), savedPopOff)
+	if f.jobs() != 1 {
+		t.Fatalf("jobs = %d", f.jobs())
 	}
 }
 

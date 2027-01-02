@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -93,6 +94,12 @@ func (f *catalogFixture) delete(user uuid.UUID, path string) *httptest.ResponseR
 }
 func (f *catalogFixture) do(method string, user uuid.UUID, path string, body any) *httptest.ResponseRecorder {
 	f.t.Helper()
+	w := httptest.NewRecorder()
+	f.router.ServeHTTP(w, f.signed(method, user, path, body))
+	return w
+}
+func (f *catalogFixture) signed(method string, user uuid.UUID, path string, body any) *http.Request {
+	f.t.Helper()
 	var payload []byte
 	if body != nil {
 		if raw, ok := body.(string); ok {
@@ -116,9 +123,7 @@ func (f *catalogFixture) do(method string, user uuid.UUID, path string, body any
 	if strings.Contains(path, "/stream?") {
 		req.Header.Set("Accept-Encoding", "gzip")
 	}
-	w := httptest.NewRecorder()
-	f.router.ServeHTTP(w, req)
-	return w
+	return req
 }
 func (f *catalogFixture) importRows(from, sequence int64, records ...catalog.Record) {
 	f.t.Helper()
