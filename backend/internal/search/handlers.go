@@ -240,9 +240,12 @@ func toRecordingResponses(tracks []db.Track) []RecordingResponse {
 	recordings := make([]RecordingResponse, 0, len(tracks))
 	for _, t := range tracks {
 		coverArtURL := ""
-		if t.CoverArtURL.Valid {
+		switch {
+		case t.Recording != nil:
+			coverArtURL = t.Recording.CoverArtURL
+		case t.CoverArtURL.Valid:
 			coverArtURL = t.CoverArtURL.String
-		} else {
+		default:
 			coverArtURL = getCoverArtURL(t.MBReleaseID)
 		}
 		rec := RecordingResponse{

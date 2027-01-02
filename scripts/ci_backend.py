@@ -45,6 +45,7 @@ REQUIRED = {
         "TestLibraryPrivateFence", "TestManualSyncPipeline", "TestManualSyncBootRecovery",
         "TestWeeklyAuthenticatedDurableTracer", "TestReleaseRadarRealAccountProjectionToWire",
         "TestRadioWireOwnedPlayableReadOnlyPostgres",
+        "TestAddRecordingKeepsCatalogFacts", "TestChosenSourceStaysWithItsAccount",
         CEILING_TEST,
     },
     "internal/auth": {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -108,7 +109,7 @@ func (h *RecordingAddHandlers) GetUploads(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	query, err := catalogQuery(r, "q", "provider", "indexRef")
+	query, err := uploadsQuery(r)
 	provider, text := query.Get("provider"), strings.TrimSpace(query.Get("q"))
 	if err != nil || r.Method != http.MethodGet || (provider != "" && provider != "youtube" && provider != "soundcloud") ||
 		len(text) > recordingQueryLimit || !utf8.ValidString(text) || strings.ContainsFunc(text, unicode.IsControl) {
@@ -141,6 +142,17 @@ func (h *RecordingAddHandlers) GetUploads(w http.ResponseWriter, r *http.Request
 		Recording: recordingFactsResponse{MBID: song.MBID, Title: song.Title, Artist: song.Artist, DurationMs: song.LengthMs},
 		Query:     text, Providers: found.Providers, Uploads: found.Uploads,
 	})
+}
+
+// uploadsQuery takes each parameter once. A blank one is the same as none.
+func uploadsQuery(r *http.Request) (url.Values, error) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	for key, values := range query {
+		if !slices.Contains([]string{"q", "provider", "indexRef"}, key) || len(values) != 1 {
+			return nil, catalog.ErrInvalid
+		}
+	}
+	return query, err
 }
 
 type recordingAddResponse struct {

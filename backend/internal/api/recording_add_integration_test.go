@@ -33,6 +33,7 @@ import (
 	"github.com/openmusicplayer/backend/internal/musicbrainz"
 	"github.com/openmusicplayer/backend/internal/processor"
 	"github.com/openmusicplayer/backend/internal/radio"
+	"github.com/openmusicplayer/backend/internal/search"
 )
 
 const (
@@ -134,6 +135,7 @@ func newAddFixture(t *testing.T) *addFixture {
 	f.router = NewRouterWithConfig(&RouterConfig{
 		Logger:       logger.New(&logger.Config{Level: logger.LevelDebug, Output: f.logs}),
 		AuthHandlers: auth.NewHandlers(service), AuthService: service, Catalog: NewCatalogHandlers(CatalogOptions{Repository: f.repo, Objects: f.objects}),
+		SearchHandlers:  search.NewHandlersWithMetadataOverrides(tracks, db.NewTrackMetadataOverrideRepository(f.db)),
 		LibraryHandlers: NewLibraryHandlers(tracks, library), MatcherHandlers: matcher.NewHandler(nil, tracks),
 		TrackOverrideHandlers: NewTrackMetadataOverrideHandlers(db.NewTrackMetadataOverrideRepository(f.db), library),
 		DownloadHandlers:      NewDownloadHandlers(f.workers, ingestion), RecordingAdd: f.add,
@@ -364,6 +366,13 @@ func TestAddRecordingKeepsCatalogFacts(t *testing.T) {
 	wantFields(t, saved, map[string]any{"cover_art_url": editionCover, "artwork_url": editionCover, "source_url": chosen, "mb_verified": false})
 	provider := saved["metadata_provenance"].(map[string]any)["raw_provider"].(map[string]any)
 	wantFields(t, provider, map[string]any{"title": "[4K] FANCAM 260815 random channel reupload", "artist": "Wrong Artist", "thumbnail": "https://i.ytimg.com/vi/PickedByMe1/wrong.jpg"})
+	// Search reads the shared track, then shows this account its own song.
+	for user, want := range map[uuid.UUID]string{f.account: "Pop Off Pop Off", f.other: "[4K] FANCAM 260815 random channel reupload"} {
+		w := f.send(user, "search/recordings?q=fancam", nil)
+		if !strings.Contains(w.Body.String(), `"title":"`+want+`"`) || strings.Contains(w.Body.String(), editionCover) != (user == f.account) {
+			t.Errorf("search = %d %s", w.Code, w.Body)
+		}
+	}
 	if again := f.request(f.account, body, http.StatusOK); again.TrackID != track || again.JobID != "" {
 		t.Fatalf("repeat after saving = %+v", again)
 	}
@@ -707,7 +716,7 @@ func TestRecordingUploads(t *testing.T) {
 		}
 		return out
 	}
-	got := get("", http.StatusOK)
+	got := get("?q=&provider=&indexRef=", http.StatusOK)
 	if got.Query != "KiiiKiii Pop Off Pop Off" || got.Recording != (recordingFactsResponse{MBID: popOff, Title: "Pop Off Pop Off", Artist: "KiiiKiii", DurationMs: 141285}) {
 		t.Fatalf("recording = %+v, query = %q", got.Recording, got.Query)
 	}
@@ -746,6 +755,7 @@ func TestRecordingUploads(t *testing.T) {
 		"?q=" + url.QueryEscape("https://example.com/song.mp3"): "UNSUPPORTED_LINK",
 		"?provider=spotify": "INVALID_REQUEST",
 		"?artist=someone":   "INVALID_REQUEST",
+		"?q=one&q=two":      "INVALID_REQUEST",
 	} {
 		if w := f.send(f.account, "catalog/recordings/"+popOff+"/uploads"+query, nil); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"`+code+`"`) {
 			t.Errorf("uploads%s = %d %s", query, w.Code, w.Body)
