@@ -125,6 +125,54 @@ ResponseBody music(List<Map<String, dynamic>> results,
       'results': results,
     });
 
+/// The opaque reference the server gives a song of its metadata file.
+String indexRefOf(String mbid) =>
+    '${'a' * 64}.${mbid.substring(0, 8)}${mbid.substring(28)}';
+
+/// A recommended song, as `/me/discovery/picks` lists it.
+Map<String, dynamic> pick(String title,
+        {required String id,
+        String artist = 'KiiiKiii',
+        String? album,
+        String? group,
+        String? version,
+        int? ms,
+        String? date}) =>
+    {
+      'kind': 'song',
+      'mbid': id,
+      'title': title,
+      'artist': artist,
+      'artistMbids': [kiiikiii],
+      if (album != null) 'album': album,
+      if (group != null) 'albumMbid': group,
+      if (version != null) 'version': version,
+      if (ms != null) 'durationMs': ms,
+      if (date != null) 'releaseDate': date,
+      'reason': 'From your Library',
+      'canSave': false,
+    };
+ResponseBody picks(List<Map<String, dynamic>> songs,
+        {List<Map<String, dynamic>> releases = const [],
+        String source = 'index',
+        String status = 'ready',
+        bool refs = true}) =>
+    jsonReply({
+      'revision': uuid(900),
+      'source': source,
+      if (source == 'index') ...{
+        'indexAsOf': '2026-12-28T00:01:02.123456789Z',
+        if (refs)
+          'indexRefs': {
+            for (final song in [...songs, ...releases])
+              song['mbid']: indexRefOf(song['mbid'] as String)
+          }
+      },
+      'status': status,
+      'songs': songs,
+      'releases': releases,
+    });
+
 /// As the server answers, including the error shape of a busy MusicBrainz.
 ResponseBody refusal(int status, String code) => jsonReply({
       'error': {'code': code, 'message': 'fixture'}

@@ -24,23 +24,28 @@ class DiscoverSong {
       this.trackId,
       this.entry});
 
-  factory DiscoverSong.row(MusicEntry row) {
-    final entry = row.entry;
-    return DiscoverSong(
-        api: entry.catalog,
-        mbid: entry.mbid,
-        title: entry.title,
-        artist: entry.artist,
-        artistMbid: entry.artistMbids.firstOrNull,
-        album: entry.album,
-        release: ReleaseGroupId.tryParse(entry.albumMbid),
-        version: entry.version,
-        durationMs: entry.durationMs,
-        indexRef: entry.indexRef,
-        covers: DiscoverCover.forRelease(row.coverGroup),
-        trackId: entry.trackId,
-        entry: entry);
-  }
+  factory DiscoverSong.row(MusicEntry row) =>
+      DiscoverSong._of(row.entry, row.coverGroup);
+
+  /// A recommended song. Its cover is the one of the release it names.
+  factory DiscoverSong.pick(CatalogEntry entry) =>
+      DiscoverSong._of(entry, ReleaseGroupId.tryParse(entry.albumMbid));
+
+  factory DiscoverSong._of(CatalogEntry entry, ReleaseGroupId? coverGroup) =>
+      DiscoverSong(
+          api: entry.catalog,
+          mbid: entry.mbid,
+          title: entry.title,
+          artist: entry.artist,
+          artistMbid: entry.artistMbids.firstOrNull,
+          album: entry.album,
+          release: ReleaseGroupId.tryParse(entry.albumMbid),
+          version: entry.version,
+          durationMs: entry.durationMs,
+          indexRef: entry.indexRef,
+          covers: DiscoverCover.forRelease(coverGroup),
+          trackId: entry.trackId,
+          entry: entry);
 
   final CatalogApi api;
   final String mbid, title;
