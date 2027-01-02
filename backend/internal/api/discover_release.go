@@ -17,8 +17,12 @@ import (
 const (
 	discoverReleasePattern = "GET /api/v1/discover/releases/{mb_id}"
 
-	// Two paced reads of up to five seconds each, when neither is cached.
+	// Two paced reads when neither is cached, and room to ask again.
 	discoverReleaseBudget = 10*time.Second + 500*time.Millisecond
+
+	// The shared pacer already keeps provider requests a second apart. During
+	// a longer hold it refuses at once, so a repeat must not spin.
+	busyPause = 500 * time.Millisecond
 )
 
 // ReleaseReader is the cached, paced MusicBrainz reader behind a release page.
@@ -86,7 +90,9 @@ func (h *CatalogHandlers) discoverRelease(_ http.ResponseWriter, r *http.Request
 		return nil, catalog.ErrUnavailable
 	}
 	group := uuid.MustParse(r.PathValue("mb_id"))
-	listed, err := h.Releases.BrowseReleaseGroupEditions(r.Context(), group, musicbrainz.DiscoverBrowseMaxLimit, 0)
+	listed, err := whileBusy(r.Context(), func() (*musicbrainz.DiscoverBrowsePage[musicbrainz.DiscoverEdition], error) {
+		return h.Releases.BrowseReleaseGroupEditions(r.Context(), group, musicbrainz.DiscoverBrowseMaxLimit, 0)
+	})
 	if err != nil {
 		return nil, releaseError(err)
 	}
@@ -100,7 +106,9 @@ func (h *CatalogHandlers) discoverRelease(_ http.ResponseWriter, r *http.Request
 	} else if !truncated && !slices.ContainsFunc(listed.Results, func(e musicbrainz.DiscoverEdition) bool { return e.ReleaseMBID == wanted }) {
 		return nil, catalog.ErrNotFound
 	}
-	open, err := h.Releases.GetEditionTracklist(r.Context(), uuid.MustParse(wanted))
+	open, err := whileBusy(r.Context(), func() (*musicbrainz.DiscoverEditionTracklist, error) {
+		return h.Releases.GetEditionTracklist(r.Context(), uuid.MustParse(wanted))
+	})
 	if err != nil {
 		return nil, releaseError(err)
 	}
@@ -143,6 +151,24 @@ func (h *CatalogHandlers) discoverRelease(_ http.ResponseWriter, r *http.Request
 		page.Tracks[i].TrackID = owned[page.Tracks[i].RecordingMBID]
 	}
 	return page, nil
+}
+
+// whileBusy repeats a read that MusicBrainz turned away, for as long as the
+// listener's own request lasts. It sheds load in short bursts that often refuse
+// most requests, and one refusal would otherwise cost the whole page. Any other
+// failure is final.
+func whileBusy[T any](ctx context.Context, read func() (T, error)) (T, error) {
+	for {
+		value, err := read()
+		if !errors.Is(err, musicbrainz.ErrCatalogBusy) {
+			return value, err
+		}
+		select {
+		case <-ctx.Done():
+			return value, err
+		case <-time.After(busyPause):
+		}
+	}
 }
 
 func releaseError(err error) error {

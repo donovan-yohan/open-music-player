@@ -21,21 +21,38 @@ type fakeReleases struct {
 	tracklists map[string]*musicbrainz.DiscoverEditionTracklist
 	err        error
 	opened     []string
+	refusals   int // busy replies before each answer
+	refused    int
+}
+
+func (r *fakeReleases) busy() bool {
+	if r.refused < r.refusals {
+		r.refused++
+		return true
+	}
+	r.refused = 0
+	return false
 }
 
 func (r *fakeReleases) BrowseReleaseGroupEditions(_ context.Context, _ uuid.UUID, limit, offset int) (*musicbrainz.DiscoverBrowsePage[musicbrainz.DiscoverEdition], error) {
 	if limit != musicbrainz.DiscoverBrowseMaxLimit || offset != 0 {
 		return nil, musicbrainz.ErrInvalidDiscoverBrowse
 	}
+	if r.busy() {
+		return nil, musicbrainz.ErrCatalogBusy
+	}
 	return &musicbrainz.DiscoverBrowsePage[musicbrainz.DiscoverEdition]{Results: r.editions, Total: max(r.total, len(r.editions))}, r.err
 }
 
 func (r *fakeReleases) GetEditionTracklist(_ context.Context, id uuid.UUID) (*musicbrainz.DiscoverEditionTracklist, error) {
+	if r.busy() {
+		return nil, musicbrainz.ErrCatalogBusy
+	}
 	r.opened = append(r.opened, id.String())
 	if list := r.tracklists[id.String()]; list != nil {
 		return list, nil
 	}
-	return nil, musicbrainz.ErrCatalogBusy
+	return nil, errors.New("unreadable tracklist")
 }
 
 func TestDiscoverReleasePage(t *testing.T) {
@@ -100,6 +117,13 @@ func TestDiscoverReleasePage(t *testing.T) {
 	if page := get(f.account, "?edition="+later.ReleaseMBID, 200); page.Edition.ReleaseMBID != later.ReleaseMBID || page.Title != "Harbour" || len(page.Editions) != 3 || page.Tracks[0].Title != "Undertow" {
 		t.Fatalf("another edition: %+v", page)
 	}
+
+	// MusicBrainz turning each read away at first doesn't cost the page.
+	releases.refusals = 2
+	if page := get(f.account, "", 200); page.Edition.ReleaseMBID != original.ReleaseMBID || len(page.Tracks) != 4 {
+		t.Fatalf("after a busy spell: %+v", page)
+	}
+	releases.refusals = 0
 
 	releases.opened = nil
 	get(f.account, "?edition="+stranger.ReleaseMBID, 404)

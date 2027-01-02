@@ -171,6 +171,9 @@ func (c *Client) fetchDiscoverTracklist(ctx context.Context, reqURL string) ([]b
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, ErrNotFound
 	}
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		return nil, ErrCatalogBusy
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("MusicBrainz tracklist returned status %d", resp.StatusCode)
 	}
