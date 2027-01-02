@@ -55,6 +55,10 @@ func TestDefaultEdition(t *testing.T) {
 			songs(edition("original", "Official", "2001-05-01", "GB", "CD"), 14, ""),
 			songs(edition("budget", "Official", "2005-05-01", "GB", "CD"), 10, ""),
 		}, "original"},
+		{"not a single song issued a day later", []DiscoverEdition{
+			songs(edition("original", "Official", "2026-08-10", "XW", "Digital Media"), 6, ""),
+			songs(edition("excerpt", "Official", "2026-08-11", "XW", "Digital Media"), 1, ""),
+		}, "original"},
 		{"uncensored", []DiscoverEdition{
 			songs(edition("a-clean", "Official", "2016-04-23", "XW", "Digital Media"), 12, "clean"),
 			songs(edition("explicit", "Official", "2016-04-23", "US", "Digital Media"), 12, "explicit"),

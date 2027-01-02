@@ -40,12 +40,13 @@ func DefaultEdition(editions []DiscoverEdition) (DiscoverEdition, bool) {
 }
 
 // usualLength is the number of songs on most official editions. When two are as
-// common, it is the one from the earlier year, or else the smaller. It is 0 when
-// no edition says.
+// common, it is the one that came out first, or else the smaller. A bare year
+// counts as its first day, which keeps one order however the editions come. It
+// is 0 when no edition says.
 func usualLength(editions []DiscoverEdition) int {
 	type length struct {
 		songs, editions int
-		year            string
+		since           string
 	}
 	lengths := make(map[int]length)
 	for _, e := range editions {
@@ -53,8 +54,8 @@ func usualLength(editions []DiscoverEdition) int {
 			l := lengths[*e.ListedTracks]
 			l.songs = *e.ListedTracks
 			l.editions++
-			if year := (e.Date + "9999")[:4]; l.year == "" || year < l.year {
-				l.year = year
+			if date := cmp.Or(e.Date, "9999"); l.since == "" || date < l.since {
+				l.since = date
 			}
 			lengths[l.songs] = l
 		}
@@ -62,7 +63,7 @@ func usualLength(editions []DiscoverEdition) int {
 	var usual length
 	for _, l := range lengths {
 		if usual.songs == 0 || cmp.Or(
-			cmp.Compare(usual.editions, l.editions), cmp.Compare(l.year, usual.year), cmp.Compare(l.songs, usual.songs),
+			cmp.Compare(usual.editions, l.editions), cmp.Compare(l.since, usual.since), cmp.Compare(l.songs, usual.songs),
 		) < 0 {
 			usual = l
 		}
