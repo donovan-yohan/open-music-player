@@ -105,15 +105,16 @@ func markOwned(ctx context.Context, q queryer, user uuid.UUID, entries []catalog
 }
 
 // SetTrackRecording remembers, for one account, which catalog song it added a
-// shared track as. The shared row is untouched. Adding the same song again keeps
-// the listener's own corrections; another song replaces them.
+// shared track as. The shared row is untouched. What the listener typed themselves
+// stays, unless they typed it for another song.
 func (r *LibraryRepository) SetTrackRecording(ctx context.Context, userID uuid.UUID, trackID int64, recording download.Recording) error {
 	data, err := recordingJSON(&recording)
 	if err != nil {
 		return err
 	}
 	kept := func(field string) string {
-		return fmt.Sprintf(`CASE WHEN o.recording->>'mbid' = EXCLUDED.recording->>'mbid' AND o.%[1]s IS DISTINCT FROM o.recording->>'%[1]s'
+		return fmt.Sprintf(`CASE WHEN o.%[1]s IS NOT NULL AND (o.recording IS NULL OR
+			o.recording->>'mbid' = EXCLUDED.recording->>'mbid' AND o.%[1]s IS DISTINCT FROM o.recording->>'%[1]s')
 			THEN o.%[1]s ELSE EXCLUDED.%[1]s END`, field)
 	}
 	result, err := r.db.ExecContext(ctx, `

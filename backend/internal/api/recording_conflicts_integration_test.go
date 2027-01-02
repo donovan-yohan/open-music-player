@@ -48,3 +48,26 @@ func TestACutReleaseListKeepsTheAlbum(t *testing.T) {
 		"title": "Pop Off Pop Off", "album": "WhyKiiiKiii", "cover_art_url": albumCover, "release_group_mbid": whyKiiiKiii, "release_mbid": nil, "track_number": nil,
 	})
 }
+
+func TestAddKeepsTheListenersOwnEdits(t *testing.T) {
+	f := newAddFixture(t)
+	link := f.upload("PickedByMe1", 147, nil)
+	f.run()
+	var plain CreateDownloadResponse
+	if err := json.Unmarshal(f.send(f.account, "downloads", map[string]any{"url": link}).Body.Bytes(), &plain); err != nil {
+		t.Fatal(err)
+	}
+	track := f.wait(f.account, plain.JobID)
+	if w := f.put(f.account, fmt.Sprintf("tracks/%d/metadata-override", track), `{"title":"My Title","artist":null,"album":"My Album"}`); w.Code != http.StatusOK {
+		t.Fatalf("edit = %d %s", w.Code, w.Body)
+	}
+	f.wait(f.account, f.request(f.account, map[string]any{"url": link}, http.StatusCreated).JobID)
+	// What they typed stays. What they left alone is now the song's.
+	wantFields(t, f.song(f.account), map[string]any{
+		"title": "My Title", "artist": "KiiiKiii", "album": "My Album", "track_number": 3, "recording_mbid": popOff, "has_metadata_override": true,
+	})
+	if w := f.put(f.account, fmt.Sprintf("tracks/%d/metadata-override", track), `{"title":null,"artist":null,"album":null}`); w.Code != http.StatusOK {
+		t.Fatalf("reset = %d %s", w.Code, w.Body)
+	}
+	wantFields(t, f.song(f.account), savedPopOff)
+}
