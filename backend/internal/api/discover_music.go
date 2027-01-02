@@ -47,11 +47,14 @@ type musicPage struct {
 }
 
 func musicError(w http.ResponseWriter, err error) {
-	if errors.Is(err, catalog.ErrInvalid) {
-		writeLibraryError(w, 400, "INVALID_REQUEST", "invalid music search")
-		return
+	switch {
+	case errors.Is(err, catalog.ErrInvalid):
+		writeLibraryError(w, 400, "INVALID_REQUEST", "invalid music request")
+	case errors.Is(err, catalog.ErrNotFound):
+		writeLibraryError(w, 404, "NOT_FOUND", "release unavailable")
+	default:
+		writeLibraryError(w, 503, "MUSIC_UNAVAILABLE", "music information is unavailable")
 	}
-	writeLibraryError(w, 503, "MUSIC_UNAVAILABLE", "music search is unavailable")
 }
 
 func newMusicResult(e catalog.Entry, releaseType string) musicResult {

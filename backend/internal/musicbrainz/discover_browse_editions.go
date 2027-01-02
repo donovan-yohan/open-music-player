@@ -34,6 +34,17 @@ type DiscoverEdition struct {
 	DiscCount              int            `json:"discCount"`
 	Formats                []string       `json:"formats,omitempty"`
 	CoverArtURL            string         `json:"coverArtUrl"`
+	// Group describes the release as a whole. It comes with every edition, so
+	// a release page needs no request of its own for it.
+	Group DiscoverEditionGroup `json:"-"`
+	// ListedTracks adds up the audio tracks of every medium. It is nil unless
+	// all of them say how many they have.
+	ListedTracks *int `json:"-"`
+}
+
+type DiscoverEditionGroup struct {
+	Title, Artist, ReleaseType, FirstReleaseDate string
+	ArtistCredits                                []ArtistCredit
 }
 
 type DiscoverEditionTracklist struct {
@@ -65,7 +76,11 @@ type discoverReleaseProviderRow struct {
 	Status         string                 `json:"status"`
 	Disambiguation string                 `json:"disambiguation"`
 	ReleaseGroup   struct {
-		ID string `json:"id"`
+		ID               string                 `json:"id"`
+		Title            string                 `json:"title"`
+		PrimaryType      string                 `json:"primary-type"`
+		FirstReleaseDate string                 `json:"first-release-date"`
+		ArtistCredit     []discoverArtistCredit `json:"artist-credit"`
 	} `json:"release-group"`
 	Media []discoverMedium `json:"media"`
 }
@@ -177,18 +192,30 @@ func (c *Client) discoverEditionRow(row discoverReleaseProviderRow) (DiscoverEdi
 		return DiscoverEdition{}, errInvalidDiscoverResponse
 	}
 	formats := make([]string, 0, len(row.Media))
+	listed, counted := 0, len(row.Media) > 0
 	for _, medium := range row.Media {
+		if medium.TrackCount == nil || *medium.TrackCount < 0 {
+			counted = false
+		} else {
+			listed += *medium.TrackCount
+		}
 		if medium.Format != "" && !slices.Contains(formats, medium.Format) {
 			formats = append(formats, medium.Format)
 		}
 	}
 	artist, credits, truncated := projectDiscoverCredits(row.ArtistCredit)
-	return DiscoverEdition{
+	group := DiscoverEditionGroup{Title: row.ReleaseGroup.Title, ReleaseType: knownReleaseType(row.ReleaseGroup.PrimaryType), FirstReleaseDate: row.ReleaseGroup.FirstReleaseDate}
+	group.Artist, group.ArtistCredits, _ = projectDiscoverCredits(row.ReleaseGroup.ArtistCredit)
+	edition := DiscoverEdition{
 		ReleaseMBID: row.ID, ReleaseGroupMBID: row.ReleaseGroup.ID, Title: row.Title,
 		Artist: artist, ArtistCredits: credits, ArtistCreditsTruncated: truncated, Date: row.Date, Country: row.Country,
 		Status: row.Status, Disambiguation: row.Disambiguation, DiscCount: len(row.Media), Formats: formats,
-		CoverArtURL: c.GetCoverArtURL(row.ID),
-	}, nil
+		CoverArtURL: c.GetCoverArtURL(row.ID), Group: group,
+	}
+	if counted {
+		edition.ListedTracks = &listed
+	}
+	return edition, nil
 }
 
 func (c *Client) discoverTracklist(row discoverReleaseProviderRow) (*DiscoverEditionTracklist, error) {

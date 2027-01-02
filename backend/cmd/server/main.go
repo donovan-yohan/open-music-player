@@ -1198,6 +1198,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		SimilarArtistAlgorithm: listenbrainz.PinnedAlgorithm,
 		Lookup:                 lookupRecording,
 		LiveMusic:              mbClient.SearchMusic,
+		Releases:               mbClient,
 		Pool:                   radioPool,
 		AnalyzeKeptSong:        jobProcessor.AnalyzeKeptSong,
 		Offers:                 releaseOffers,

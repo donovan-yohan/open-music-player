@@ -158,6 +158,66 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
+  /discover/releases/{mb_id}:
+    get:
+      tags: [Browse]
+      operationId: discoverRelease
+      summary: Open a release with its editions, ordered tracklist and your saved copies
+      description: |
+        mb_id is a release group. Without edition the server picks the earliest official one, so
+        every client opens the same page. Metadata comes from MusicBrainz or its cache. There is
+        no answer without a complete tracklist.
+      parameters:
+        - $ref: '#/components/parameters/CatalogMbid'
+        - { name: edition, in: query, description: A concrete release in this group., schema: { $ref: '#/components/schemas/CatalogId' } }
+      responses:
+        '200':
+          description: One edition and a list of the others.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [releaseGroupMbid, title, artist, artistCredits, edition, editions, editionsTruncated, tracks]
+                properties:
+                  releaseGroupMbid: { $ref: '#/components/schemas/CatalogId' }
+                  title: { type: string, minLength: 1 }
+                  artist: { type: string }
+                  artistCredits:
+                    type: array
+                    items: { type: object, properties: { mbid: { $ref: '#/components/schemas/CatalogId' }, name: { type: string } } }
+                  releaseType: { type: string, enum: [Album, EP, Single, Broadcast, Other], description: Absent when MusicBrainz has none. }
+                  releaseDate: { type: string, description: 'Year, year-month or full date of the first release.' }
+                  edition:
+                    allOf:
+                      - $ref: '#/components/schemas/ReleaseEdition'
+                      - type: object
+                        required: [trackCount, coverArtUrl]
+                        properties:
+                          trackCount: { type: integer, minimum: 0, description: 'Rows in tracks, including hidden and data tracks.' }
+                          coverArtUrl: { type: string, format: uri }
+                  editions: { type: array, maxItems: 25, items: { $ref: '#/components/schemas/ReleaseEdition' } }
+                  editionsTruncated: { type: boolean, description: The group has more editions than are listed. }
+                  tracks:
+                    type: array
+                    description: In disc and track order. A recording can appear more than once.
+                    items:
+                      type: object
+                      required: [disc, position, kind, title]
+                      properties:
+                        disc: { type: integer, minimum: 1 }
+                        position: { type: integer, minimum: 0, description: 0 is a hidden track before the first. }
+                        number: { type: string, description: 'As printed, such as A1.' }
+                        kind: { type: string, enum: [track, pregap, data] }
+                        title: { type: string, minLength: 1 }
+                        artist: { type: string }
+                        recordingMbid: { $ref: '#/components/schemas/CatalogId' }
+                        durationMs: { type: integer, minimum: 0 }
+                        trackId: { type: integer, format: int64, minimum: 1, description: This account's own copy. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
   /catalog/search:
     get:
       tags: [Browse]
@@ -2503,6 +2563,17 @@ components:
         sourceId: { $ref: '#/components/schemas/CatalogId' }
         canSave: { type: boolean }
         reason: { type: string }
+    ReleaseEdition:
+      type: object
+      required: [releaseMbid, formats, disambiguation, discCount]
+      properties:
+        releaseMbid: { $ref: '#/components/schemas/CatalogId' }
+        date: { type: string, description: 'Year, year-month or full date.' }
+        country: { type: string }
+        formats: { type: array, items: { type: string } }
+        disambiguation: { type: string }
+        discCount: { type: integer, minimum: 0 }
+        trackCount: { type: integer, minimum: 0, description: 'Audio tracks on all discs, without hidden or data tracks. Absent unless every disc has a count.' }
     DiscoverMusic:
       type: object
       required: [kind, mbid, title, version]

@@ -38,6 +38,7 @@ type CatalogOptions struct {
 	AnalyzeKeptSong        func(int64, catalog.Audio)
 	Lookup                 func(context.Context, catalog.Record) ([]catalog.Source, bool)
 	LiveMusic              func(ctx context.Context, kind, text, artist string) ([]catalog.Record, error)
+	Releases               ReleaseReader
 	Offers                 func(context.Context, string, string) ([]ReleaseOffer, bool, error)
 	Location               *time.Location
 	SimilarArtistAlgorithm string
@@ -81,7 +82,7 @@ func (r *Router) registerCatalog() {
 	h := r.catalog
 	register := func(pattern string, budget time.Duration, action catalogAction) {
 		fail := catalogError
-		if pattern == discoverMusicPattern {
+		if pattern == discoverMusicPattern || pattern == discoverReleasePattern {
 			fail = musicError
 		}
 		authorized := r.withAuth(func(w http.ResponseWriter, req *http.Request) {
@@ -137,6 +138,7 @@ func (r *Router) registerCatalog() {
 	register("GET /api/v1/me/discovery/picks", 15*time.Second, h.tastePicks)
 	register("GET /api/v1/me/discovery/starters", radioRequestTimeout, r.libraryStarters)
 	register(discoverMusicPattern, musicBudget, h.discoverMusic)
+	register(discoverReleasePattern, discoverReleaseBudget, h.discoverRelease)
 	register("GET /api/v1/catalog/search", 3*time.Second, h.search)
 	register("GET /api/v1/catalog/source-search", 3*time.Second, h.sourceSearch)
 	register("GET /api/v1/catalog/releases", 3*time.Second, h.releases)

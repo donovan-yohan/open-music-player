@@ -41,6 +41,11 @@ play it. `match` is `strong` when the first result fits the words typed,
 With `artistMbid`, the same route lists or searches one artist's songs or
 albums by their MusicBrainz ID. An artist of the same name is never mixed in.
 
+Opening an album uses `GET /api/v1/discover/releases/{release group}`. This
+file has no editions, track order or release types, so the page comes from
+MusicBrainz or its cache. If the tracklist can't be read, the route answers 503
+rather than a list in no particular order.
+
 ## What answers a request
 
 The rest of this page describes the other routes, which ask MusicBrainz first.
