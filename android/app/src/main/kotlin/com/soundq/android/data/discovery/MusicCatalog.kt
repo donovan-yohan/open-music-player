@@ -195,5 +195,12 @@ internal class MusicCatalog(private val api: SoundQApi) {
         api.trackDetailsSnapshot(scope, id, valid)?.takeIf { it.verified && it.recording?.value == recording.value }?.track
 
     /** An upload this listener chose is theirs to play without being proof of the recording for anyone else. */
-    fun accountCopy(scope: AccountScope, id: TrackId, valid: () -> Boolean): Track? = api.trackDetailsSnapshot(scope, id, valid)?.track
+    fun accountCopy(scope: AccountScope, id: TrackId, valid: () -> Boolean): Track? = accountCopies(scope, listOf(id), valid).singleOrNull()
+    /** One read for all of them, in the order asked. Looking is not news, so it announces no Library change. */
+    fun accountCopies(scope: AccountScope, ids: List<TrackId>, valid: () -> Boolean): List<Track> {
+        val rows = api.libraryRows(scope, ids.toSet(), valid)
+        if (!valid()) throw SafeFailure(SafeFailure.Reason.Retired)
+        api.session.checkRemote(scope)
+        return ids.mapNotNull { rows[it]?.track }
+    }
 }

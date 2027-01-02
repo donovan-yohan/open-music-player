@@ -42,6 +42,8 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
     private val data = JSONObject(InstrumentationRegistry.getInstrumentation().context.assets.open("discover-music.json").bufferedReader().use { it.readText() })
     class Sent(val method: String, val path: String, val query: Map<String, String>, val body: JSONObject?)
     val sent = CopyOnWriteArrayList<Sent>()
+    /** Every signed-in request by route, whoever answers it. A journey that loops shows up here. */
+    val routes = ConcurrentHashMap<String, Int>()
     /** Replies wait here until the journey lets them go. */
     val held = ConcurrentHashMap<String, CountDownLatch>()
     @Volatile var musicDown = false
@@ -81,6 +83,7 @@ internal class DiscoverMusicFixture(private val fallback: Dispatcher) : Dispatch
     override fun dispatch(request: RecordedRequest): MockResponse {
         val path = request.url.encodedPath.removePrefix("/api/v1")
         if (request.headers["Authorization"] != "Bearer synthetic-fixture-access") return fallback.dispatch(request)
+        routes.merge("${request.method} ${path.replace(Regex("[0-9a-f]{8}-[0-9a-f-]{27}|(?<=/)[0-9]+"), "{id}")}", 1, Int::plus)
         val query = request.url.queryParameterNames.associateWith { request.url.queryParameter(it).orEmpty() }
         val reads = Regex("/catalog/recordings/([0-9a-f-]{36})/(uploads|add)").matchEntire(path)
         val mine = path == "/discover/music" || path.startsWith("/discover/releases/") || reads != null || path == "/discovery/preview" ||

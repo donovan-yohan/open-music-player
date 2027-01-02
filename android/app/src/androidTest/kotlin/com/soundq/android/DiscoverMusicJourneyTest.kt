@@ -37,11 +37,16 @@ class DiscoverMusicJourneyTest {
     }
     @After fun stop() {
         server.held.values.forEach { it.countDown() }
+        // Downloads are followed on a timer. Everything else is asked for by a tap or one change, never by an answer.
+        val routes = server.routes.toSortedMap()
+        android.util.Log.i("DiscoverRoutes", routes.toString())
+        val busy = routes.filter { (route, count) -> count > if (route.startsWith("GET /downloads")) 40 else 12 }
         ProductTransportFixture.server.dispatcher = fallback
         covers.close()
         val vm = model
         compose.runOnIdle { vm.logout() }
         until("signed out") { app.graph.session.capture() == null }
+        assertTrue("One journey asked too often: $busy", busy.isEmpty())
     }
 
     private fun shown(matcher: SemanticsMatcher) = compose.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
@@ -286,7 +291,8 @@ class DiscoverMusicJourneyTest {
         search("KiiiKiii")
         val row = hasContentDescription("UNCUT GEM, KiiiKiii, Release, 2025") and hasClickAction()
         waitFor(row)
-        until("the next step", 10_000) { covers.asked.isNotEmpty() }
+        // An earlier journey in this process may have left the covers in the public cache.
+        until("covers are drawn", 10_000) { com.soundq.android.product.discovery.CoverArt.rows.resources()[2] > 0 }
         val withCover = compose.onNode(row).getUnclippedBoundsInRoot()
         capture("search-all")
         covers.missing = true
@@ -377,6 +383,25 @@ class DiscoverMusicJourneyTest {
         until("the next step", 10_000) { compose.onAllNodes(isSelectable() and isSelected() and hasContentDescription("Pop Off Pop Off, KiiiKiii", substring = true)).fetchSemanticsNodes().size == 1 }
         compose.onNodeWithContentDescription("Use this source, adds to Library").assertIsEnabled()
         capture("choose-source-link")
+    }
+
+    /** What is saved here is checked after any Library change, once for all of it, and the check is not a change itself. */
+    @Test fun severalSavedSongsLeaveTheLibraryAlone() {
+        server.automatic = server.uploads().getJSONObject(0).getString("url")
+        openWhyKiiiKiii()
+        for (title in listOf("Hey Hi", "Pop Off Pop Off", "SWEET SOUR")) {
+            tap(named("Add to Library: $title, KiiiKiii"))
+            waitFor(hasContentDescription("In Library: $title"))
+        }
+        fun reads() = server.sent("/library").size
+        assertTrue("Three saves: ${reads()}", reads() <= 12)
+        Thread.sleep(1_500)
+        val before = reads()
+        val scope = app.graph.session.capture()!!
+        assertNotNull(app.graph.api.trackDetailsSnapshot(scope, com.soundq.android.data.TrackId(server.saved.getValue(POP_OFF))) { true })
+        Thread.sleep(4_000)
+        assertEquals("One readback and one check", before + 2, reads())
+        assertEquals(3, server.adds().size)
     }
 
     /** One upload is never two songs, and the newest pick replaces a download that is still running. */
