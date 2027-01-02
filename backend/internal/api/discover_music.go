@@ -57,8 +57,8 @@ func musicError(w http.ResponseWriter, err error) {
 	}
 }
 
-func newMusicResult(e catalog.Entry, releaseType string) musicResult {
-	r := musicResult{Identity: e.Identity, Version: e.Version, ReleaseType: releaseType,
+func newMusicResult(e catalog.Entry) musicResult {
+	r := musicResult{Identity: e.Identity, Version: e.Version, ReleaseType: e.ReleaseType,
 		TrackID: e.TrackID, IndexRef: e.IndexRef, SourceID: e.SourceID, CanSave: e.CanSave}
 	switch e.Kind {
 	case catalog.Song:
@@ -149,14 +149,15 @@ func (h *CatalogHandlers) localMusic(ctx context.Context, user uuid.UUID, s cata
 	}
 	page.AsOf, page.Match, page.HasMore = &found.AsOf, found.Match, found.HasMore
 	for _, e := range found.Results {
-		page.Results = append(page.Results, newMusicResult(e, ""))
+		page.Results = append(page.Results, newMusicResult(e))
 	}
 	return page, nil
 }
 
-// liveMusic fails only if MusicBrainz answered nothing at all. One kind is
-// asked at a time: the shared pacer would queue them anyway, and after a busy
-// reply the rest aren't sent.
+// liveMusic fails only if MusicBrainz answered nothing at all, so until it has,
+// a busy reply is asked again for as long as the budget lasts. After that it
+// ends the attempt with what there is. One kind is asked at a time: the shared
+// pacer would queue them anyway.
 func (h *CatalogHandlers) liveMusic(ctx context.Context, user uuid.UUID, s catalog.Search) (musicPage, error) {
 	if h.LiveMusic == nil {
 		return musicPage{}, catalog.ErrUnavailable
@@ -165,12 +166,19 @@ func (h *CatalogHandlers) liveMusic(ctx context.Context, user uuid.UUID, s catal
 	if s.Kind == "" || s.Kind == "all" {
 		kinds = []string{catalog.Song, catalog.Artist, catalog.Album}
 	}
-	upstream, cancel := context.WithTimeout(ctx, liveMusicBudget)
+	upstream, cancel := context.WithTimeout(ctx, h.liveBudget)
 	defer cancel()
 	var hits []catalog.Hit
 	answered := 0
 	for _, kind := range kinds {
-		rows, err := h.LiveMusic(upstream, kind, s.Text, s.ArtistMBID)
+		ask := func() ([]catalog.Record, error) { return h.LiveMusic(upstream, kind, s.Text, s.ArtistMBID) }
+		var rows []catalog.Record
+		var err error
+		if answered == 0 {
+			rows, err = whileBusy(upstream, ask)
+		} else {
+			rows, err = ask()
+		}
 		if err != nil {
 			if upstream.Err() != nil || errors.Is(err, musicbrainz.ErrCatalogBusy) {
 				break
@@ -179,7 +187,7 @@ func (h *CatalogHandlers) liveMusic(ctx context.Context, user uuid.UUID, s catal
 		}
 		answered++
 		for _, row := range rows {
-			hits = append(hits, catalog.Hit{Record: row, Entry: catalog.Entry{Identity: row.Identity}})
+			hits = append(hits, catalog.Hit{Record: row, Entry: catalog.Entry{Identity: row.Identity, ReleaseType: row.ReleaseType}})
 		}
 	}
 	if answered == 0 {
@@ -206,8 +214,8 @@ func (h *CatalogHandlers) liveMusic(ctx context.Context, user uuid.UUID, s catal
 		return musicPage{}, err
 	}
 	page := musicPage{Source: "musicbrainz", Match: match, Partial: answered < len(kinds), Results: make([]musicResult, len(shown))}
-	for i, hit := range shown {
-		page.Results[i] = newMusicResult(entries[i], hit.Record.ReleaseType)
+	for i := range shown {
+		page.Results[i] = newMusicResult(entries[i])
 	}
 	// Every page is cut from the same cached first pages. If one is missing
 	// now and arrives later, the next page would be cut from another list.

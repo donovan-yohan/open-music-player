@@ -56,6 +56,7 @@ type CatalogHandlers struct {
 	tasteWrites        chan struct{}
 	presented          presentedSources
 	selectionNamespace uuid.UUID
+	liveBudget         time.Duration // liveMusicBudget, or less in a test that waits it out
 }
 
 func NewCatalogHandlers(o CatalogOptions) *CatalogHandlers {
@@ -63,7 +64,7 @@ func NewCatalogHandlers(o CatalogOptions) *CatalogHandlers {
 		o.Location = time.UTC
 	}
 	// Four bounded objects is at most 40 MB of admitted audio payload per server.
-	return &CatalogHandlers{CatalogOptions: o, transfers: make(chan struct{}, 4), tasteWrites: make(chan struct{}, 4), selectionNamespace: uuid.New()}
+	return &CatalogHandlers{CatalogOptions: o, transfers: make(chan struct{}, 4), tasteWrites: make(chan struct{}, 4), selectionNamespace: uuid.New(), liveBudget: liveMusicBudget}
 }
 
 type catalogAction func(http.ResponseWriter, *http.Request, uuid.UUID) (any, error)
