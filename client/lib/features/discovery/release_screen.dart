@@ -598,7 +598,7 @@ class _TrackRow extends StatelessWidget {
                               DiscoverCopy.trackSpoken(
                                   number, track.title, track.durationMs),
                               artist,
-                              status
+                              control?.spokenStatus
                             ]),
                       excludeSemantics: true,
                       child: Padding(

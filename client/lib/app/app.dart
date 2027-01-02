@@ -26,6 +26,7 @@ import '../core/network/connectivity_service.dart';
 import '../core/providers/settings_provider.dart';
 import '../core/share/shared_intent_receiver.dart';
 import '../core/share/shared_url_parser.dart';
+import '../features/discovery/saved_copies_host.dart';
 import '../providers/queue_provider.dart';
 import 'router.dart';
 import 'theme.dart';
@@ -262,7 +263,12 @@ class _OpenMusicPlayerAppState extends ConsumerState<OpenMusicPlayerApp>
                   router: widget.router,
                 ),
               ),
-              child: AppFeedbackTheme(child: child ?? const SizedBox.shrink()),
+              child: SavedCopiesHost(
+                client: widget.apiClient,
+                playback: widget.playbackState,
+                child:
+                    AppFeedbackTheme(child: child ?? const SizedBox.shrink()),
+              ),
             ),
           );
         },

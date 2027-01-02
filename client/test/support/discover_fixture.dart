@@ -21,6 +21,7 @@ import 'package:open_music_player/core/audio/playback_session.dart'
 import 'package:open_music_player/core/audio/playback_state.dart';
 import 'package:open_music_player/features/discovery/discover_navigation.dart';
 import 'package:open_music_player/features/discovery/discover_widgets.dart';
+import 'package:open_music_player/features/discovery/saved_copies_host.dart';
 import 'package:open_music_player/features/search/search_screen.dart';
 import 'package:open_music_player/providers/queue_provider.dart';
 import 'package:open_music_player/screens/queue_screen.dart';
@@ -362,6 +363,9 @@ class RecordedPlayback extends Fake implements PlaybackState {
           {int startIndex = 0, PlaybackContext? context}) async =>
       calls.add('queue ${tracks.map((track) => track['id']).join(',')}');
   @override
+  Future<void> replaceTrack(int from, Map<String, dynamic> copy) async =>
+      calls.add('replace $from with ${copy['id']} ${copy['title']}');
+  @override
   Future<void> playNext(Map<String, dynamic> track) async =>
       calls.add('next ${track['id']}');
   @override
@@ -414,7 +418,8 @@ Future<DiscoverBench> openDiscover(
           builder: (context, child) => MediaQuery(
               data: MediaQuery.of(context)
                   .copyWith(textScaler: TextScaler.linear(textScale)),
-              child: child!),
+              child: SavedCopiesHost(
+                  client: wire.api, playback: bench.playback, child: child!)),
           routerConfig: bench.router)));
   await rest(tester);
   return bench;

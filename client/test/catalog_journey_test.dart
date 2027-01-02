@@ -16,6 +16,10 @@ import 'package:open_music_player/core/network/connectivity_service.dart';
 import 'package:open_music_player/core/services/library_service.dart';
 import 'package:open_music_player/core/services/liked_tracks_state.dart';
 import 'package:open_music_player/core/storage/offline_database.dart';
+import 'package:open_music_player/core/api/catalog_api.dart';
+import 'package:open_music_player/features/discovery/discover_adds.dart';
+import 'package:open_music_player/features/discovery/discover_song.dart';
+import 'package:open_music_player/features/discovery/saved_copies_host.dart';
 import 'package:open_music_player/features/library/library_screen.dart';
 import 'package:open_music_player/features/player/player_screen.dart';
 import 'package:open_music_player/core/commands/command_registry.dart';
@@ -101,7 +105,10 @@ Future<void> mount(WidgetTester tester, CatalogPlaybackFixture f,
       child: MaterialApp(
           theme: AppTheme.darkTheme,
           builder: (context, child) => SoundQDesktopTheme(
-              child: RepaintBoundary(key: _boundary, child: child!)),
+              child: SavedCopiesHost(
+                  client: f.wire.api,
+                  playback: f.player,
+                  child: RepaintBoundary(key: _boundary, child: child!))),
           home: fullPlayer
               ? const PlayerScreen()
               : Scaffold(
@@ -403,6 +410,54 @@ void main() {
       expect(likes.isLiked(16), isNull);
     } finally {
       if (!release.isCompleted) release.complete();
+      await finish(tester, f);
+    }
+  });
+  testWidgets('the open Library and the player follow a replaced copy',
+      (tester) async {
+    var done = false;
+    final f = CatalogPlaybackFixture(override: (o) async {
+      if (o.path == '/catalog/recordings/$nextId/add') {
+        return jsonReply({'jobId': 'job', 'recordingMbid': nextId}, 201);
+      }
+      if (o.path == '/downloads/job') {
+        return jsonReply({
+          'status': done ? 'complete' : 'downloading',
+          if (done) 'track_id': 16
+        });
+      }
+      if (o.path != '/library') return null;
+      return libraryTrack(done ? 16 : 7, liked: done ? null : true);
+    });
+    final likes = LikedTracksState(LibraryService(f.wire.api));
+    addTearDown(likes.dispose);
+    await mount(tester, f, library: true, likes: likes);
+    try {
+      final selected = f.player.playTrack(local(7));
+      await settleCatalog(tester);
+      await selected;
+      expect(find.text('Stored 7'), findsOneWidget);
+      final api = CatalogApi(f.wire.api);
+      final adding = DiscoverAdds.of(api).add(
+          DiscoverSong(api: api, mbid: nextId, title: 'Pulse', trackId: 7),
+          url: 'https://youtu.be/x');
+      await settleCatalog(tester);
+      await adding;
+      await tester.pump(const Duration(seconds: 2));
+      await settleCatalog(tester);
+      // The old copy is the copy until the server has another.
+      expect(find.text('Stored 7'), findsOneWidget);
+      expect(f.player.queue.single.id, '7');
+      done = true;
+      // No page of Discover is open, and it is still followed.
+      await tester.pump(const Duration(seconds: 2));
+      await settleCatalog(tester);
+      expect(find.text('Stored 16'), findsOneWidget);
+      expect(find.text('Stored 7'), findsNothing);
+      expect(f.player.queue.single.id, '16');
+      expect(f.player.snapshot.playing, isTrue);
+      expect(likes.isLiked(16), isTrue);
+    } finally {
       await finish(tester, f);
     }
   });

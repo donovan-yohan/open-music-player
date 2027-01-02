@@ -1513,6 +1513,30 @@ class QueueTimelineController {
         }
       }, admission: (isCurrent: guard, refused: null));
 
+  /// Puts another copy of the same song in the place of each row [copyOf]
+  /// answers for. Rows, order and authored placements stay. A copy has its own
+  /// length, so the rows that simply follow it move with its end, and a row
+  /// that is sounding goes on from the same position.
+  Future<bool> replaceCopies(MediaItem? Function(MediaItem live) copyOf,
+          {required bool Function() guard}) =>
+      _enqueueCommand(() async {
+        final items = List<MediaItem>.of(_queue);
+        final changed = <int>{};
+        for (var index = 0; index < items.length; index++) {
+          final copy = copyOf(items[index]);
+          if (copy == null) continue;
+          items[index] = copy;
+          changed.add(index);
+        }
+        if (changed.isEmpty) return false;
+        return _setQueue(items,
+            preserveCurrentTransport: true,
+            preserveTimelineEdits: true,
+            replacedSourceIndices: changed,
+            reflowFromOrderIndex: _playOrder.indexWhere(changed.contains),
+            update: _QueueUpdate.signedUrlRenewal);
+      }, admission: (isCurrent: guard, refused: false));
+
   /// Only occurrences present at request time are eligible. Their metadata is
   /// derived from the live items after older commands settle; no captured
   /// queue, source, selection, or transport can be reinstalled by a refresh.
@@ -1565,6 +1589,7 @@ class QueueTimelineController {
     bool preserveTimelineEdits = false,
     int? reflowDefaultTransitionsFromIndex,
     int? analysisReflowFromOrderIndex,
+    int? reflowFromOrderIndex,
     bool Function()? cacheReplacementAdmission,
     MixSession? session,
     bool isMixPreview = false,
@@ -1634,6 +1659,7 @@ class QueueTimelineController {
           ? _session.normalizedForQueue(nextQueue,
               replacedSourceIndex: replacedSourceIndex,
               replacedSourceIndices: replacedSourceIndices,
+              newCopies: reflowFromOrderIndex != null,
               reflowTempoChanges:
                   !authoredRenewal && analysisReflowFromOrderIndex == null)
           : MixSession.fromQueue(
@@ -1729,6 +1755,12 @@ class QueueTimelineController {
     } else if (reflowDefaultTransitionsFromIndex != null) {
       nextSession = nextSession
           .reflowDefaultTransitionsFrom(reflowDefaultTransitionsFromIndex);
+    } else if (reflowFromOrderIndex != null) {
+      // Judge the old placements with the old lengths.
+      nextSession = nextSession.reflowDefaultTransitionsFrom(
+          reflowFromOrderIndex,
+          playOrder: nextPlayOrder,
+          placementBaseline: _session);
     }
     if (nextQueue.isEmpty) {
       nextSession = MixSession.empty(
@@ -1767,7 +1799,12 @@ class QueueTimelineController {
         _pendingSourceRenewal?.index == previousCurrentIndex &&
         earnedEof != null &&
         _ownsEofRenewalReplay(earnedEof);
-    final requestedLocalPositionMs = replayRenewal
+    // A shorter copy has no such place, and its end would skip the song.
+    final pastNewCopy = reflowFromOrderIndex != null &&
+        replacedSourceIndices.contains(requestedInitialIndex) &&
+        previousLocalPositionMs >=
+            nextSession.clips[requestedInitialIndex].selectedDurationMs;
+    final requestedLocalPositionMs = replayRenewal || pastNewCopy
         ? 0
         : preserveCurrentTransport
             ? previousLocalPositionMs

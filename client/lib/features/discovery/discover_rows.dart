@@ -100,7 +100,7 @@ class SongRow extends StatelessWidget {
               song.album,
               DiscoverCopy.spokenLength(song.durationMs),
               song.version,
-              control.status
+              control.spokenStatus
             ]),
             lines: [
               DiscoverCopy.dots([if (!ofArtist) song.artist, song.album])

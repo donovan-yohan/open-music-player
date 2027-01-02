@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart' show SemanticsService;
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -97,15 +98,19 @@ class _ChooseSourceState extends State<ChooseSource> {
   UploadProvider? _filter;
   DiscoverProblem? _problem;
   DiscoverException? _notAdded;
-  String? _selected, _notAddedUrl, _asked;
+  String? _selected, _answeredUrl, _asked;
   CancelToken? _request;
   Timer? _typing;
 
   /// The words the list answers.
   late String _listed = _words;
-  bool _loading = true, _adding = false, _wantsLink = false;
+  bool _loading = true, _adding = false, _already = false, _wantsLink = false;
 
   DiscoverSong get _song => widget.song;
+  DiscoverAdds get _adds => DiscoverAdds.of(_song.api);
+
+  /// Asked each time it matters: a download can finish behind the open sheet.
+  bool get _saved => _adds.trackOf(_song) != null;
   String get _words => _field.text.trim();
   bool get _link => DiscoverVisit.isLink(_words);
 
@@ -236,20 +241,36 @@ class _ChooseSourceState extends State<ChooseSource> {
     if (url == null || _adding) return;
     setState(() {
       _adding = true;
+      _already = false;
       _notAdded = null;
     });
-    final problem = await DiscoverAdds.of(_song.api).add(_song, url: url);
+    final answer = await _adds.add(_song, url: url);
     if (!mounted) return;
-    if (problem == null) {
+    if (answer.refusal == null && !answer.already) {
       Navigator.of(context).pop();
       return;
     }
     setState(() {
       _adding = false;
-      _notAdded = problem;
-      _notAddedUrl = url;
+      _already = answer.already;
+      _notAdded = answer.refusal;
+      _answeredUrl = url;
     });
+    unawaited(SemanticsService.sendAnnouncement(
+        View.of(context), _outcome!, Directionality.of(context)));
   }
+
+  /// What came of the last pick, on the upload it was about.
+  String? get _outcome => _already
+      ? DiscoverCopy.alreadyYours
+      : _notAdded == null
+          ? null
+          : switch (_notAdded!.usedBy) {
+              final song? => DiscoverCopy.alreadySaved(song),
+              null => _saved
+                  ? DiscoverCopy.couldNotReplaceSong(_song.title)
+                  : DiscoverCopy.couldNotAdd,
+            };
 
   @override
   Widget build(BuildContext context) {
@@ -341,13 +362,14 @@ class _ChooseSourceState extends State<ChooseSource> {
                     title: DiscoverCopy.pasteLink,
                     onTap: _pasteLink),
               ])),
-          _bar(context),
+          ListenableBuilder(
+              listenable: _adds, builder: (context, _) => _bar(context)),
         ]));
   }
 
   Widget _row(BuildContext context, SongUpload upload, double? extent) {
     final selected = upload.url == _selected;
-    final failed = _notAdded != null && upload.url == _notAddedUrl;
+    final outcome = upload.url == _answeredUrl ? _outcome : null;
     final delta = upload.deltaMs;
     final longer = delta != null && delta.abs() > 3000;
     final word = upload.versionWord;
@@ -356,15 +378,8 @@ class _ChooseSourceState extends State<ChooseSource> {
         : word == null
             ? null
             : '${word[0].toUpperCase()}${word.substring(1)}';
-    final refusal = switch (_notAdded?.usedBy) {
-      final song? => DiscoverCopy.alreadySaved(song),
-      null => DiscoverCopy.couldNotAdd,
-    };
-    final note = failed
-        ? refusal
-        : upload.differs && selected
-            ? DiscoverCopy.maybeDifferent
-            : null;
+    final note = outcome ??
+        (upload.differs && selected ? DiscoverCopy.maybeDifferent : null);
     final focus = _rowFocus.putIfAbsent(
         upload.url, () => FocusNode(debugLabel: 'Choose source, upload'));
     return CallbackShortcuts(
@@ -389,7 +404,7 @@ class _ChooseSourceState extends State<ChooseSource> {
                   ? DiscoverCopy.lengthUnknown
                   : DiscoverCopy.spokenLength(upload.durationMs),
               if (longer) DiscoverCopy.differenceSpoken(delta) else difference,
-              if (failed) refusal,
+              outcome,
               // Bold is silent, so this is spoken before it is shown.
               if (upload.differs) DiscoverCopy.maybeDifferent,
             ]),
@@ -402,7 +417,7 @@ class _ChooseSourceState extends State<ChooseSource> {
                 difference: difference,
                 differs: upload.differs,
                 note: note,
-                noteIsError: failed,
+                noteIsError: outcome != null && !_already,
                 selected: selected,
                 extent: extent,
                 focusNode: focus,
@@ -437,7 +452,9 @@ class _ChooseSourceState extends State<ChooseSource> {
             child: Semantics(
                 label: _adding
                     ? DiscoverCopy.addingSpoken(_song.title)
-                    : DiscoverCopy.useSourceSpoken,
+                    : _saved
+                        ? DiscoverCopy.replaceSpoken(_song.title)
+                        : DiscoverCopy.useSourceSpoken,
                 excludeSemantics: true,
                 child: _adding
                     ? SizedBox.square(
@@ -448,7 +465,10 @@ class _ChooseSourceState extends State<ChooseSource> {
                         Text(DiscoverCopy.useSource,
                             textAlign: TextAlign.center,
                             style: text.title.copyWith(color: ink)),
-                        Text(DiscoverCopy.addsToLibrary,
+                        Text(
+                            _saved
+                                ? DiscoverCopy.replacesCopy
+                                : DiscoverCopy.addsToLibrary,
                             textAlign: TextAlign.center,
                             style: text.fact.copyWith(color: ink)),
                       ]))));
