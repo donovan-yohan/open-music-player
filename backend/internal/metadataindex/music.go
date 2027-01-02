@@ -17,6 +17,11 @@ func (idx *Index) Music(ctx context.Context, s catalog.Search) (catalog.Page, er
 	if err != nil || s.AlbumMBID != "" || s.Releases || s.ArtistMBID != "" && s.Kind != catalog.Song && s.Kind != catalog.Album {
 		return catalog.Page{}, catalog.ErrInvalid
 	}
+	done, err := idx.turn(ctx)
+	if err != nil {
+		return catalog.Page{}, err
+	}
+	defer done()
 	key := query.Key
 	selected := idx.Selections()
 	var hits []catalog.Hit
@@ -136,7 +141,8 @@ func (s *Selections) music(ctx context.Context, kind, key string) ([]catalog.Hit
 				// Few enough names to look inside them: "beatl".
 				lanes = append(lanes, lane{match(p, folded, true), 64})
 			}
-			if k != catalog.Artist && rest != "" {
+			// If the last word repeats another, the first read had these too.
+			if k != catalog.Artist && rest != "" && !slices.Contains(strings.Fields(rest), last) {
 				lanes = append(lanes, lane{match(p, rest, false), shortlist})
 			}
 		}

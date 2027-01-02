@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -66,7 +67,54 @@ func TestSlowSearchesDontHoldUpReleasePages(t *testing.T) {
 			t.Fatal("an abandoned search is still running")
 		}
 	}
-	if page, err := idx.Music(ctx, catalog.Search{Text: "harbour", Limit: 20}); err != nil || len(page.Results) != 1 {
-		t.Fatalf("the next search: %+v, %v", page, err)
+	search := func(ctx context.Context) error {
+		page, err := idx.Music(ctx, catalog.Search{Text: "harbour", Limit: 20})
+		if err == nil && len(page.Results) != 1 {
+			err = fmt.Errorf("found %+v", page)
+		}
+		return err
+	}
+	if err := search(ctx); err != nil {
+		t.Fatal("the next search:", err)
+	}
+
+	// Searches wait their turn, and one that gives up leaves the line.
+	var running []func()
+	for range searchConnections {
+		done, err := idx.turn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		running = append(running, done)
+	}
+	impatient, stop := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer stop()
+	if err := search(impatient); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("a search out of turn:", err)
+	}
+	if _, err := idx.Search(impatient, catalog.Album, "harbour", 20, 0); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("a search of one kind out of turn:", err)
+	}
+	go func() { ended <- search(ctx) }()
+	running[0]()
+	if err := <-ended; err != nil {
+		t.Fatal("a search whose turn came:", err)
+	}
+	running[1]()
+}
+
+func TestARepeatedWordIsReadOnce(t *testing.T) {
+	for _, tt := range []struct {
+		key     string
+		partial bool
+		want    string
+	}{
+		{"the love of the", false, `"swthe" AND "swlove" AND "swof" OR "sw~thelobeofthe"*`},
+		{"the love of the", true, `"swthe" AND "swlove" AND "swof" AND "swthe"* OR "sw~thelobeofthe"*`},
+		{"na na na na", false, `"swna" OR "sw~nananana"*`},
+	} {
+		if got := match("s", tt.key, tt.partial); got != tt.want {
+			t.Errorf("%q: %s, want %s", tt.key, got, tt.want)
+		}
 	}
 }

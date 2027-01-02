@@ -62,13 +62,18 @@ func match(p, key string, partial bool) string {
 		return ""
 	}
 	plain := strings.Join(words, "")
+	terms := make([]string, 0, len(words))
 	for i, word := range words {
-		words[i] = `"` + p + "w" + word + `"`
+		term := `"` + p + "w" + word + `"`
 		if partial && i == len(words)-1 {
-			words[i] += "*"
+			term += "*"
+		}
+		// Reading a common word's rows again costs as much as the first time.
+		if !slices.Contains(terms, term) {
+			terms = append(terms, term)
 		}
 	}
-	q := strings.Join(words, " AND ")
+	q := strings.Join(terms, " AND ")
 	if !strings.ContainsFunc(plain, func(c rune) bool { return c < 'a' || c > 'z' }) {
 		loose := romaji.Loosen(plain)
 		switch {
@@ -143,6 +148,11 @@ func (idx *Index) find(ctx context.Context, kind, text, artist string, limit, of
 	if key == "" || len(strings.Fields(key)) > 32 {
 		return Page{}, catalog.ErrInvalid
 	}
+	done, err := idx.turn(ctx)
+	if err != nil {
+		return Page{}, err
+	}
+	defer done()
 	exact := `"` + titleToken(p, key) + `"`
 	q := match(p, key, false)
 	if q == "" {
