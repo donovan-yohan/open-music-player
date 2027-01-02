@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 
+	"github.com/openmusicplayer/backend/internal/catalog"
 	"github.com/openmusicplayer/backend/internal/download"
 )
 
@@ -79,6 +80,28 @@ func ownedRecordings(ctx context.Context, q queryer, user uuid.UUID, recordings 
 		owned[mbid] = track
 	}
 	return owned, rows.Err()
+}
+
+// markOwned gives search results the same answer as Owned.
+func markOwned(ctx context.Context, q queryer, user uuid.UUID, entries []catalog.Entry) error {
+	var songs []string
+	for _, entry := range entries {
+		if entry.Kind == catalog.Song {
+			songs = append(songs, entry.MBID)
+		}
+	}
+	owned, err := ownedRecordings(ctx, q, user, songs)
+	if err != nil {
+		return err
+	}
+	for i := range entries {
+		if entries[i].Kind != catalog.Song {
+			continue
+		}
+		entries[i].TrackID = owned[entries[i].MBID]
+		entries[i].CanSave = entries[i].CanSave && entries[i].TrackID == 0
+	}
+	return nil
 }
 
 // SetTrackRecording remembers, for one account, which catalog song it added a

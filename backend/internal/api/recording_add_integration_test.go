@@ -526,6 +526,18 @@ func TestChosenSourceStaysWithItsAccount(t *testing.T) {
 		t.Fatalf("membership accepted a pick as the recording: %d %s", w.Code, w.Body)
 	}
 	f.importRows(0, 1, catalog.Record{Identity: catalog.Identity{Kind: catalog.Song, MBID: popOff, Title: "Pop Off Pop Off", Artist: "KiiiKiii", DurationMS: 141285}})
+	// Search of a published catalog agrees with Owned for each account.
+	searched := func(user uuid.UUID) int64 {
+		t.Helper()
+		page, err := f.repo.Search(t.Context(), user, catalog.Search{Kind: catalog.Song, Text: "Pop Off Pop Off", Limit: 5}, time.Now())
+		if err != nil || len(page.Results) != 1 {
+			t.Fatalf("catalog search = %+v %v", page.Results, err)
+		}
+		return page.Results[0].TrackID
+	}
+	if searched(f.account) != mine || searched(f.other) != 0 {
+		t.Fatalf("catalog search shows tracks %d and %d, want %d and none", searched(f.account), searched(f.other), mine)
+	}
 	for _, user := range []uuid.UUID{f.account, f.other} {
 		sources, err := f.repo.Sources(t.Context(), user, popOff, nil, nil)
 		if err != nil || len(sources.Sources) != 0 || sources.Recording.TrackID != 0 {

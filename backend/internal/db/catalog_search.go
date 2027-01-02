@@ -100,7 +100,7 @@ func (r *CatalogRepository) Search(ctx context.Context, user uuid.UUID, s catalo
 			page.Results = append(page.Results, hit.Entry)
 		}
 		page.HasMore = hi < len(hits) && hi <= 200
-		return nil
+		return markOwned(ctx, tx, user, page.Results)
 	})
 	if err != nil {
 		return catalog.Page{}, err
